@@ -388,6 +388,31 @@ class UpWithOwnEngineTest(unittest.TestCase):
         self.assertIsNone(engine_features("x", run=lambda *a, **k: old))
         self.assertIsNone(engine_features(os.path.join(self.home, "nothing-here")))
 
+    def test_the_features_question_finds_the_zips_dlls(self) -> None:
+        # v0.1.2's draft asked without them: the zip's gpue-server could not start (0xC0000135), so the cards
+        # on other PCs were left out and gpt-oss-120b went to llama.cpp on the development PC
+        from gpuensemble_planner.ownengine import engine_features
+        done = mock.Mock(returncode=0, stdout="gpue-server features: rpc\n")
+        run = mock.Mock(return_value=done)
+        self.assertEqual(engine_features("x", run=run, path_first=["E", "L"]), {"rpc"})
+        path = run.call_args.kwargs["env"]["PATH"].split(os.pathsep)
+        self.assertEqual(path[:2], ["E", "L"])
+        engine_features("x", run=run)
+        self.assertNotIn("env", run.call_args.kwargs)
+
+    def test_up_asks_the_features_with_the_same_dll_folders(self) -> None:
+        devs, host = load_rig(RIG)
+        devs = devs + [Device("RTX 4090 24GB", 24 * GIB, 820e9, reserve_bytes=2 * GIB, rpc="192.0.2.7:50052")]
+        with mock.patch.object(cli, "_hardware", return_value=(devs, host)), \
+                mock.patch.object(cli, "engine_runtime_folders", return_value=["/zip/engine", "/opt/llama"]), \
+                mock.patch.object(cli, "engine_features", return_value={"rpc"}) as features, \
+                mock.patch.object(cli, "_rpc_servers_up", return_value=True):
+            code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "own",
+                                "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(features.call_args.kwargs["path_first"], ["/zip/engine", "/opt/llama"])
+        self.assertEqual(cli.run.call_args.args[1].path_first, ["/zip/engine", "/opt/llama"])
+
     def test_monitor_gets_the_engines_placement(self) -> None:
         with mock.patch.object(monitor, "write_run", wraps=monitor.write_run) as write:
             code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "own",

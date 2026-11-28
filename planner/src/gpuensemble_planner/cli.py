@@ -672,7 +672,9 @@ def _up(args: argparse.Namespace) -> int:
             # at full clocks (cardhold, boost).
             try:
                 mine = devices
-                features = engine_features(engine_exe) if any(d.is_remote for d in devices) else set()
+                runtime = engine_runtime_folders(engine_exe, lambda: installed() or setup(log=log))
+                features = (engine_features(engine_exe, path_first=runtime) if any(d.is_remote for d in devices)
+                            else set())
                 if features is None or (any(d.is_remote for d in devices) and "rpc" not in features):
                     mine = [d for d in devices if not d.is_remote]
                     log("note: the own engine leaves the cards on other PCs unused: this gpue-server "
@@ -683,7 +685,7 @@ def _up(args: argparse.Namespace) -> int:
                                          gen_threads=None if getattr(args, "threads", None) else host.package_cores)
                 command.notes = []  # format_placement shows them
                 exe = engine_exe
-                command.path_first = engine_runtime_folders(engine_exe, lambda: installed() or setup(log=log))
+                command.path_first = runtime
             except PlanError as e:
                 if not auto:
                     raise

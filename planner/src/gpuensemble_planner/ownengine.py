@@ -99,13 +99,21 @@ def engine_runtime_folders(exe: str, llama_cpp, platform: str | None = None) -> 
     return folders
 
 
-def engine_features(exe: str, run=None) -> set[str] | None:
+def engine_features(exe: str, run=None, path_first: list[str] | None = None) -> set[str] | None:
     """What the ``gpue-server`` at ``exe`` says it can do (``--features``): "rpc" when it reaches cards on
-    other PCs. None for a build that does not know the question, or that does not start."""
+    other PCs. None for a build that does not know the question, or that does not start.
+
+    ``path_first`` (``engine_runtime_folders``) goes first on its PATH, as when it is started for a model: the
+    zip's build finds its DLLs only so (v0.1.2 before this fix: exit code 0xC0000135, so the cards on other
+    PCs were left out and gpt-oss-120b went to llama.cpp)."""
+    import os
     import subprocess
 
+    kwargs = {}
+    if path_first:
+        kwargs["env"] = dict(os.environ, PATH=os.pathsep.join([*path_first, os.environ.get("PATH", "")]))
     try:
-        out = (run or subprocess.run)([exe, "--features"], capture_output=True, text=True, timeout=20)
+        out = (run or subprocess.run)([exe, "--features"], capture_output=True, text=True, timeout=20, **kwargs)
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:
