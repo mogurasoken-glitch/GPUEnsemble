@@ -1,0 +1,8 @@
+{
+  "_comment": "Conductor mode over two PCs: the main model on the largest card (the RTX 4090 on the other PC, started there by its worker run with --serve or by double-click), two agents on the E5's cards. up --mode conductor --team team-e5-4090.json --remote auto",
+  "conductor": {"model": "qwen3.8-27b", "gpu": "remote", "think": false},
+  "agents": [
+    {"name": "code", "role": "code", "model": "qwen3.5-9b", "gpu": "CUDA0", "think": false},
+    {"name": "math", "role": "reasoning", "model": "qwen3.5-4b", "gpu": "CUDA1", "think": false}
+  ]
+}

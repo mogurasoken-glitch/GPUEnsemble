@@ -9,7 +9,12 @@ outside the folder), the planner package, the example rig files and three
 launchers (the third lends this PC's GPUs to another PC). It needs nothing else on the PC: `up` downloads llama.cpp and
 the model itself, into the ``data`` folder next to the launchers.
 
-    python packaging/windows/build_zip.py [--python-zip FILE] [--out DIR]
+    python packaging/windows/build_zip.py [--python-zip FILE] [--out DIR] [--engine DIR]
+
+``--engine DIR`` puts GPUEnsemble's own engine (a ``gpue-server.exe`` built from ``engine/`` for
+Windows and CUDA 12.4, with its DLLs) into both zips' ``engine`` folder, where ``up --engine auto``
+finds it (a beta since v0.1.2). The CUDA runtime is not copied: the engine uses the one beside the
+llama.cpp that ``up`` downloads.
 
 Without ``--python-zip`` the embeddable Python is downloaded from python.org
 and checked against the SHA-256 pinned below (from python.org's
@@ -73,7 +78,7 @@ start "GPUEnsemble worker" "%~dp0python\python.exe" -m gpuensemble_planner.launc
 
 README = """GPUEnsemble {version} for Windows
 ================================
-{app}
+{app}{engine}
 使い方
 ------
 1. この zip を、空き容量の多いドライブの、英数字だけのフォルダに展開します
@@ -195,6 +200,27 @@ def fetch_python(cache: str) -> str:
     return path
 
 
+# What README.txt says about the engine folder, when the zip has one.
+README_ENGINE = """
+独自エンジン（ベータ）
+--------------------
+engine フォルダは GPUEnsemble の独自エンジン（gpue-server）です。gpt-oss のモデルを
+NVIDIA のカードで動かし、エキスパートの多くを RAM に置くときに長いプロンプトを
+llama.cpp より速く読みます。使うときは、コマンドで
+  gpuensemble.cmd up --model gpt-oss-120b --engine auto
+と起動します（動かせないモデルや PC では、いつもの llama.cpp で起動します）。チャット画面は
+なく、http://127.0.0.1:8080/v1 の API で使います。アプリと Start GPUEnsemble.cmd は今までどおり
+llama.cpp で動かします。
+
+Our own engine (beta): the engine folder holds gpue-server, which runs gpt-oss models on NVIDIA
+cards and reads long prompts faster than llama.cpp when most experts stay in RAM. Start it with
+gpuensemble.cmd up --model gpt-oss-120b --engine auto (other models and PCs fall back to
+llama.cpp). It has no chat page: use the API at http://127.0.0.1:8080/v1. The app and
+Start GPUEnsemble.cmd keep using llama.cpp.
+
+"""
+
+
 # What README.txt says first in the zip with the window app.
 README_APP = """
 アプリ（GPUEnsemble.exe）
@@ -247,7 +273,31 @@ def add_app(top: str, exe: str) -> None:
         shutil.copy(config, os.path.join(top, APP_EXE + ".config"))
 
 
-def assemble(python_zip: str, stage: str, version: str) -> str:
+ENGINE_EXE = "gpue-server.exe"
+# What a CUDA build of llama.cpp also carries; the engine uses those beside the llama.cpp `up` installs.
+CUDA_RUNTIME = re.compile(r"(cudart|cublas|cublasLt)64_\d+\.dll", re.IGNORECASE)
+
+
+def add_engine(top: str, engine_dir: str) -> list[str]:
+    """``engine_dir``'s gpue-server.exe and DLLs, without the CUDA runtime, into ``top``'s engine folder, with
+    its sub-folders (``avx2/`` and ``avx/``: a gpue-server and CPU library for each kind of processor, the
+    shared libraries one level up); returns the paths copied."""
+    if not any(os.path.isfile(os.path.join(engine_dir, sub, ENGINE_EXE)) for sub in ("", "avx2")):
+        raise SystemExit(f"{engine_dir} has no {ENGINE_EXE} (nor avx2\\{ENGINE_EXE})")
+    dest = os.path.join(top, "engine")
+    names = []
+    for root, dirs, files in os.walk(engine_dir):
+        dirs.sort()
+        rel = os.path.relpath(root, engine_dir)
+        for n in sorted(files):
+            if n.lower() == ENGINE_EXE or (n.lower().endswith(".dll") and not CUDA_RUNTIME.fullmatch(n)):
+                os.makedirs(os.path.join(dest, rel), exist_ok=True)
+                shutil.copy(os.path.join(root, n), os.path.join(dest, rel, n))
+                names.append(os.path.normpath(os.path.join(rel, n)).replace(os.sep, "/"))
+    return names
+
+
+def assemble(python_zip: str, stage: str, version: str, engine_dir: str | None = None) -> str:
     """Lay out the folder that goes into the zip; returns its path."""
     top = os.path.join(stage, f"GPUEnsemble-{version}")
     python_dir = os.path.join(top, "python")
@@ -270,6 +320,8 @@ def assemble(python_zip: str, stage: str, version: str) -> str:
     _write_text(os.path.join(top, "Start GPUEnsemble.cmd"), START_CMD)
     _write_text(os.path.join(top, "Start GPUEnsemble worker.cmd"), WORKER_CMD)
     _write_text(os.path.join(top, "gpuensemble.cmd"), CLI_CMD)
+    if engine_dir:
+        add_engine(top, engine_dir)
     write_readme(top, version, app=False)
     shutil.copy(os.path.join(ROOT, "LICENSE"), os.path.join(top, "LICENSE"))
     shutil.copy(os.path.join(ROOT, "THIRD_PARTY_NOTICES.md"), os.path.join(top, "THIRD_PARTY_NOTICES.md"))
@@ -277,7 +329,8 @@ def assemble(python_zip: str, stage: str, version: str) -> str:
 
 
 def write_readme(top: str, version: str, app: bool) -> None:
-    text = README.format(version=version, python=PYTHON_VERSION, app=README_APP if app else "")
+    engine = README_ENGINE if os.path.isdir(os.path.join(top, "engine")) else ""
+    text = README.format(version=version, python=PYTHON_VERSION, app=README_APP if app else "", engine=engine)
     _write_text(os.path.join(top, "README.txt"), text, bom=True)
 
 
@@ -306,12 +359,15 @@ def main(argv: list[str] | None = None) -> int:
                         "if it is installed, else leave the app out)")
     parser.add_argument("--require-app", action="store_true",
                         help=f"fail instead of making only the zip without {APP_EXE} when it cannot be built (releases)")
+    parser.add_argument("--engine", metavar="DIR",
+                        help=f"a folder with a Windows build of {ENGINE_EXE} and its DLLs to put into the zips' "
+                        "engine folder (the CUDA runtime DLLs in it are left out)")
     args = parser.parse_args(argv)
     version = package_version()
     python_zip = args.python_zip or fetch_python(args.cache)
     outs = []
     with tempfile.TemporaryDirectory() as stage:
-        top = assemble(python_zip, stage, version)
+        top = assemble(python_zip, stage, version, args.engine)
         exe = args.app_exe or build_app(os.path.join(stage, "app-build"))
         if exe is None and args.require_app:
             raise SystemExit(f"{APP_EXE} cannot be built here: install the .NET SDK or pass --app-exe")

@@ -1,0 +1,75 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index b70d0d8..da07511 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1238,6 +1238,9 @@ struct ggml_backend_sched {
+ 
+     bool op_offload;
+ 
++    // cpp-exec (GGML_SCHED_OFFLOAD_OWN=1): backend that holds the GPU weights of layer "blk.N.", -1 if none
++    int layer_backend[1024];
++
+     int debug;
+ 
+     // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
+@@ -1385,6 +1388,25 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
+                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
+                 // check if a backend with higher prio wants to offload the op
+                 if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
++                    // cpp-exec: offload to the backend that owns the layer, so each card uploads its own layers' weights
++                    int own = -1;
++                    if (strncmp(src->name, "blk.", 4) == 0) {
++                        const int il = atoi(src->name + 4);
++                        if (il >= 0 && il < 1024) {
++                            own = sched->layer_backend[il];
++                        }
++                        // GGML_SCHED_OFFLOAD_ALT=1: alternate the cards layer by layer, so that one card uploads the
++                        // next layer's weights while the other computes
++                        static const bool alt = getenv("GGML_SCHED_OFFLOAD_ALT") && atoi(getenv("GGML_SCHED_OFFLOAD_ALT")) != 0;
++                        if (alt && il >= 0 && src_backend_id > 0) {
++                            own = il % src_backend_id;
++                        }
++                    }
++                    if (own >= 0 && own < src_backend_id &&
++                        ggml_backend_supports_op(sched->backends[own], tensor) && ggml_backend_offload_op(sched->backends[own], tensor)) {
++                        SET_CAUSE(tensor, "1.own");
++                        return own;
++                    }
+                     for (int b = 0; b < src_backend_id; b++) {
+                         if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
+                             SET_CAUSE(tensor, "1.off");
+@@ -1501,6 +1523,34 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ 
+     graph->uid = ggml_graph_next_uid();
+ 
++    // cpp-exec: which backend holds the device weights of each layer (from the names "blk.N.*" of the weights)
++    {
++        static const bool own = getenv("GGML_SCHED_OFFLOAD_OWN") && atoi(getenv("GGML_SCHED_OFFLOAD_OWN")) != 0;
++        for (int il = 0; il < 1024; il++) {
++            sched->layer_backend[il] = -1;
++        }
++        for (int i = 0; own && i < graph->n_nodes; i++) {
++            const struct ggml_tensor * node = graph->nodes[i];
++            for (int j = 0; j < GGML_MAX_SRC; j++) {
++                const struct ggml_tensor * src = node->src[j];
++                if (src == NULL || src->buffer == NULL || src->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
++                    ggml_backend_buffer_is_host(src->buffer) || strncmp(src->name, "blk.", 4) != 0) {
++                    continue;
++                }
++                const int il = atoi(src->name + 4);
++                if (il < 0 || il >= 1024 || sched->layer_backend[il] >= 0) {
++                    continue;
++                }
++                for (int b = 0; b < sched->n_backends - 1; b++) {
++                    if (ggml_backend_supports_buft(sched->backends[b], src->buffer->buft)) {
++                        sched->layer_backend[il] = b;
++                        break;
++                    }
++                }
++            }
++        }
++    }
++
+     // pass 1: assign backends to ops with pre-allocated inputs
+     for (int i = 0; i < graph->n_leafs; i++) {
+         struct ggml_tensor * leaf = graph->leafs[i];

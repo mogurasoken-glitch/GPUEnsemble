@@ -120,11 +120,23 @@ namespace GPUEnsembleApp
             yield return "--yes";
             yield return "--remote";
             yield return "auto";
+            if (Conductor)
+            {
+                // the team is picked from the cards and the catalog; boost is for a model split over the cards
+                yield return "--mode";
+                yield return "conductor";
+                if (BestTeam) yield return "--best";  // the proposed models, downloading what is missing
+                yield break;
+            }
             if (!string.IsNullOrEmpty(ModelId)) { yield return "--model"; yield return ModelId!; }
             if (boostAsked) yield return "--boost";
         }
 
         bool boostAsked;
+        /// <summary>This run is conductor mode (<see cref="Settings.Conductor"/> when it started).</summary>
+        public bool Conductor { get; private set; }
+        /// <summary>Conductor mode with the best-ranked models (<c>--best</c>) instead of the downloaded ones first; set before each start.</summary>
+        public bool BestTeam { get; set; }
         /// <summary>The engine said the clocks are locked for this run (<c>boost: on</c>).</summary>
         public bool Boosted { get; private set; }
         /// <summary>Why boost mode was asked for but is not on this run (the engine's note), else "".</summary>
@@ -132,7 +144,8 @@ namespace GPUEnsembleApp
 
         protected override void OnStart()
         {
-            boostAsked = Settings.Boost;
+            Conductor = Settings.Conductor;
+            boostAsked = Settings.Boost && !Conductor;
             Boosted = false;
             BoostNote = "";
         }

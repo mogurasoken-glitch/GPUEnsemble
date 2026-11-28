@@ -1,0 +1,80 @@
+# GPUEnsemble engine. Builds on the ggml that llama.cpp b12375 carries: point GPUE_LLAMA_CPP_DIR at a
+# checkout of that tag (the engine itself only uses its ggml; llama.cpp is linked into the comparison tool).
+cmake_minimum_required(VERSION 3.20)
+project(gpuensemble-engine LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+
+set(GPUE_LLAMA_CPP_DIR "" CACHE PATH "checkout of llama.cpp at the tag in LLAMA_CPP_TAG")
+option(GPUE_BUILD_COMPARE "build gpue-compare, which checks the engine against llama.cpp" ON)
+option(GPUE_BUILD_SERVER "build gpue-server (needs GPUE_BUILD_COMPARE: it uses llama.cpp's tokenizer and chat templates)" ON)
+
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/LLAMA_CPP_TAG" GPUE_LLAMA_CPP_TAG LIMIT_COUNT 1)
+if (NOT GPUE_LLAMA_CPP_DIR OR NOT EXISTS "${GPUE_LLAMA_CPP_DIR}/ggml/CMakeLists.txt")
+    message(FATAL_ERROR "set -DGPUE_LLAMA_CPP_DIR=<llama.cpp checkout at ${GPUE_LLAMA_CPP_TAG}> "
+                        "(git clone --depth 1 --branch ${GPUE_LLAMA_CPP_TAG} https://github.com/ggml-org/llama.cpp)")
+endif()
+
+set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
+if (GPUE_BUILD_COMPARE)
+    foreach (opt LLAMA_BUILD_TESTS LLAMA_BUILD_EXAMPLES LLAMA_BUILD_TOOLS LLAMA_BUILD_SERVER LLAMA_CURL LLAMA_OPENSSL)
+        set(${opt} OFF CACHE BOOL "" FORCE)
+    endforeach()
+    # llama.cpp's common library (chat templates, their parsers) and its copy of cpp-httplib, for gpue-server
+    set(LLAMA_BUILD_COMMON ${GPUE_BUILD_SERVER} CACHE BOOL "" FORCE)
+    add_subdirectory("${GPUE_LLAMA_CPP_DIR}" llama.cpp EXCLUDE_FROM_ALL)
+else()
+    add_subdirectory("${GPUE_LLAMA_CPP_DIR}/ggml" ggml EXCLUDE_FROM_ALL)
+endif()
+
+add_library(gpue STATIC src/model.cpp src/forward.cpp src/split.cpp)
+target_include_directories(gpue PUBLIC src)
+find_package(Threads REQUIRED)
+target_link_libraries(gpue PUBLIC ggml ggml-cpu Threads::Threads)
+if (MSVC)
+    target_compile_options(gpue PRIVATE /W3 /utf-8)
+else()
+    target_compile_options(gpue PRIVATE -Wall -Wextra)
+endif()
+
+# one attention step on each device with the same inputs (no model needed), see the file's head
+add_executable(gpue-attention-check tools/attention-check.cpp)
+target_link_libraries(gpue-attention-check PRIVATE ggml)
+if (MSVC)
+    target_compile_options(gpue-attention-check PRIVATE /utf-8)
+endif()
+
+# an experiment: a small load now and then on a card, from a process of its own (see the file's head)
+add_executable(gpue-kick tools/kick.cpp)
+target_link_libraries(gpue-kick PRIVATE ggml Threads::Threads)
+if (MSVC)
+    target_compile_options(gpue-kick PRIVATE /utf-8)
+endif()
+
+# the CPU's part of a generated token alone: the experts kept in RAM, with made-up weights (see the file's head)
+add_executable(gpue-expert-bench tools/expert-bench.cpp)
+target_link_libraries(gpue-expert-bench PRIVATE gpue)
+if (MSVC)
+    target_compile_options(gpue-expert-bench PRIVATE /utf-8)
+endif()
+
+if (GPUE_BUILD_COMPARE)
+    add_executable(gpue-compare tools/compare.cpp)
+    target_link_libraries(gpue-compare PRIVATE gpue llama)
+    if (MSVC)
+        target_compile_options(gpue-compare PRIVATE /utf-8)
+    endif()
+endif()
+
+if (GPUE_BUILD_COMPARE AND GPUE_BUILD_SERVER)
+    add_executable(gpue-server tools/server.cpp)
+    target_link_libraries(gpue-server PRIVATE gpue llama-common llama cpp-httplib)
+    target_include_directories(gpue-server PRIVATE "${GPUE_LLAMA_CPP_DIR}/vendor/cpp-httplib")
+    if (MSVC)
+        target_compile_options(gpue-server PRIVATE /utf-8 /bigobj)
+    endif()
+endif()

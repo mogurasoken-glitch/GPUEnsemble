@@ -297,7 +297,7 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(exe, os.path.join("/opt/llama", "llama-server"))
         self.assertEqual(path, "/models/qwen.gguf")
         # Bound to this PC only: the gate is what the main PC reaches.
-        self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "51234", "-a", "qwen3-32b", "--metrics"])
+        self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "51234", "-a", "qwen3-32b", "--metrics", "--jinja"])
         self.assertNotIn("--rpc", command.args)
         self.assertEqual(command.args[command.args.index("-c") + 1], "8192")
         self.assertTrue(options["warmup"])

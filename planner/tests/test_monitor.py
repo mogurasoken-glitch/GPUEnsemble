@@ -410,22 +410,43 @@ class WatchTest(unittest.TestCase):
 class OwnEngineTest(unittest.TestCase):
     """`up --engine own`: the cards hold the layers in turn, and nothing estimates the speed."""
 
-    def info(self, context: int = 12288) -> dict:
+    def info(self, context: int = 12288, make_room: bool | None = None) -> dict:
         from gpuensemble_planner.devices import load_rig
         from gpuensemble_planner.model import ModelProfile
         from gpuensemble_planner.ownengine import engine_placement
         examples = os.path.join(os.path.dirname(__file__), "..", "examples")
         devs, _ = load_rig(os.path.join(examples, "rig-e5-turing.json"))
         model = ModelProfile.from_json_file(os.path.join(examples, "gpt-oss-120b.json"))
-        return ready(monitor.run_info_own(engine_placement(model, devs, context), devs, "gpt-oss-120b", "0.0.0.0", 8080))
+        return ready(monitor.run_info_own(engine_placement(model, devs, context, make_room=make_room), devs,
+                                          "gpt-oss-120b", "0.0.0.0", 8080))
 
     def gpus(self, ti: str, sup: str) -> list[dict]:
         cards = monitor.parse_gpus(SMI)
         cards[0]["pstate"], cards[1]["pstate"] = ti, sup
         return cards
 
-    def snap(self, ti: str = "P3", sup: str = "P8", context: int = 12288) -> dict:
-        return monitor.snapshot(self.info(context), self.gpus(ti, sup), {monitor.PROCESSING: 1}, monitor.Rates())
+    def snap(self, ti: str = "P3", sup: str = "P8", context: int = 12288, make_room: bool | None = None) -> dict:
+        return monitor.snapshot(self.info(context, make_room), self.gpus(ti, sup), {monitor.PROCESSING: 1},
+                                monitor.Rates())
+
+    def test_a_card_on_another_pc_is_a_stage_of_its_own(self) -> None:
+        from gpuensemble_planner.devices import GIB, Device, load_rig
+        from gpuensemble_planner.model import ModelProfile
+        from gpuensemble_planner.ownengine import engine_placement
+        examples = os.path.join(os.path.dirname(__file__), "..", "examples")
+        devs, _ = load_rig(os.path.join(examples, "rig-e5-turing.json"))
+        devs.append(Device("RTX 4090 24GB", 24 * GIB, 820e9, reserve_bytes=2 * GIB, rpc="192.0.2.7:50052"))
+        model = ModelProfile.from_json_file(os.path.join(examples, "gpt-oss-120b.json"))
+        info = monitor.run_info_own(engine_placement(model, devs, 12288), devs, "gpt-oss-120b", "0.0.0.0", 8080)
+        far, small, large = info["stages"]
+        self.assertEqual((far["here"], far["rpc"], far["index"], far["first"], far["last"], far["count"], far["ram_experts"]),
+                         (False, "192.0.2.7:50052", None, 0, 11, 12, 0))
+        self.assertTrue(far["generates"])  # it computes its layers for every token
+        self.assertEqual((small["here"], small["first"], small["last"], small["count"]), (True, 12, 34, 12))
+        self.assertEqual((large["here"], large["first"], large["last"], large["count"], large["generates"]),
+                         (True, 13, 35, 12, True))
+        self.assertFalse(small["generates"])  # the attention of generated tokens is gathered on the larger card
+        json.dumps(info)
 
     def test_the_stages_are_the_engines(self) -> None:
         snap = self.snap()
@@ -458,7 +479,7 @@ class OwnEngineTest(unittest.TestCase):
         self.assertIn("NVIDIA GeForce RTX 2080 Ti is in P5", snap["notes"][0])
 
     def test_without_the_copies_every_card_counts(self) -> None:
-        snap = self.snap(ti="P5", sup="P5", context=16384)
+        snap = self.snap(ti="P5", sup="P5", context=16384, make_room=False)
         self.assertEqual([g["clock_down"] for g in snap["gpus"]], [True, True])
 
     def test_llama_cpp_runs_say_so(self) -> None:

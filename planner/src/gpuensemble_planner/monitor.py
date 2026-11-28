@@ -44,6 +44,19 @@ until the first answer. ``up``'s warm-up requests are left out: when the model
 is ready it adds the counters of that moment to the run file (``warm``), and
 the speeds count from there. Before that, they are null.
 
+In conductor mode (``up --mode conductor``: one model per card, and a main
+model that hands work to the others) the run file has ``"mode": "conductor"``
+and its members; there is no estimate and no layer split, and the snapshot
+adds what each member is doing, read from its own llama-server and from the
+gateway's ``/conductor/status``::
+
+    "mode": "conductor",
+    "members": [{"name", "role", "model", "gpu", "port", "conductor", "here",
+                 "ready", "busy", "speed": 31.2 | null, "tokens", "task": "..." | null}],
+    "done": [{"agent", "task", "seconds", "error"}]
+
+and each card that holds a member has ``"member": "<its name>"``.
+
 ``cpu_experts`` marks a stage of an MoE model whose time includes experts that
 stay in RAM and that the CPU computes (the plan counts them with the card that
 holds the layers); ``slowest_cpu_experts`` says so of the slowest stage, which
@@ -162,16 +175,18 @@ def run_info_own(placement, devices: list[Device], model: str, host: str, port: 
         d = by_name.get(share.device)
         stages.append({
             "gpu": share.device,
-            "here": True,
-            "index": _gpu_index(d) if d is not None else None,
-            "rpc": None,
+            "here": d is None or not d.is_remote,
+            "index": _gpu_index(d) if d is not None and not d.is_remote else None,
+            "rpc": d.rpc if d is not None and d.is_remote else None,
             "llama_device": None,
             "first": share.layers[0] if share.layers else None,
             "last": share.layers[-1] if share.layers else None,
             "count": len(share.layers),
             "ram_experts": sum(1 for il in share.layers if il in in_ram),
             # with the attention of generated tokens gathered on one card, the others have little to do
-            "generates": placement.gather is None or share is placement.cards[placement.gather],
+            # (a card on another PC holds whole layers and computes them for every token)
+            "generates": (placement.gather is None or share is placement.cards[placement.gather]
+                          or (d is not None and d.is_remote)),
             "seconds": None,
             "cpu_experts": any(il in in_ram for il in share.layers),
         })
@@ -374,9 +389,13 @@ def _layers(first, last, count=None) -> str | None:
 
 
 def snapshot(run: dict | None, gpus: list[dict], metrics: dict[str, float] | None, rates: Rates,
-             notes: list[str] | None = None) -> dict:
-    """The monitor's reading as one JSON object (see the module's docstring)."""
+             notes: list[str] | None = None, team: dict | None = None) -> dict:
+    """The monitor's reading as one JSON object (see the module's docstring).
+
+    ``team`` is what ``read_team`` gave in conductor mode."""
     notes = list(notes or [])
+    if run is not None and run.get("mode") == "conductor":
+        return _conductor_snapshot(run, gpus, rates, notes, team or {})
     stages_out: list[dict] = []
     cpu = None
     slowest = None
@@ -409,6 +428,8 @@ def snapshot(run: dict | None, gpus: list[dict], metrics: dict[str, float] | Non
                 "share": round(sec / total, 2) if total > 0 else None,
                 "cpu_experts": bool(s.get("cpu_experts")),
             }
+            if s.get("member"):
+                entry["member"] = s["member"]
             stages_out.append(entry)
             key = _stage_card(s)
             if key is not None:
@@ -443,6 +464,8 @@ def snapshot(run: dict | None, gpus: list[dict], metrics: dict[str, float] | Non
         out["rpc"] = g.get("rpc")
         out["pc"] = g.get("pc")
         out["layers"] = _layers(stage["first"], stage["last"], stage["count"]) if stage else None
+        if stage and stage.get("member"):
+            out["member"] = stage["member"]
         out["clock_down"] = clock_down
         out["hot"] = bool(temp is not None and temp >= HOT_C)
         gpus_out.append(out)
@@ -476,6 +499,79 @@ def snapshot(run: dict | None, gpus: list[dict], metrics: dict[str, float] | Non
     }
 
 
+def _conductor_snapshot(run: dict, gpus: list[dict], rates: Rates, notes: list[str], team: dict) -> dict:
+    """Conductor mode: the cards as usual (no plan to compare them with), and what each member does."""
+    snap = snapshot(dict(run, mode=None), gpus, None, rates, notes)
+    snap.pop("mode", None)
+    status = team.get("status") or {}
+    working = {t.get("agent"): t.get("task") for t in status.get("active", [])}
+    members = []
+    for m in run.get("members", []):
+        reading = team.get("members", {}).get(m.get("name"), {})
+        members.append(dict(m, ready=reading.get("metrics") is not None, busy=bool(reading.get("busy")),
+                            speed=_speed(reading.get("speed")), tokens=reading.get("tokens"),
+                            task=working.get(m.get("name"))))
+    snap.update({
+        "mode": "conductor",
+        "model": "conductor",
+        "members": members,
+        "done": status.get("done", [])[-5:],
+        "busy": any(m["busy"] for m in members),
+        "ready": bool(run.get("ready")),
+        "tokens": sum(m["tokens"] or 0 for m in members) if members else None,
+    })
+    for m in members:
+        if m["here"] and not m["ready"]:
+            snap["notes"].append(f"{m['name']} ({m['model']}) does not answer on port {m['port']} yet")
+    return snap
+
+
+class TeamRates:
+    """Each member's tokens/s from its own llama-server's counters (as ``Rates``, one per member).
+
+    The first reading counts from nothing: the members start without warm-up requests, so the
+    counters hold only answers."""
+
+    def __init__(self) -> None:
+        self.run: tuple | None = None
+        self.last: dict[str, dict] = {}
+        self.speed: dict[str, float] = {}
+
+    def update(self, run: dict, readings: dict[str, dict | None]) -> dict[str, dict]:
+        key = (run.get("pid"), run.get("started"))
+        if key != self.run:
+            self.run, self.last, self.speed = key, {}, {}
+        out = {}
+        for name, metrics in readings.items():
+            if metrics is not None:
+                s = Rates._rate(metrics, self.last.get(name, {}), TOKENS, TOKEN_SECONDS)
+                if s is not None:
+                    self.speed[name] = s
+                self.last[name] = metrics
+            out[name] = {"metrics": metrics, "speed": self.speed.get(name),
+                         "busy": bool(metrics and metrics.get(PROCESSING, 0) > 0),
+                         "tokens": int(metrics.get(TOKENS, 0)) if metrics else None}
+        return out
+
+
+def read_status(host: str, port: int, opener=urllib.request.urlopen, timeout: float = 2.0) -> dict | None:
+    """The conductor gateway's ``/conductor/status``: who is working on what."""
+    try:
+        with opener(f"http://{host}:{port}/conductor/status", timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except (OSError, urllib.error.URLError, ValueError):
+        return None
+
+
+def read_team(run: dict, rates: TeamRates, read_metrics_=None, read_status_=None) -> dict:
+    """Conductor mode: each member's counters (every member's server listens on this PC; one on
+    another PC is reached through a relay) and the gateway's status."""
+    read_metrics_ = read_metrics_ or read_metrics
+    read_status_ = read_status_ or read_status
+    readings = {m["name"]: read_metrics_("127.0.0.1", m["port"]) for m in run.get("members", [])}
+    return {"members": rates.update(run, readings), "status": read_status_(run["host"], run["port"])}
+
+
 def _stage_card(stage: dict) -> tuple | None:
     """The card a stage of the run file runs on: (None, nvidia-smi number) here, (worker's address, number) there."""
     if stage.get("rpc"):
@@ -492,7 +588,17 @@ def _v(x, fmt: str = "{:.0f}", none: str = "-") -> str:
 def format_text(snap: dict) -> str:
     """The reading as a few lines for a console."""
     lines = []
-    if snap["running"]:
+    if snap["running"] and snap.get("mode") == "conductor":
+        state = "answering" if snap["busy"] else "ready" if snap["ready"] else "starting the members"
+        lines.append(f"conductor mode at {snap['api']}: {state}")
+        for m in snap.get("members", []):
+            who = "conductor" if m.get("conductor") else f"agent {m['name']} ({m.get('role')})"
+            where = "" if m.get("here", True) else " (other PC)"
+            speed = f", last answers {m['speed']:g} tok/s" if m.get("speed") else ""
+            now = f"working on: {m['task'][:60]}" if m.get("task") else \
+                "generating" if m.get("busy") else "idle" if m.get("ready") else "not answering yet"
+            lines.append(f"  {who}: {m['model']} on {m['gpu']}{where}: {now}{speed}")
+    elif snap["running"]:
         if not snap["ready"]:
             now = "loading or warming up"
         elif snap["speed"] is None:
@@ -522,6 +628,8 @@ def format_text(snap: dict) -> str:
     for g in snap["gpus"]:
         flags = (" CLOCKED DOWN" if g["clock_down"] else "") + (" HOT" if g["hot"] else "")
         where = "" if g.get("here", True) else f" (other PC {g.get('pc') or g.get('rpc')})"
+        if g.get("member"):
+            where += f" [{g['member']}]"
         lines.append(f"GPU{g['index']} {g['name']}{where}: {_v(g['used_gib'], '{:.1f}')}/{_v(g['total_gib'], '{:.1f}')} GiB, "
                      f"{_v(g['temp_c'])} C, load {_v(g['load'])}%, {_v(g['clock_mhz'])}/{_v(g['max_clock_mhz'])} MHz, "
                      f"{_v(g['power_w'])} W {g['pstate']}{flags}")
@@ -587,13 +695,14 @@ class RemoteCards:
 
 
 def watch(every: float, count: int, emit: Callable[[dict], None], *, read_run_=None, read_gpus_=None,
-          read_metrics_=None, remote_=None, sleep=time.sleep) -> None:
+          read_metrics_=None, remote_=None, sleep=time.sleep, read_status_=None) -> None:
     """Take ``count`` readings (0: until stopped), ``every`` seconds apart, and hand each to ``emit``."""
     read_run_ = read_run_ or read_run
     read_gpus_ = read_gpus_ or read_gpus
     read_metrics_ = read_metrics_ or read_metrics
     remote = remote_ or RemoteCards()
     rates = Rates()
+    team_rates = TeamRates()
     n = 0
     while True:
         notes = []
@@ -612,13 +721,15 @@ def watch(every: float, count: int, emit: Callable[[dict], None], *, read_run_=N
         except (RuntimeError, OSError, subprocess.SubprocessError) as e:
             gpus = []
             notes.append(f"could not read the GPUs: {e}")
-        metrics = read_metrics_(run["host"], run["port"]) if run else None
+        conducting = bool(run and run.get("mode") == "conductor")
+        metrics = read_metrics_(run["host"], run["port"]) if run and not conducting else None
+        team = read_team(run, team_rates, read_metrics_, read_status_) if conducting else None
         if asking is not None:
             asking.join()
             gpus = gpus + far[0]
             notes += far[1]
         rates.update(metrics, run)
-        emit(snapshot(run, gpus, metrics, rates, notes))
+        emit(snapshot(run, gpus, metrics, rates, notes, team))
         n += 1
         if count and n >= count:
             return

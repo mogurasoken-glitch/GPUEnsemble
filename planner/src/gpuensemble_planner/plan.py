@@ -112,11 +112,23 @@ BATCH_FOR_LARGER_UBATCH = 4096
 # default is 32). gpt-oss-120b on the E5 rig, chunks of 1024: a 256-token prompt at 41 tokens/s
 # instead of 20, a 4096-token one at 62 instead of 70 (49.5 with chunks of 512 on the CPU).
 MOE_OFFLOAD_MIN_BATCH = 600
+# Where the copy starts to pay, a prompt's CPU time equals the copy's, so the edge falls with the
+# CPU's rate for the model's experts (Plan.expert_rate): Qwen3.8-Flash-Next IQ3_XXS on the E5 rig
+# (rate 0.38, edge 230) read 256-token prompts at 33.6 tokens/s copied against 19.9 on the CPU, and
+# 64-token ones at 15.5 on the CPU against 12.2 copied (benchmarks/cpu-expert-types.md).
+MOE_OFFLOAD_MIN_BATCH_FLOOR = 32
+
+
+def offload_min_batch(plan: "Plan") -> int:
+    """Prompts shorter than this many tokens compute the experts in RAM on the CPU (GGML_OP_OFFLOAD_MIN_BATCH)."""
+    return max(MOE_OFFLOAD_MIN_BATCH_FLOOR, round(MOE_OFFLOAD_MIN_BATCH * min(1.0, plan.expert_rate)))
 # The chunk a MoE model with experts in RAM gets when none is asked for (if it fits the context and the VRAM).
 MOE_AUTO_UBATCH = 4096
 # ... and only while the estimate of generation drops by at most this much. gpt-oss-120b on the E5 rig:
-# estimate -8%, measured -4%. Qwen3-30B-A3B there would lose about 15% by the estimate (not measured), so it keeps 512.
-MOE_CHUNK_GEN_COST = 0.10
+# estimate -8%, measured -4%. Qwen3.8-Flash-Next IQ3_XXS there: estimate -11% (7.9 against 8.8 tokens/s),
+# measured +26% (8.48 against 6.72), and long prompts 2.9 times as fast (benchmarks/cpu-expert-types.md).
+# Qwen3-30B-A3B there would lose about 15% by the estimate (not measured), so it keeps 512.
+MOE_CHUNK_GEN_COST = 0.13
 # VRAM a GPU's compute buffer takes for each token of a chunk beyond the 512 that the fixed reserve
 # covers. Measured on the E5 rig per token: 0.14 MiB (gpt-oss-120b) and 0.34 MiB (Qwen3.8-27B) on a
 # card without the head, and on the card with the head the logits (4 bytes for each vocabulary
@@ -182,6 +194,9 @@ class Plan:
     seconds_full: float = 0.0  # last token of a full context
     expert_ram_bytes: int = 0  # routed expert weights kept in RAM (CPU layers and uncached experts)
     ubatch: int = UBATCH  # tokens of a prompt chunk (llama.cpp -ub); see LARGER_UBATCHES
+    # How fast the CPU runs this model's experts per byte, as a share of host.expert_bandwidth
+    # (ModelProfile.expert_rate_factor): below 1 for the low-bit i-quant types on the E5 rig.
+    expert_rate: float = 1.0
     # Set when one other PC holds the whole model on its cards alone: that PC's address, its RPC
     # server ("host:port"), the plan that PC would make for itself, and that plan's time per token
     # (same context as seconds_per_token). See ``other_pc_note``.
@@ -379,22 +394,25 @@ def _plan_order(
         dense, experts, _ = pre.span(0, c)
         return dense + experts
 
+    # The embedding tables in RAM: without the rows of a lookup table left in the mapped file.
+    embed = model.embed_ram_bytes(context, host.ram_bytes)
+
     inf = float("inf")
     # best[j][i]: least time with layers [0, i) on the CPU and the first j devices.
     best = [[inf] * (n + 1) for _ in range(k + 1)]
     back = [[-1] * (n + 1) for _ in range(k + 1)]
     for c in range(n + 1):
-        if cpu_ram(c) + model.embed_bytes <= host.ram_bytes:
+        if cpu_ram(c) + embed <= host.ram_bytes:
             best[0][c] = cpu_seconds(c) + (host.cpu_overhead if c else 0.0)
     if k == 0:
         # No GPU at all (a PC without one, and no other PC's cards): every layer and the head on the CPU.
         head = model.head_bytes
-        if best[0][n] == inf or cpu_ram(n) + model.embed_bytes + head > host.ram_bytes:
+        if best[0][n] == inf or cpu_ram(n) + embed + head > host.ram_bytes:
             return None
         total = cpu_seconds(n) + head / host.cpu_bandwidth
         return Plan(
             model=model.name, mode=mode, context=context, stages=[], cpu_layers=n,
-            cpu_bytes=cpu_ram(n) + model.embed_bytes + head, seconds_per_token=total, kv_type=kv_type,
+            cpu_bytes=cpu_ram(n) + embed + head, seconds_per_token=total, kv_type=kv_type,
             depth=depth, seconds_empty=cpu_seconds(n, 0) + head / host.cpu_bandwidth,
             seconds_full=cpu_seconds(n, context) + head / host.cpu_bandwidth,
             expert_ram_bytes=pre.span(0, n)[1],
@@ -433,7 +451,7 @@ def _plan_order(
     cpu_layers = bounds[0]
 
     stages: list[Stage] = []
-    ram_bytes = model.embed_bytes + cpu_ram(cpu_layers)
+    ram_bytes = embed + cpu_ram(cpu_layers)
     expert_ram = pre.span(0, cpu_layers)[1]
     total = cpu_seconds(cpu_layers)
     cpu_used = cpu_layers > 0
@@ -764,16 +782,22 @@ def _plan_here(
     # (engine/prototype/RESULTS-server-stock.md, result 5): with chunks of 4096 an 8000-token prompt
     # answers after 41 s instead of 166 s, a 190-token follow-up after 5.2 s instead of 4.4 s
     # (``llamacpp`` keeps short prompts on the CPU), generation at 10.5 tokens/s instead of 11.0.
-    # With chunks of 2048 the placement generated at 9.5, so the sizes in between are only used when asked for.
+    # With chunks of 2048 the placement generated at 9.5, so the sizes in between come only after the
+    # longest: when its compute buffers leave more experts than RAM can hold. On the E5 with two 2080
+    # SUPERs and 51.7 GiB of RAM free, falling back to 512 there read a 4000-token prompt in 88 s
+    # instead of 30 s (2026-11-27); chunks of 2048 fit with 1.2 GiB more in RAM.
     moe_auto = model.is_moe and not asked
-    sizes = [int(chunk)] if asked else [MOE_AUTO_UBATCH] if moe_auto else list(LARGER_UBATCHES)
+    sizes = [int(chunk)] if asked else [MOE_AUTO_UBATCH, *(u for u in LARGER_UBATCHES if u < MOE_AUTO_UBATCH)] \
+        if moe_auto else list(LARGER_UBATCHES)
     for ubatch in sizes:
         if ubatch <= UBATCH or ubatch * 2 > context:
+            if moe_auto:
+                break  # the context leaves no room for the longest chunk: keep 512
             continue  # a chunk is at most the context; leave room for the answer
         try:
             larger = _plan_chunk(model, devices, host, context, mode, kv_type, depth, ubatch)
         except PlanError:
-            continue
+            continue  # does not fit: a shorter chunk takes less VRAM
         if not streams_cpu_weights(larger, model, devices):
             continue
         cost = MOE_CHUNK_GEN_COST if moe_auto else CHUNK_GEN_COST
@@ -783,6 +807,8 @@ def _plan_here(
                 "weights kept in RAM to the first GPU once, so long prompts are read faster (short ones a "
                 "little slower); the longer chunks take some VRAM")
             return larger
+        if moe_auto:
+            break  # the longest chunk fits but costs too much: shorter ones only stand in when it does not fit
     return plan
 
 
@@ -811,6 +837,25 @@ def _plan_chunk(
     ubatch: int,
 ) -> Plan:
     """The fastest placement that fits for one KV cache type and one prompt chunk size."""
+    rate = model.expert_rate_factor(host.expert_type_rates)
+    if rate != 1.0:
+        # The CPU computes this model's expert types more slowly per byte (Host.expert_type_rates).
+        host = dataclasses.replace(host, expert_bandwidth=host.expert_bandwidth * rate, expert_type_rates={})
+    plan = _plan_chunk_at(model, devices, host, context, mode, kv_type, depth, ubatch)
+    plan.expert_rate = rate
+    return plan
+
+
+def _plan_chunk_at(
+    model: ModelProfile,
+    devices: list[Device],
+    host: Host,
+    context: int,
+    mode: str,
+    kv_type: str,
+    depth: int | None,
+    ubatch: int,
+) -> Plan:
     plan = _make_plan(model, devices, host, context, mode, kv_type, depth, ubatch)
     if not host.expert_slowdown_per_gib:
         return plan

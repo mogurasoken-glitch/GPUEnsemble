@@ -63,6 +63,46 @@ class BuildZipTest(unittest.TestCase):
         # Windows file names ignore case: no two entries may differ only by it.
         self.assertEqual(len({n.lower() for n in names}), len(names))
 
+    def test_engine_folder(self) -> None:
+        engine = os.path.join(self.tmp, "engine-build")
+        os.makedirs(engine)
+        for n in ("gpue-server.exe", "ggml.dll", "ggml-cuda.dll", "llama.dll", "cudart64_12.dll", "cublas64_12.dll",
+                  "cublasLt64_12.dll", "gpue-compare.exe", "notes.txt"):
+            with open(os.path.join(engine, n), "wb") as f:
+                f.write(b"MZ")
+        top = f"GPUEnsemble-{build_zip.package_version()}/"
+        for kind in ("app", "cli"):
+            z = self.build("--engine", engine, kind=kind)
+            got = sorted(n[len(top + "engine/"):] for n in z.namelist() if n.startswith(top + "engine/"))
+            self.assertEqual(got, ["ggml-cuda.dll", "ggml.dll", "gpue-server.exe", "llama.dll"])
+            readme = z.read(top + "README.txt").decode("utf-8-sig")
+            self.assertIn("--engine auto", readme)
+
+    def test_no_engine_folder_by_default(self) -> None:
+        z = self.build()
+        self.assertFalse([n for n in z.namelist() if "/engine/" in n])
+        self.assertNotIn("--engine auto", z.read(f"GPUEnsemble-{build_zip.package_version()}/README.txt").decode("utf-8-sig"))
+
+    def test_engine_folder_with_cpu_builds(self) -> None:
+        engine = os.path.join(self.tmp, "engine-build")
+        for rel in ("ggml-cuda.dll", "llama.dll", "cublas64_12.dll", "avx2/gpue-server.exe", "avx2/ggml-cpu.dll",
+                    "avx/gpue-server.exe", "avx/ggml-cpu.dll", "avx/build.log"):
+            os.makedirs(os.path.dirname(os.path.join(engine, rel)), exist_ok=True)
+            with open(os.path.join(engine, rel), "wb") as f:
+                f.write(b"MZ")
+        top = f"GPUEnsemble-{build_zip.package_version()}/engine/"
+        z = self.build("--engine", engine)
+        got = sorted(n[len(top):] for n in z.namelist() if n.startswith(top))
+        self.assertEqual(got, ["avx/ggml-cpu.dll", "avx/gpue-server.exe", "avx2/ggml-cpu.dll", "avx2/gpue-server.exe",
+                               "ggml-cuda.dll", "llama.dll"])
+
+    def test_engine_folder_must_hold_the_server(self) -> None:
+        engine = os.path.join(self.tmp, "empty")
+        os.makedirs(engine)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            build_zip.main(["--python-zip", self.python_zip, "--out", os.path.join(self.tmp, "d"),
+                            "--app-exe", self.app_exe, "--engine", engine])
+
     def test_two_zips_same_but_for_the_app(self) -> None:
         app = self.build()
         cli = self.build(kind="cli")

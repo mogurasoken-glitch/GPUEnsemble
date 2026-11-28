@@ -180,14 +180,17 @@ class FakeServer(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        FakeServer.calls.append(f"{self.path} {len(body['prompt'].split())} {body['n_predict']}")
+        if "messages" in body:
+            FakeServer.calls.append(f"{self.path} {len(body['messages'])} {body['max_tokens']} {body['cache_prompt']}")
+        else:
+            FakeServer.calls.append(f"{self.path} {len(body['prompt'].split())} {body['n_predict']}")
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b'{"content": "hi"}')
 
 
 # Stands in for llama-server: answers /health and /completion, writes a log line
-# in two pieces, and exits after the eight warm-up requests.
+# in two pieces, and exits after the nine warm-up requests.
 FAKE_LLAMA_SERVER = """#!PYTHON
 import os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -203,7 +206,7 @@ class H(BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
         served.append(1)
         print("served /completion", len(served), flush=True)
-        if len(served) == 8:
+        if len(served) == 9:
             threading.Timer(0.3, lambda: os._exit(0)).start()
 sys.stdout.write("0.00.000.001 I "); sys.stdout.flush(); time.sleep(0.05)
 print("server starting on a line written in two pieces", flush=True)
@@ -269,7 +272,8 @@ class ServerLifecycleTest(unittest.TestCase):
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
         warm_up("127.0.0.1", httpd.server_address[1], sizes=(1, 12, 512), timeout=10)
-        self.assertEqual(FakeServer.calls, ["/completion 1 2", "/completion 12 2", "/completion 512 2"])
+        self.assertEqual(FakeServer.calls, ["/completion 1 2", "/completion 12 2", "/completion 512 2",
+                                            "/v1/chat/completions 1 1 True"])
 
     def test_server_lines_and_messages_stay_whole(self) -> None:
         # A server line written in two pieces, with a launcher message in between.
@@ -309,7 +313,7 @@ class ServerLifecycleTest(unittest.TestCase):
         self.assertEqual(ready_at, [("127.0.0.1", port)])
         lines = err.getvalue().splitlines()
         self.assertIn("0.00.000.001 I server starting on a line written in two pieces", lines)
-        self.assertEqual(sum(1 for l in lines if l.startswith("served /completion")), 8)
+        self.assertEqual(sum(1 for l in lines if l.startswith("served /completion")), 9)
         self.assertTrue(any(re.fullmatch(rf"ready: http://127.0.0.1:{port}/v1 \(loaded in \d+ s, warmed up in \d+ s\)", l)
                             for l in lines), lines)
 
@@ -361,6 +365,8 @@ class ServerLifecycleTest(unittest.TestCase):
     def test_stops_waiting_when_server_exits(self) -> None:
         with self.assertRaises(RuntimeError):
             wait_ready("127.0.0.1", 9, FakeProc(1), timeout=60, poll=0.01)
+        with self.assertRaisesRegex(RuntimeError, "^gpue-server exited with code 1"):
+            wait_ready("127.0.0.1", 9, FakeProc(1), timeout=60, poll=0.01, name="gpue-server")
 
     def test_timeout(self) -> None:
         with self.assertRaises(TimeoutError):

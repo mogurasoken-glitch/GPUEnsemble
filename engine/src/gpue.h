@@ -1,0 +1,274 @@
+// GPUEnsemble engine: its own executor on top of ggml (see engine/README.md).
+#pragma once
+
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "gguf.h"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace gpue {
+
+// What the gpt-oss architecture needs from the GGUF metadata.
+struct hparams {
+    int32_t n_layer       = 0;
+    int32_t n_embd        = 0;
+    int32_t n_head        = 0;
+    int32_t n_head_kv     = 0;
+    int32_t n_rot         = 0;   // dimensions of one attention head
+    int32_t n_expert      = 0;
+    int32_t n_expert_used = 0;
+    int32_t n_vocab       = 0;
+    int32_t n_ctx_train   = 0;
+    int32_t n_swa         = 0;   // tokens a sliding-window layer looks back at
+    float   norm_rms_eps  = 1e-5f;
+    float   expert_weights_scale = 0.0f;
+
+    // RoPE, as llama.cpp derives it from the file (llama_context's constructor)
+    float   rope_freq_base  = 10000.0f;
+    float   rope_freq_scale = 1.0f;
+    int32_t n_ctx_orig_yarn = 0;
+    float   yarn_ext_factor  = 0.0f;
+    float   yarn_attn_factor = 1.0f;
+    float   yarn_beta_fast   = 32.0f;
+    float   yarn_beta_slow   = 1.0f;
+
+    std::vector<bool> is_swa;    // per layer: sliding window (true) or the whole context
+};
+
+struct layer {
+    ggml_tensor * attn_norm      = nullptr;
+    ggml_tensor * attn_post_norm = nullptr;
+    ggml_tensor * wq = nullptr, * wq_b = nullptr;
+    ggml_tensor * wk = nullptr, * wk_b = nullptr;
+    ggml_tensor * wv = nullptr, * wv_b = nullptr;
+    ggml_tensor * wo = nullptr, * wo_b = nullptr;
+    ggml_tensor * attn_sinks     = nullptr;
+    ggml_tensor * ffn_gate_inp   = nullptr, * ffn_gate_inp_b  = nullptr;
+    ggml_tensor * ffn_gate_exps  = nullptr, * ffn_gate_exps_b = nullptr;
+    ggml_tensor * ffn_up_exps    = nullptr, * ffn_up_exps_b   = nullptr;
+    ggml_tensor * ffn_down_exps  = nullptr, * ffn_down_exps_b = nullptr;
+};
+
+// A model file mapped into memory: the tensors point into the mapping (nothing is copied).
+struct model {
+    hparams              hp;
+    ggml_tensor *        tok_embd    = nullptr;
+    ggml_tensor *        output_norm = nullptr;
+    ggml_tensor *        output      = nullptr;
+    std::vector<layer>   layers;
+
+    gguf_context *        gguf   = nullptr;
+    ggml_context *        ctx    = nullptr;  // tensor headers
+    ggml_backend_buffer_t buffer = nullptr;  // the mapping, as a host buffer
+    void *                map    = nullptr;
+    std::string           path;               // the file, for load_into_ram
+    size_t                map_size = 0;
+
+    // Set by place_model. layer_device[il] is the index (into the device list given to place_model) of
+    // the device that holds layer il, or -1 for the host; entry n_layer is the output norm and matrix.
+    std::vector<int>                   layer_device;
+    std::vector<ggml_context *>        placed_ctx;      // headers of the copies on the devices
+    std::vector<ggml_backend_buffer_t> placed_buffers;  // and their memory
+
+    model() = default;
+    model(const model &) = delete;
+    model & operator=(const model &) = delete;
+    ~model();
+};
+
+// Loads a gpt-oss GGUF. Throws std::runtime_error with a message that names what is missing.
+void load_model(const std::string & path, model & m);
+
+// Where the weights go. Layers the lists do not cover stay on the host (in the file mapping).
+struct placement {
+    std::vector<int>  layer_device;     // per layer and one more entry for the output: device index or -1
+    std::vector<bool> experts_on_host;  // per layer: keep the expert matrices and biases in RAM
+};
+
+// Copies the weights of the placed layers to their devices. Call once, before any session is made.
+// The devices must outlive the model.
+void place_model(model & m, const std::vector<ggml_backend_t> & devices, const placement & p);
+
+// Reads the weights that are still in the file mapping (after place_model: the ones left on the host)
+// into memory of the process and lets go of the file. Copies to a device are much faster from such
+// memory than from a mapped file when RAM is tight, and the file's pages no longer compete for it.
+void load_into_ram(model & m);
+
+// Logits of every token of `tokens`, read as one sequence from position 0 with nothing cached:
+// n_vocab values for each token, in order. The reference path: one graph on the CPU.
+std::vector<float> forward_reference(const model & m, const std::vector<int32_t> & tokens, int n_threads);
+
+struct direct;  // one graph over all layers, kept from call to call (forward.cpp)
+
+// One conversation: remembers the keys and values of the tokens read so far, so that each call computes
+// only the new tokens. Reading a prompt in chunks, then generating token by token, is a series of decode calls.
+class session {
+public:
+    // `devices` is the list given to place_model (empty when the model stays on the host). The keys and
+    // values of a layer live on that layer's device. With op_offload, ggml may run large operations whose
+    // weights are in RAM on a device, as llama.cpp does by default. kv_f16: the keys and values are kept
+    // in 16-bit, as llama.cpp keeps them (see pipeline).
+    session(const model & m, int n_ctx, int n_threads, const std::vector<ggml_backend_t> & devices = {},
+            bool op_offload = false, bool kv_f16 = false);
+    ~session();
+    session(const session &) = delete;
+    session & operator=(const session &) = delete;
+
+    // Reads `tokens` after what was read before. Returns n_vocab logits for each of them (all_logits)
+    // or for the last one only.
+    std::vector<float> decode(const std::vector<int32_t> & tokens, bool all_logits = false);
+
+    int  n_past() const { return n_past_; }
+    // Flash attention (as llama.cpp's -fa 1): no n_keys x n_tokens matrix, so long chunks fit. Keys and values pass through 16-bit.
+    void set_flash(bool on) { flash_ = on; }
+    // Forgets everything after the first n_past tokens (to reuse the start of an earlier prompt).
+    void rewind(int n_past);
+
+private:
+    const model &              m_;
+    int                        n_ctx_  = 0;
+    int                        n_past_ = 0;
+    bool                       flash_  = false;
+    std::vector<ggml_tensor *> k_, v_;             // per layer, [n_rot * n_head_kv, n_ctx rounded up to 256]
+    std::vector<ggml_context *>        kv_ctx_;      // per device (the host last): headers of the keys and values
+    std::vector<ggml_backend_buffer_t> kv_buffers_;
+    std::unique_ptr<direct>    direct_;              // the graph over all layers and its scheduler
+};
+
+// Where the time of the runs went since the start (summed over all threads): for measurements.
+struct run_times {
+    std::atomic<int64_t> build_ns{0};    // making the graph
+    std::atomic<int64_t> alloc_ns{0};    // giving it memory
+    std::atomic<int64_t> input_ns{0};    // tokens or activations in
+    std::atomic<int64_t> pos_ns{0};      // positions in
+    std::atomic<int64_t> mask_ns{0};     // attention masks in (or made on the device)
+    std::atomic<int64_t> compute_ns{0};  // the graph itself
+    std::atomic<int64_t> output_ns{0};   // activations or logits out (on a GPU this also waits for the kernels)
+    std::atomic<int64_t> slot_ns{0};     // a stage waiting for its experts to arrive in the ring
+    std::atomic<int64_t> device_ns{0};   // a stage waiting for another stage to leave the device
+    // stages of a few tokens (generation), whole runs: [2 * device + (1 if the stage's experts are in RAM)]
+    // for the first two devices; small_n counts them
+    std::atomic<int64_t> small_ns[4] = {};
+    std::atomic<int64_t> small_n[4] = {};
+};
+run_times & run_time_totals();
+
+// Per-operation times, for finding where a token's time goes (gpue-compare --profile). While on, graphs
+// compute one node at a time and wait for the device after each, so the whole is slower than usual;
+// compare the shares, not the totals. op_profile_node is the scheduler's eval callback (user_data unused).
+void op_profile(bool on);
+bool op_profile_node(struct ggml_tensor * t, bool ask, void * user_data);
+void op_profile_print(const char * title);  // prints and clears
+
+// The staged executor: the layers are cut into stages where the device changes, and each stage has its
+// own thread. Between stages only the activations travel. A prompt read in chunks overlaps: while a later
+// stage computes one chunk, the stages before it compute the next ones. The numbers are those of a session
+// reading the same chunks.
+class pipeline {
+public:
+    // ring_slots > 0 turns on expert streaming: a device whose layers keep their experts in RAM gets that
+    // many slots, each as large as one layer's experts. A loader thread of the device copies the experts of
+    // the coming layers into free slots, in the order the chunks will use them, so chunks of at least
+    // min_batch tokens compute their experts on the device (shorter ones stay on the CPU).
+    // The stages on one device share its scheduler, ring and one worker thread. With the layers placed on
+    // two devices in turn, one device computes a layer while the other takes in the next layer's experts.
+    pipeline(const model & m, int n_ctx, int n_threads, const std::vector<ggml_backend_t> & devices = {},
+             bool op_offload = false, int ring_slots = 0, int min_batch = 600, bool kv_f16 = false);
+    // kv_f16: the keys and values are kept in 16-bit, as llama.cpp keeps them. Flash attention reads
+    // them in 16-bit anyway, so with it the results are the same, the memory is half, and nothing is
+    // converted again for every token.
+    ~pipeline();
+    pipeline(const pipeline &) = delete;
+    pipeline & operator=(const pipeline &) = delete;
+
+    // Reads `tokens` after what was read before, `chunk` tokens at a time (0: all at once). Returns the
+    // logits of every token (all_logits) or of the last one.
+    std::vector<float> decode(const std::vector<int32_t> & tokens, int chunk = 0, bool all_logits = false);
+
+    int  n_past() const { return n_past_; }
+    int  n_stages() const;
+    void set_flash(bool on) { flash_ = on; }  // before the first decode
+    // how many times a layer's experts were copied to a device so far (0 without the ring)
+    int64_t ring_loads() const { return ring_loads_.load(); }
+    // Where the ring's loader threads spent their time (summed over the devices).
+    struct ring_times {
+        std::atomic<int64_t> bytes{0};         // sent to the devices
+        std::atomic<int64_t> staged_bytes{0};  // of those, through page-locked memory
+        std::atomic<int64_t> stage_ns{0};      // copying into the page-locked memory
+        std::atomic<int64_t> upload_ns{0};     // host to device
+    };
+    const ring_times & ring_time() const { return ring_times_; }
+    void rewind(int n_past);
+
+    // Generation on one device. With the layers placed on two devices in turn, a generated token makes
+    // each device work a few milliseconds at a time with pauses while the other has its turn, and a card
+    // may clock down in those pauses (the card with the display did on the development PC). After this
+    // call the kept graph of a few tokens computes the attention of every layer whose experts are in RAM
+    // on `device`: the device gets a copy of those layers' small weights (everything but the experts)
+    // and of their keys and values. Rows written on one side are copied to the other when it is used
+    // next, so long chunks keep the placement the model was given. device < 0: back to that placement
+    // for generation too. Returns false, changing nothing, when the device has no room or nothing would
+    // move. Call between decodes.
+    bool generate_on(int device);
+    int  generation_device() const;  // -1: none
+    // CPU threads for a single generated token (0: as many as for everything else). On the development
+    // PC (two processors of 8 cores) 8 threads generated faster than 16, while prompts want them all.
+    void set_gen_threads(int n) { gen_threads_ = n; }
+    // The keep-awake threads (the experiment GPUE_AWAKE, when it is set) work or rest.
+    void keep_awake(bool on);
+
+private:
+    struct stage;
+    struct job {
+        std::vector<int32_t> tokens;   // for the first stage
+        std::vector<float>   act;      // for the others; the last stage leaves its result here
+        int64_t              n_past = 0;
+        bool                 last_only = false;
+        bool                 stop = false;
+        std::string          error;
+        int64_t              id = 0;   // order of entry, names the job to the expert ring
+    };
+    void work(size_t i);
+    void push(size_t i, job && j);
+    void release();
+    bool streams(const stage & s, const job & j) const;
+    struct gen_plan;
+    void sync_kv(bool to_gen);
+    void kv_home();
+    void park();
+
+    const model &                       m_;
+    int                                 n_ctx_  = 0;
+    int                                 n_past_ = 0;
+    std::vector<ggml_tensor *>          k_, v_;
+    std::vector<std::unique_ptr<stage>> stages_;
+    std::mutex                          done_mutex_;
+    std::condition_variable             done_ready_;
+    std::deque<job>                     done_;
+    int                                 ring_slots_ = 0;
+    int                                 min_batch_  = 600;
+    int64_t                             next_id_    = 1;
+    bool                                flash_      = false;
+    std::unique_ptr<direct>             small_;        // for a few tokens: one graph over all layers
+    int                                 small_max_ = 1 << 30;  // the most tokens it is tried for (0: it failed)
+    std::unique_ptr<gen_plan>           gen_;          // generation on one device (generate_on)
+    int64_t                             last_token_ns_ = 0;  // when the last generated token was through (0: another chunk since)
+    int64_t                             last_kick_ns_ = 0;   // when the keep-awake thread was last set to work in a run
+    int                                 n_threads_ = 1, gen_threads_ = 0;
+    int                                 park_ = 0;     // GPUE_PARK: 1 every device with a ring, 2 the generation device only
+    int64_t                             park_id_ = -1; // names what is loaded to be parked to the ring (the chunks count up from 1)
+    std::vector<std::array<ggml_tensor *, 6>> parked_; // per layer: its experts in a ring slot (null: not parked); empty: none
+    std::atomic<int64_t>                ring_loads_{0};
+    ring_times                          ring_times_;
+};
+
+} // namespace gpue

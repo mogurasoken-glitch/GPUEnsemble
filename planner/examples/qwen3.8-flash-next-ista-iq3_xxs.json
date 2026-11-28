@@ -1,0 +1,19 @@
+{
+  "name": "Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS",
+  "architecture": "qwen4exp",
+  "_comment": "Estimate from the GGUF header of ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF IQ3_XXS read on the E5 on 2026-11-24: experts 39.97 GiB, other block weights 3.16, head 0.42, embedding tables 27.08 of which per_layer_token_embd (160 x 320001536, IQ4_NL) is 26.82 and is looked up 16 rows per token. Only 12 of the 48 layers keep a KV cache (the others a fixed state); every layer is given one here, which errs on the safe side.",
+  "n_expert": 512,
+  "n_expert_used": 10,
+  "uniform": {
+    "n_layers": 48,
+    "dense_gib_per_layer": 0.06583,
+    "expert_gib_per_layer": 0.83271,
+    "kv_bytes_per_token_per_layer": 2048
+  },
+  "head_gib": 0.42,
+  "embed_gib": 27.08,
+  "lookup_gib": 26.82,
+  "lookup_touch_bytes": 65536,
+  "expert_types_gib": {"IQ3_S": 8.728, "IQ4_NL": 7.91, "Q2_0": 6.592, "IQ2_S": 5.005, "IQ2_XS": 4.517, "IQ2_XXS": 3.625, "IQ3_XXS": 3.589},
+  "n_vocab": 248320
+}

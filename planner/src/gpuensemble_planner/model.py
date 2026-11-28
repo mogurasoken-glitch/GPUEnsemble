@@ -7,7 +7,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .gguf import GGUFFile
+from .gguf import GGUFFile, type_name
 
 _BLOCK_RE = re.compile(r"^blk\.(\d+)\.")
 _EMBED_RE = re.compile(r"(^|_)embd(\.|_)")
@@ -47,6 +47,26 @@ class ModelProfile:
     n_expert_used: int = 0
     n_vocab: int = 0  # tokens in the vocabulary: the head gives one number for each (0: not known)
     notes: list[str] = field(default_factory=list)
+    # The part of embed_bytes in lookup tables other than the token embedding (Qwen3.8-Flash-Next's
+    # 27 GiB per_layer_token_embd, Gemma's per-layer embeddings). Each token reads a few rows of them,
+    # so when llama.cpp maps the file instead of reading it into RAM, the rest stays on the disk.
+    lookup_bytes: int = 0
+    # Bytes of those tables a token brings in from the disk the first time it is seen: the rows it
+    # looks up, each at least one 4 KiB page (Qwen3.8-Flash-Next: 16 rows of 90 bytes, 64 KiB).
+    lookup_touch_bytes: int = 0
+    # Bytes of routed expert weights of each weight type (ggml's name, e.g. "MXFP4", "IQ3_XXS"). The CPU
+    # computes some types more slowly per byte than others (``Host.expert_type_rates``); empty: not known.
+    expert_types: dict[str, int] = field(default_factory=dict)
+
+    def expert_rate_factor(self, rates: dict[str, float]) -> float:
+        """How fast the CPU runs this model's experts per byte, as a share of its rate for the usual
+        types: the experts' time is the sum over their types of bytes / (that type's rate in ``rates``,
+        1 for a type not listed)."""
+        total = sum(self.expert_types.values())
+        if not total or not rates:
+            return 1.0
+        seconds = sum(b / rates.get(t, 1.0) for t, b in self.expert_types.items())
+        return total / seconds if seconds > 0 else 1.0
 
     @property
     def logits_bytes(self) -> int:
@@ -74,6 +94,22 @@ class ModelProfile:
             + self.head_bytes
             + self.embed_bytes
         )
+
+    def lookup_on_disk(self, ram_bytes: int | None) -> bool:
+        """Whether the lookup tables stay in the model file: ``llamacpp`` has llama.cpp map the file (its
+        default) for a model with lookup tables, so only the rows tokens ask for come into RAM. What the
+        plan keeps in RAM besides them is checked against ``ram_bytes`` by the plan, which may put the
+        rest on the GPUs: on a 32 GiB PC with a 24 GiB card, Qwen3.8-Flash-Next keeps 37-44 GiB besides
+        its 27 GiB of tables, more than the RAM alone."""
+        return bool(self.lookup_bytes and ram_bytes)
+
+    def embed_ram_bytes(self, context: int, ram_bytes: int | None) -> int:
+        """RAM the embedding tables take: all of them, or, with the lookup tables left on the disk,
+        the rows a context of ``context`` new tokens brings in."""
+        if not self.lookup_on_disk(ram_bytes):
+            return self.embed_bytes
+        resident = min(self.lookup_bytes, max(0, context) * self.lookup_touch_bytes)
+        return self.embed_bytes - self.lookup_bytes + resident
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2, ensure_ascii=False)
@@ -116,6 +152,9 @@ class ModelProfile:
             n_expert_used=int(data.get("n_expert_used", 0)),
             n_vocab=int(data.get("n_vocab", 0)),
             notes=list(data.get("notes", [])),
+            lookup_bytes=int(data.get("lookup_gib", 0) * gib),
+            lookup_touch_bytes=int(data.get("lookup_touch_bytes", 0)),
+            expert_types={t: int(v * gib) for t, v in data.get("expert_types_gib", {}).items()},
         )
 
 
@@ -200,11 +239,18 @@ def profile_from_gguf(g: GGUFFile, kv_bytes_per_element: int = 2) -> ModelProfil
 
     dense = [0] * n_layers
     experts = [0] * n_layers
+    expert_types: dict[str, int] = {}
     head = 0
     embed = 0
     not_loaded = 0
     has_output = False
     token_embed = 0
+    lookup = 0
+    lookup_touch = 0
+    page = 4096
+    # Qwen3.8-Flash-Next looks a token up in 16 hashed n-gram tables that share one tensor.
+    heads = g.arch_key("ple.head_vocab_sizes")
+    rows_per_token = len(heads) if isinstance(heads, list) and heads else 1
     notes: list[str] = []
     other: list[str] = []
 
@@ -221,6 +267,8 @@ def profile_from_gguf(g: GGUFFile, kv_bytes_per_element: int = 2) -> ModelProfil
                 continue
             if "_exps." in t.name:
                 experts[i] += t.nbytes
+                name = type_name(t.ggml_type)
+                expert_types[name] = expert_types.get(name, 0) + t.nbytes
             else:
                 dense[i] += t.nbytes
         elif t.name.startswith("output"):
@@ -231,8 +279,14 @@ def profile_from_gguf(g: GGUFFile, kv_bytes_per_element: int = 2) -> ModelProfil
             embed += t.nbytes
             token_embed += t.nbytes
         elif _EMBED_RE.search(t.name):
-            # Other tables a token's row is looked up in (per-layer or n-gram embeddings): kept in RAM too.
+            # Other tables a token's row is looked up in (per-layer or n-gram embeddings): in RAM, or
+            # left in the mapped file (ModelProfile.lookup_on_disk).
             embed += t.nbytes
+            lookup += t.nbytes
+            rows = int(t.shape[-1]) if len(t.shape) >= 2 and t.shape[-1] else 1
+            row = t.nbytes / rows
+            per_row = max(page, -(-int(row) // page) * page)
+            lookup_touch += (rows_per_token if t.name.startswith("per_layer_token_embd") else 1) * per_row
         else:
             other.append(t.name)
 
@@ -334,4 +388,7 @@ def profile_from_gguf(g: GGUFFile, kv_bytes_per_element: int = 2) -> ModelProfil
         n_expert_used=_largest(g.arch_key("expert_used_count", 0)),
         n_vocab=_vocabulary(g),
         notes=notes,
+        lookup_bytes=lookup,
+        lookup_touch_bytes=lookup_touch,
+        expert_types=expert_types,
     )

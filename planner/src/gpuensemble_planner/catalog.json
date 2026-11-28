@@ -1,6 +1,6 @@
 {
   "_comment": "Models GPUEnsemble chooses from, checked by hand. rank is a rough quality order (1 = best) as of 2026-11; edit it or add entries freely. An entry needs id, name, rank, hf_repo and hf_quant; `profile` is optional: without it, `catalog --update` reads the header of the file on Hugging Face (a few MB) and keeps the profile it builds. `pull` downloads the .gguf whose name has hf_quant as a whole word from the hf_repo repository on Hugging Face (all split parts). The app fetches the newest copy of this file from the repository; it uses it when its `updated` date is later than the installed one.",
-  "updated": "2026-11-16",
+  "updated": "2026-11-24",
   "models": [
     {
       "id": "deepseek-v4-flash",
@@ -227,6 +227,28 @@
       "hf_repo": "ggml-org/MiMo-V2.6-Flash-RL-GGUF",
       "hf_quant": "Q2_K",
       "_source": "size from the Hugging Face file list (2026-11-16); the profile is read from the start of the file by `catalog --update`; 2-bit"
+    },
+    {
+      "id": "qwen3.8-flash-next-ista-iq3_xxs",
+      "name": "Qwen3.8-Flash-Next 177B-A6B IQ3_XXS (ISTA)",
+      "rank": 19,
+      "params_b": 176.9,
+      "active_b": 6,
+      "file_gib": 70.63,
+      "hf_repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+      "hf_quant": "IQ3_XXS",
+      "_source": "ISTA-DASLab GSQ-RCO pack (Apache-2.0); sizes from the GGUF header read on the E5 2026-11-24 (embedding tables 27.08 GiB, of which the 26.82 GiB per_layer_token_embd stays on the disk when the file is memory-mapped); quality against Q8_0 (Strata's quant_quality, same top token): IQ3_XXS 84.5%, IQ2_XS between Q2_0 80.6% and IQ3_XXS; 3-bit"
+    },
+    {
+      "id": "qwen3.8-flash-next-ista-iq2_xs",
+      "name": "Qwen3.8-Flash-Next 177B-A6B IQ2_XS (ISTA)",
+      "rank": 19,
+      "params_b": 176.9,
+      "active_b": 6,
+      "file_gib": 63.35,
+      "hf_repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+      "hf_quant": "IQ2_XS",
+      "_source": "ISTA-DASLab GSQ-RCO pack (Apache-2.0); sizes from the GGUF header read on the E5 2026-11-24 (embedding tables 27.08 GiB, of which the 26.82 GiB per_layer_token_embd stays on the disk when the file is memory-mapped); quality against Q8_0 (Strata's quant_quality, same top token): IQ3_XXS 84.5%, IQ2_XS between Q2_0 80.6% and IQ3_XXS; 2-bit"
     },
     {
       "id": "qwen3.8-flash-next-q2",

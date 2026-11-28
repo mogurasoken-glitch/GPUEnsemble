@@ -207,6 +207,22 @@ namespace GPUEnsembleApp
             set => Put("role", value);
         }
 
+        /// <summary>
+        /// How the start button runs models: false = ensemble (one model split over the cards, the default), true =
+        /// conductor mode (a model of its own on each card, directed by a main model on the largest card; <c>up --mode conductor</c>).
+        /// </summary>
+        public static bool Conductor
+        {
+            get => ConcertoOffered && Get("mode") == "conductor";
+            set => Put("mode", value ? "conductor" : null);
+        }
+
+        /// <summary>
+        /// Whether this version offers conductor mode (<c>state</c>'s <c>concerto</c>; false in the public release and
+        /// until the first state is read). Without it the mode switch is hidden and every start is an ensemble.
+        /// </summary>
+        public static bool ConcertoOffered { get; set; }
+
         /// <summary>Whether main PCs on this PC's private home network are let in without asking (on unless turned off).</summary>
         public static bool TrustLan
         {
@@ -285,11 +301,36 @@ namespace GPUEnsembleApp
 
         public string? Best => d.TryGetValue("best", out var v) ? v as string : null;
         public bool LlamaCpp => d.TryGetValue("llama_cpp", out var v) && v is bool b && b;
+        /// <summary>This version offers conductor mode (<c>concerto</c>; a state without the key does not).</summary>
+        public bool Concerto => d.TryGetValue("concerto", out var v) && v is bool b && b;
         public string ModelsDir => Str(d, "models_dir");
         public IEnumerable<Dictionary<string, object>> Gpus => List("gpus");
         public IEnumerable<Dictionary<string, object>> Workers => List("workers");
         public IEnumerable<Dictionary<string, object>> Models => List("models");
         public IEnumerable<string> Notes { get { foreach (var o in Arr("notes")) if (o is string s) yield return s; } }
+
+        /// <summary>The team conductor mode would run here (<c>state</c>'s <c>team</c>): conductor first, then the agents.</summary>
+        public IEnumerable<Dictionary<string, object>> TeamMembers
+        {
+            get
+            {
+                if (d.TryGetValue("team", out var t) && t is Dictionary<string, object> team && team.TryGetValue("members", out var v) && v is object[] a)
+                    foreach (var o in a) if (o is Dictionary<string, object> x) yield return x;
+            }
+        }
+
+        /// <summary>Better-ranked models than the downloaded ones the team uses (<c>team.better</c>): what to propose.</summary>
+        public IEnumerable<Dictionary<string, object>> TeamBetter
+        {
+            get
+            {
+                if (d.TryGetValue("team", out var t) && t is Dictionary<string, object> team && team.TryGetValue("better", out var v) && v is object[] a)
+                    foreach (var o in a) if (o is Dictionary<string, object> x) yield return x;
+            }
+        }
+
+        /// <summary>Why there is no team (too few cards, nothing fits), else "".</summary>
+        public string TeamError => d.TryGetValue("team", out var t) && t is Dictionary<string, object> team ? Str(team, "error") : "";
 
         public Dictionary<string, object>? Model(string id)
         {

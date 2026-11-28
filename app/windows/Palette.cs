@@ -4,7 +4,7 @@ using System.Drawing;
 namespace GPUEnsembleApp
 {
     /// <summary>
-    /// The window's colors. "charcoal" (the default since 2026-11-19) is a warm near-black with smoky gold
+    /// The window's colors. "charcoal" (the default, chosen 2026-11-19) is a warm near-black with smoky gold
     /// buttons; "light" is the earlier near-white look. <c>--theme NAME</c> or <c>theme</c> in app-settings.json picks one.
     /// </summary>
     sealed class Palette

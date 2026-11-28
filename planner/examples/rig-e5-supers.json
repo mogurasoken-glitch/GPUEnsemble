@@ -1,0 +1,45 @@
+{
+  "_comment": "Development rig (E5 PC) since 2026-11-27: 2x Xeon E5-2680 v1 (AVX, no AVX2) + 64 GB DDR3-1600, two RTX 2080 SUPER 8 GB (the display card on PCIe Gen2 x8 at CPU0, the other on Gen2 x4 via a riser at CPU1), CUDA 12.4, driver 560.94, llama.cpp b12375. Fitted on 2026-11-27 to `up` on this PC alone (benchmarks/e5-two-supers-rig.md): gpt-oss-120b 11.79 tokens/s with 49.6 GiB of experts in RAM, Qwen3.8-Flash-Next IQ3_XXS 11.06 with 34.3 GiB, Qwen3.8-27B Q4_K_M 7.46 (6.96 at 4k context) with 10 dense layers on the CPU, Qwen3.5-9B 59.2 on the cards. Changes from rig-e5-turing.json: dense CPU layers 30 GB/s (was 25), no slowdown per GiB of experts in RAM (was 1.6%: the two runs with 34 and 50 GiB in RAM run at the same rate per byte), IQ-type experts at 0.40 of the MXFP4 rate (was 0.33). GPU values are the measured ones of rig-e5-turing.json's SUPER; Qwen3.5-9B, all on the cards, ran 9% below the estimate.",
+  "reserve_gib_per_gpu": 1.0,
+  "gpus": [
+    {
+      "name": "RTX 2080 SUPER 8GB",
+      "vram_gib": 8.0,
+      "bandwidth_gbs": 362,
+      "pcie_gbs": 3.2
+    },
+    {
+      "name": "RTX 2080 SUPER 8GB (riser)",
+      "vram_gib": 8.0,
+      "bandwidth_gbs": 362,
+      "pcie_gbs": 1.6
+    }
+  ],
+  "host": {
+    "ram_for_weights_gib": 52,
+    "cpu_bandwidth_gbs": 30,
+    "cpu_kv_gbs": {
+      "f16": 3.0,
+      "q8_0": 1.9
+    },
+    "_expert_type_rates": "Per byte, the CPU runs experts of these types at this share of expert_bandwidth_gbs (fitted to MXFP4): Qwen3.8-Flash-Next IQ3_XXS generated at 11.06 tokens/s on this rig (benchmarks/e5-two-supers-rig.md).",
+    "expert_type_rates": {
+      "IQ1_S": 0.4,
+      "IQ1_M": 0.4,
+      "IQ2_XXS": 0.4,
+      "IQ2_XS": 0.4,
+      "IQ2_S": 0.4,
+      "IQ3_XXS": 0.4,
+      "IQ3_S": 0.4,
+      "Q2_0": 0.4
+    },
+    "expert_bandwidth_gbs": 23.5,
+    "expert_slowdown_per_gib": 0.0,
+    "expert_path": "auto",
+    "cpu_overhead_ms": 10,
+    "layer_overhead_ms": 0.03,
+    "moe_layer_overhead_ms": 0.22,
+    "last_stage_reserve_gib": 0.03,
+    "threads": 32
+  }
+}

@@ -29,6 +29,8 @@ class UpCase(unittest.TestCase):
             mock.patch.object(cli, "setup", return_value=Install("b1", "cuda", "/opt/llama")),
             mock.patch.object(cli, "_load_model", return_value=QWEN),
             mock.patch.object(cli, "run", return_value=0),
+            # which card has a display is the test PC's own business
+            mock.patch.object(cli.cardkick, "display_cards", return_value=[]),
         ]
         self.mocks = [p.start() for p in patches]
         for p in patches:
@@ -64,6 +66,31 @@ class UpTest(UpCase):
         started = next(line for line in err.splitlines() if line.startswith("starting: "))
         self.assertIn(" -m ", started)
         self.assertTrue(started.endswith("--host 127.0.0.1 --port 8080 -a gpt-oss-120b --metrics"), started)
+
+    def test_the_plan_leaves_room_for_the_process_that_keeps_the_display_card_awake(self) -> None:
+        real_cards, real_plan, seen = cli.cardkick.cards_for, cli.make_plan, []
+
+        def cards_for(plan, devices, mode="auto", displays=None, platform=None):
+            return real_cards(plan, devices, mode, displays or (lambda: [0]), "win32")
+
+        def make_plan(model, devices, host, **kw):
+            seen.append({d.llama_device: d.reserve_bytes for d in devices})
+            return real_plan(model, devices, host, **kw)
+
+        with mock.patch.object(cli.cardkick, "cards_for", side_effect=cards_for), \
+                mock.patch.object(cli, "make_plan", side_effect=make_plan), \
+                mock.patch.object(cli.cardhold, "hold_for", return_value=None):
+            code, err = self.up("--model", "qwen3-32b", "--kick-clocks")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(seen[-1]["CUDA0"], seen[0]["CUDA0"] + cli.cardkick.MEMORY_BYTES)
+            self.assertEqual(seen[-1]["CUDA1"], seen[0]["CUDA1"])
+            self.assertEqual(seen[:-1], [seen[0]] * (len(seen) - 1))
+            for args in (["--model", "qwen3-32b", "--kick-clocks", "--no-hold-clocks"],
+                         ["--model", "qwen3-32b", "--no-kick-clocks"]):
+                del seen[:]
+                code, err = self.up(*args)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(seen, [seen[0]] * len(seen), args)
 
     def test_named_model_and_server_options(self) -> None:
         code, err = self.up("--model", "qwen3-32b", "--port", "9000", "--host", "0.0.0.0", "--", "--jinja")

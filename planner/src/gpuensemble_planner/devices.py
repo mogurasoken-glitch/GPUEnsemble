@@ -79,6 +79,8 @@ class Host:
     # CPU threads for llama.cpp (-t). None leaves llama.cpp's default, which on
     # the E5 rig is 16 of 32 and halves the speed of CPU experts.
     threads: int | None = None
+    # Cores of one processor package (None: unknown); the own engine generates with that many threads.
+    package_cores: int | None = None
     moe_layer_overhead: float = 0.0
     # Extra time per MoE layer whose experts run on the CPU while the rest of
     # the layer runs on a GPU: the hand-over to the CPU and back, every token.
@@ -95,9 +97,21 @@ class Host:
     # per cache type. Much lower than cpu_bandwidth on CPUs without F16C/AVX2.
     # A missing type falls back to cpu_bandwidth.
     cpu_kv_bandwidth: dict[str, float] = field(default_factory=dict)
+    # How fast the CPU runs experts of a weight type per byte, as a share of expert_bandwidth (which
+    # is for MXFP4 and the usual 4-bit types). A type not listed runs at 1. See SLOW_EXPERT_TYPES.
+    expert_type_rates: dict[str, float] = field(default_factory=dict)
 
     def kv_bandwidth(self, kv_type: str) -> float:
         return self.cpu_kv_bandwidth.get(kv_type, self.cpu_bandwidth)
+
+
+# The E5 rig's CPU (AVX, no AVX2) runs the low-bit i-quant types and Q2_0 at about a third of its
+# rate for MXFP4 per byte: their codebook lookups cost more than reading the bytes. Measured on
+# 2026-11-25 (benchmarks/cpu-expert-types.md): llama.cpp's CPU matrix x vector at 25 GB/s for
+# IQ3_XXS and 18 for IQ2_S against 63 for IQ4_NL; and Qwen3.8-Flash-Next IQ3_XXS (experts of seven
+# types, 80% of them in the types below) generating at 8.98 tokens/s where the MXFP4 rate gave 16.4.
+# 0.33 is the share that fits that measurement; it lies between the two types measured alone.
+SLOW_EXPERT_TYPES = {t: 0.33 for t in ("IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "Q2_0")}
 
 
 def effective_bandwidth(name: str, vram_gb: float | None = None) -> float | None:
@@ -268,7 +282,9 @@ def load_rig(path: str) -> tuple[list[Device], Host]:
         expert_slowdown_per_gib=float(h.get("expert_slowdown_per_gib", 0)),
         last_stage_reserve=int(float(h.get("last_stage_reserve_gib", 0)) * GIB),
         threads=int(h["threads"]) if h.get("threads") else None,
+        package_cores=int(h["package_cores"]) if h.get("package_cores") else None,
         cpu_kv_bandwidth={t: float(v) * 1e9 for t, v in h.get("cpu_kv_gbs", {}).items()},
+        expert_type_rates={t: float(v) for t, v in h.get("expert_type_rates", {}).items()},
     )
     if host.expert_path not in ("auto", "cpu", "stream"):
         raise ValueError(f"host.expert_path must be auto, cpu or stream, not {host.expert_path!r}")
@@ -516,6 +532,15 @@ def detect_gpus(install=None, run: Callable = subprocess.run, nvidia: Callable |
 
 def physical_ram_bytes() -> int | None:
     """Total RAM of this computer, or None if it cannot be read."""
+    return _ram_bytes(available=False)
+
+
+def available_ram_bytes() -> int | None:
+    """RAM other programs leave free right now (Windows' available memory, Linux's MemAvailable), or None."""
+    return _ram_bytes(available=True)
+
+
+def _ram_bytes(available: bool) -> int | None:
     if sys.platform == "win32":
         import ctypes
 
@@ -535,12 +560,88 @@ def physical_ram_bytes() -> int | None:
         status = MemoryStatus()
         status.dwLength = ctypes.sizeof(MemoryStatus)
         if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            return int(status.ullTotalPhys)
+            return int(status.ullAvailPhys if available else status.ullTotalPhys)
+        return None
+    if available:
+        try:
+            with open("/proc/meminfo", encoding="ascii") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
         return None
     try:
         return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     except (AttributeError, ValueError, OSError):
         return None
+
+
+def cpu_topology(cpuinfo: str = "/proc/cpuinfo") -> tuple[int, int] | None:
+    """(processor packages, cores in all of them) of this computer, or None if it cannot be read."""
+    if sys.platform == "win32":
+        import ctypes
+        import struct
+
+        def count(relation: int) -> int:
+            call = ctypes.windll.kernel32.GetLogicalProcessorInformationEx
+            size = ctypes.c_ulong(0)
+            call(relation, None, ctypes.byref(size))
+            if size.value == 0:
+                return 0
+            buf = ctypes.create_string_buffer(size.value)
+            if not call(relation, buf, ctypes.byref(size)):
+                return 0
+            n = at = 0
+            while at + 8 <= size.value:  # each record: its relation, its size, then what it describes
+                step = struct.unpack_from("<II", buf, at)[1]
+                if step <= 0:
+                    break
+                n += 1
+                at += step
+            return n
+
+        try:
+            cores, packages = count(0), count(3)  # RelationProcessorCore, RelationProcessorPackage
+        except (OSError, AttributeError, struct.error):
+            return None
+        return (packages, cores) if cores > 0 and packages > 0 else None
+    try:
+        with open(cpuinfo, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    cores: set[tuple[str, str]] = set()
+    package = core = None
+    for line in text.splitlines() + [""]:
+        key, _, value = (part.strip() for part in line.partition(":"))
+        if key == "physical id":
+            package = value
+        elif key == "core id":
+            core = value
+        elif not line.strip():
+            if package is not None and core is not None:
+                cores.add((package, core))
+            package = core = None
+    if not cores:
+        return None
+    return len({p for p, _ in cores}), len(cores)
+
+
+def package_cores(logical: int | None, topology: tuple[int, int] | None) -> int | None:
+    """The cores of one processor package (never more than the logical processors), or None when unknown.
+
+    GPUEnsemble's own engine generates with that many threads: on the development PC (two packages of
+    8 cores, 32 logical processors) 8 threads generated 14.1-14.2 tokens/s where 16 gave 13.6-13.8 and
+    32 gave 12.8. llama.cpp keeps every logical processor: it generated a little faster with fewer too,
+    but read a 4000-token prompt in 91 s with 8 threads and 64 s with 16 where 32 took 50 s
+    (engine/README.md, experiments 42 to 45).
+    """
+    if not topology:
+        return None
+    packages, cores = topology
+    n = max(1, cores // max(1, packages))
+    return min(n, logical) if logical else n
 
 
 def ram_for_weights(total: int) -> int:
@@ -551,6 +652,20 @@ def ram_for_weights(total: int) -> int:
     still hold the embedding table and a few layers (8 GiB gives 4).
     """
     return max(0, total - max(min(8 * GIB, total // 2), total // 5))
+
+
+# RAM kept free beyond what the plan puts in RAM, when the plan is held to the RAM free right now:
+# besides the weights, llama.cpp takes buffers and the mapped file's pages of its own. On the 4090 PC
+# (32 GB, 2026-11-26) a plan with 17.7 GiB in RAM grew llama-bench to 18.9 GiB while loading
+# Qwen3.8-Flash-Next IQ2_XS, and 20.1 GiB free fell to 1.3 (benchmarks/ram-free-now.md).
+FREE_RAM_MARGIN = 3 * GIB
+
+
+def ram_for_weights_now(ram: int, available: int | None) -> int:
+    """``ram`` (the share of the PC's RAM for weights), or less when other programs leave less free now."""
+    if available is None:
+        return ram
+    return max(0, min(ram, available - FREE_RAM_MARGIN))
 
 
 def detect_host(ram_gib: float | None = None) -> Host:
@@ -581,5 +696,7 @@ def detect_host(ram_gib: float | None = None) -> Host:
         expert_slowdown_per_gib=0.016,
         last_stage_reserve=int(0.03 * GIB),
         threads=os.cpu_count(),
+        package_cores=package_cores(os.cpu_count(), cpu_topology()),
         cpu_kv_bandwidth={"f16": 3.0e9, "q8_0": 1.9e9},
+        expert_type_rates=dict(SLOW_EXPERT_TYPES),
     )

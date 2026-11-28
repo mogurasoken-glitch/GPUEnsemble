@@ -1,5 +1,6 @@
 import dataclasses
 import os
+import sys
 import unittest
 
 from gpuensemble_planner.devices import (DETECTED_FREE_MARGIN, GIB, Device, Host, detect_host, known_bandwidth,
@@ -262,6 +263,26 @@ class DetectTest(unittest.TestCase):
         host = detect_host()
         self.assertGreater(host.ram_bytes, 0)
         self.assertEqual(host.threads, os.cpu_count())
+
+    def test_cpu_topology_from_cpuinfo(self) -> None:
+        import tempfile
+        from gpuensemble_planner.devices import cpu_topology, package_cores
+        if sys.platform == "win32":
+            found = cpu_topology()
+            self.assertTrue(found is None or (found[0] >= 1 and found[1] >= found[0]))
+        else:
+            # two packages of two cores, each core twice (hyper-threading)
+            blocks = [f"processor\t: {i}\nphysical id\t: {i % 2}\ncore id\t\t: {(i // 2) % 2}\n" for i in range(8)]
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "cpuinfo")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(blocks) + "\n")
+                self.assertEqual(cpu_topology(path), (2, 4))
+                self.assertIsNone(cpu_topology(os.path.join(tmp, "none")))
+        self.assertEqual(package_cores(32, (2, 16)), 8)   # the development PC
+        self.assertEqual(package_cores(12, (1, 6)), 6)
+        self.assertEqual(package_cores(4, (1, 8)), 4)     # never more than the logical processors
+        self.assertIsNone(package_cores(12, None))
         self.assertEqual(detect_host(ram_gib=40).ram_bytes, 40 * GIB)
 
 

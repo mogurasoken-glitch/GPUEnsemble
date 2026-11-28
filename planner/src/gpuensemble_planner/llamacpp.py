@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from .childproc import spawn
 from .devices import Device
 from .model import ModelProfile
-from .plan import BATCH_FOR_LARGER_UBATCH, MOE_OFFLOAD_MIN_BATCH, UBATCH, Plan, streams_cpu_weights
+from .plan import BATCH_FOR_LARGER_UBATCH, UBATCH, Plan, offload_min_batch, streams_cpu_weights
 
 ALL_LAYERS = 999
 
@@ -48,6 +48,7 @@ class LlamaCommand:
     cpu_expert_layers: list[int] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     rpc_servers: list[str] = field(default_factory=list)  # host:port of each --rpc server
+    path_first: list[str] = field(default_factory=list)  # folders put first on PATH (where Windows finds DLLs)
 
     def shell(self, exe: str, windows: bool = False, model: str | None = None,
               extra: list[str] | None = None) -> str:
@@ -185,7 +186,13 @@ def llama_command(
     if cpu_experts:
         gpu_moe = [i for s in stages for i in range(s.first_layer, s.last_layer + 1) if i not in cpu_experts]
         notes.append(f"experts of {len(cpu_experts)} layers run on the CPU; {len(gpu_moe)} layers keep them on a GPU")
-    if tool == "server" and ram_bytes and model.total_weight_bytes > ram_bytes:
+    if tool == "server" and model.lookup_on_disk(ram_bytes) and model.total_weight_bytes > ram_bytes:
+        # A model with lookup tables (Qwen3.8-Flash-Next: 27 GiB of n-gram rows of which a token reads 16),
+        # whose plan keeps the rest within the RAM for weights. Mapped, the rows no token has asked for stay on the disk; read into
+        # RAM, the tables alone would take more than half of a 64 GiB PC.
+        notes.append(f"the model file is memory-mapped: its {model.lookup_bytes / 1024**3:.1f} GiB of lookup tables "
+                     "stay on the disk and are read a few rows at a time")
+    elif tool == "server" and ram_bytes and model.total_weight_bytes > ram_bytes:
         # The model is larger than the RAM set aside for weights. With mmap the
         # whole file stays mapped (GPU tensors too) and the OS keeps evicting
         # CPU expert pages: on the E5 rig gpt-oss-120b fell to 6.7 tok/s on new
@@ -197,7 +204,7 @@ def llama_command(
     env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
     if cpu_experts and plan.ubatch > UBATCH and streams_cpu_weights(plan, model, devices):
         # Short prompts stay on the CPU: copying their experts to the GPU takes longer than computing them.
-        env["GGML_OP_OFFLOAD_MIN_BATCH"] = str(MOE_OFFLOAD_MIN_BATCH)
+        env["GGML_OP_OFFLOAD_MIN_BATCH"] = str(offload_min_batch(plan))
     return LlamaCommand(args=args, env=env, cpu_expert_layers=cpu_experts, notes=notes,
                         rpc_servers=servers)
 
@@ -224,8 +231,8 @@ class Stopped(Exception):
 
 def wait_ready(host: str, port: int, proc: "subprocess.Popen | None" = None,
                timeout: float = READY_TIMEOUT, poll: float = 2.0, say=None, every: float = 60.0,
-               stop=None) -> float:
-    """Wait until llama-server answers /health with 200. Returns the seconds waited.
+               stop=None, name: str = "llama-server") -> float:
+    """Wait until llama-server (or the server called ``name``) answers /health with 200. Returns the seconds waited.
 
     Stops early with RuntimeError if ``proc`` exits while loading. With ``say``,
     tells every ``every`` seconds that it is still loading, since llama-server
@@ -244,7 +251,7 @@ def wait_ready(host: str, port: int, proc: "subprocess.Popen | None" = None,
         if stop is not None and stop.is_set():
             raise Stopped()
         if proc is not None and proc.poll() is not None:
-            raise RuntimeError(f"llama-server exited with code {proc.returncode} while loading")
+            raise RuntimeError(f"{name} exited with code {proc.returncode} while loading")
         try:
             with urllib.request.urlopen(base + "/health", timeout=5) as r:
                 if r.status == 200:
@@ -284,18 +291,27 @@ WARMUP_PROMPTS = (1, 4, 12, 24, 48, 96, 192, 512)
 
 def warm_up(host: str, port: int, sizes: tuple[int, ...] = WARMUP_PROMPTS, timeout: float = 900.0) -> float:
     """Send short completions of several prompt lengths so that the GPU kernels
-    are compiled before the first real request. Returns the seconds it took."""
+    are compiled before the first real request, then one chat message so that
+    the chat template's start is in the prompt cache. Returns the seconds it took."""
     import json
     import time
     import urllib.request
 
-    start = time.monotonic()
-    for n in sizes:
-        body = json.dumps({"prompt": " ".join(["hello"] * n), "n_predict": 2, "cache_prompt": False}).encode()
-        req = urllib.request.Request(f"http://{host}:{port}/completion", data=body,
+    def post(path: str, body: dict) -> None:
+        req = urllib.request.Request(f"http://{host}:{port}{path}", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             r.read()
+
+    start = time.monotonic()
+    for n in sizes:
+        post("/completion", {"prompt": " ".join(["hello"] * n), "n_predict": 2, "cache_prompt": False})
+    # Last, one chat message, kept in the prompt cache: the chat template's own start (Qwen3.8-Flash-Next's adds a
+    # 42-token system prompt to every conversation) is then read already when the first question comes. On the E5
+    # a short first question took 3.7-4.4 s to its first token without it, 1.5-2.3 s with it
+    # (benchmarks/first-token.md).
+    post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1,
+                                  "cache_prompt": True})
     return time.monotonic() - start
 
 
@@ -379,6 +395,8 @@ def run(exe: str, command: LlamaCommand, model_path: str, extra: list[str] | Non
     import threading
 
     env = dict(os.environ, **command.env, **cuda_cache_env())
+    if command.path_first:
+        env["PATH"] = os.pathsep.join([*command.path_first, env.get("PATH", "")])
     argv = [exe, "-m", model_path, *command.args, *(extra or [])]
     # gpue-server (GPUEnsemble's own engine) takes the same -m/--host/--port and answers the same /health
     server = any(name in os.path.basename(exe).lower() for name in ("llama-server", "gpue-server"))
@@ -395,7 +413,8 @@ def run(exe: str, command: LlamaCommand, model_path: str, extra: list[str] | Non
             return _wait(proc, stop)
         host, port = _server_address(argv)
         try:
-            seconds = wait_ready(host, port, proc, timeout=ready_timeout, say=log.say, stop=stop)
+            seconds = wait_ready(host, port, proc, timeout=ready_timeout, say=log.say, stop=stop,
+                                 name="gpue-server" if "gpue-server" in os.path.basename(exe).lower() else "llama-server")
             timing = f"loaded in {seconds:.0f} s"
             if warmup:
                 log.say(f"loaded in {seconds:.0f} s; warming up (the first start on a PC compiles GPU kernels, "

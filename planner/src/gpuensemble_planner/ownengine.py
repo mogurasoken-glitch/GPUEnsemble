@@ -3,8 +3,11 @@
 The engine reads long prompts faster than llama.cpp when most expert weights
 stay in RAM: it places the layers on the cards in turn and streams each layer's
 experts to its card while the other card computes. It runs gpt-oss models on
-NVIDIA cards of this PC only, and it is not part of the release: ``up --engine
-own`` needs the path of a ``gpue-server`` built by hand.
+NVIDIA cards of this PC. The Windows zip carries a build of it (a beta, since v0.1.2), used with
+``up --engine auto`` or ``own``; elsewhere ``up --engine own`` needs the path of a ``gpue-server`` built
+by hand. A card on another PC
+(a worker's rpc-server) takes the first layers whole, with their experts; that
+needs a ``gpue-server`` built with ``-DGGML_RPC=ON``.
 
 The placement here is the one measured on the development PC (gpt-oss-120b on
 an 11 GB and an 8 GB card: experts of the last five layers on the cards, the
@@ -28,6 +31,89 @@ RING_SLOTS = 1
 # The engine's measurements ran with 16 threads on a PC with 16 cores (32 with hyper-threading). One
 # run with 32 generated at 6.6-6.7 tokens/s where runs with 16 gave 6.4-8.1: not compared properly yet.
 MAX_THREADS = 16
+
+
+def has_avx2(platform: str | None = None) -> bool:
+    """Whether this PC's processor has AVX2 (the zip's engine has a build for processors without it)."""
+    import sys
+
+    platform = platform or sys.platform
+    try:
+        if platform == "win32":
+            import ctypes
+
+            return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))  # PF_AVX2_INSTRUCTIONS_AVAILABLE
+        with open("/proc/cpuinfo", encoding="ascii", errors="replace") as f:
+            return " avx2" in f.read()
+    except (OSError, AttributeError):
+        return True
+
+
+def find_engine(home: str, executable: str | None = None, avx2: bool | None = None) -> str | None:
+    """The ``gpue-server`` to run: one put into the GPUEnsemble home by hand (``<home>/engine/``), else the
+    one the Windows zip carries (``engine/`` beside the zip's ``python`` folder), if there is one.
+
+    The zip's engine folder holds the shared libraries, and ``avx2/`` and ``avx/`` each a gpue-server with
+    the CPU library built for those processors (the development PC's has AVX but not AVX2)."""
+    import os
+    import sys
+
+    folders = [os.path.join(home, "engine")]
+    python_dir = os.path.dirname(os.path.abspath(executable or sys.executable))
+    if os.path.basename(python_dir).lower() == "python":  # the zip's embeddable Python
+        folders.append(os.path.join(os.path.dirname(python_dir), "engine"))
+    for folder in folders:
+        if os.path.isdir(os.path.join(folder, "avx2")):
+            avx2 = has_avx2() if avx2 is None else avx2
+            folder = os.path.join(folder, "avx2" if avx2 else "avx")
+        for name in ("gpue-server.exe", "gpue-server"):
+            path = os.path.join(folder, name)
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def engine_runtime_folders(exe: str, llama_cpp, platform: str | None = None) -> list[str]:
+    """Folders to put first on PATH for the ``gpue-server`` at ``exe`` (Windows looks for DLLs there):
+
+    * the zip's engine folder, when ``exe`` is one of its CPU builds (``engine/avx2/``): the shared libraries
+      (ggml, its CUDA library, llama) are one level up;
+    * the folder of the llama.cpp ``up`` installs (``llama_cpp()`` gives that install, setting it up if
+      needed), when no CUDA runtime is beside the engine: the zip's build is made against CUDA 12.4 like that
+      llama.cpp and leaves cudart and cuBLAS out (they are hundreds of MB).
+
+    Nothing outside Windows."""
+    import glob
+    import os
+    import sys
+
+    if (platform or sys.platform) != "win32":
+        return []
+    here = os.path.dirname(os.path.abspath(exe))
+    folders = []
+    up = os.path.dirname(here)
+    if os.path.basename(here).lower() in ("avx2", "avx") and glob.glob(os.path.join(up, "ggml*.dll")):
+        folders.append(up)
+    if not any(glob.glob(os.path.join(f, "cudart64_*.dll")) for f in [here, *folders]):
+        folders.append(llama_cpp().folder)
+    return folders
+
+
+def engine_features(exe: str, run=None) -> set[str] | None:
+    """What the ``gpue-server`` at ``exe`` says it can do (``--features``): "rpc" when it reaches cards on
+    other PCs. None for a build that does not know the question, or that does not start."""
+    import subprocess
+
+    try:
+        out = (run or subprocess.run)([exe, "--features"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    for line in (out.stdout or "").splitlines():
+        if line.startswith("gpue-server features:"):
+            return set(line.split(":", 1)[1].split())
+    return None
 
 
 def _ranges(layers: list[int]) -> str:
@@ -75,34 +161,76 @@ class Placement:
     host_expert_bytes: int
     gather: int | None  # index in ``cards`` of the card that computes the attention of generated tokens
     notes: list[str] = field(default_factory=list)
+    n_remote: int = 0  # the first cards of ``cards`` are on other PCs and hold runs of whole layers
 
 
 def engine_placement(model: ModelProfile, devices: list[Device], context: int,
-                     ram_bytes: int | None = None) -> Placement:
+                     ram_bytes: int | None = None, make_room: bool | None = None) -> Placement:
     """The own engine's placement of ``model`` on the local NVIDIA cards among ``devices``.
 
     ``ram_bytes`` is the RAM that weights may fill (``Host.ram_bytes``); without it RAM is not checked.
-    Raises ``PlanError`` when the engine cannot run it.
+    ``make_room``: when the last card has no room for the copies that let generated tokens compute their
+    attention on it alone, it gives experts back to RAM until they fit. Left out, that is done when the
+    RAM allows it. Raises ``PlanError`` when the engine cannot run it.
     """
+    if make_room is None:
+        # Measured on the development PC (two 8 GB cards and a 24 GB card of another PC, experiment 64):
+        # 14.3-14.9 tokens/s as placed, 16.6-17.1 with one more layer of experts in RAM and the attention
+        # gathered.
+        try:
+            return engine_placement(model, devices, context, ram_bytes, make_room=True)
+        except PlanError:
+            return engine_placement(model, devices, context, ram_bytes, make_room=False)
     if model.architecture != "gpt-oss" or not model.is_moe:
         raise PlanError(f"the own engine runs gpt-oss models only (this one is {model.architecture})")
-    cards = [d for d in devices if not d.is_remote and (d.llama_device or "").startswith("CUDA")]
-    if not cards:
+    local = [d for d in devices if not d.is_remote and (d.llama_device or "").startswith("CUDA")]
+    if not local:
         raise PlanError("the own engine needs an NVIDIA card in this PC")
-    # the smallest card first: the layers go to the cards in turn, and the last layer and the output
+    # Cards on other PCs (an experiment: gpue-server built with GGML_RPC reaches a worker's rpc-server and
+    # uses its first card). Such a card cannot take experts streamed from this PC's RAM, so it holds whole
+    # layers with their experts, as one run from layer 0: a prompt chunk then crosses the network once.
+    # Measured on the development PC with a 24 GB card at another site: 12 layers there, generation
+    # 10.9-11.2 tokens/s against 9.7, and 19.7 GiB of RAM free against 0.8.
+    remote: list[Device] = []
+    for d in devices:
+        if d.is_remote and all(d.rpc != r.rpc for r in remote):
+            remote.append(d)
+    # the smallest local card first: the layers go to the cards in turn, and the last layer and the output
     # (the larger share) then land on the largest card
-    cards.sort(key=lambda d: d.usable_bytes)
+    local.sort(key=lambda d: d.usable_bytes)
     n = model.n_layers
-    on_card: list[list[int]] = [[] for _ in cards]
-    for il in range(n):
-        on_card[il % len(cards)].append(il)
-    last = (n - 1) % len(cards)
     slot = max(lp.expert_bytes for lp in model.layers)
 
     host_experts = set(range(n))
     shares: list[CardShare] = []
-    left: list[int] = []  # per card: bytes free after everything below
-    for i, dev in enumerate(cards):
+    at = 0
+    for dev in remote:
+        room = dev.usable_bytes - GRAPH_BYTES
+        mine: list[int] = []
+        weights = kv = 0
+        while at < n - len(local):  # every local card keeps a layer
+            lp = model.layers[at]
+            need = lp.dense_bytes + lp.expert_bytes + _kv_bytes(model, at, context)
+            if need > room:
+                break
+            room -= need
+            weights += lp.dense_bytes + lp.expert_bytes
+            kv += _kv_bytes(model, at, context)
+            host_experts.discard(at)
+            mine.append(at)
+            at += 1
+        if not mine:
+            break  # (a card too small for a layer ends the run: the layers after it would not be a run)
+        shares.append(CardShare(dev.name, "rpc:" + dev.rpc, mine, list(mine), weights, kv, GRAPH_BYTES, 0,
+                                dev.usable_bytes))
+    n_remote = len(shares)
+
+    on_card: list[list[int]] = [[] for _ in local]
+    for k, il in enumerate(range(at, n)):
+        on_card[k % len(local)].append(il)
+    last = (n - at - 1) % len(local)
+    left: list[int] = []  # per local card: bytes free after everything below
+    for i, dev in enumerate(local):
         weights = sum(model.layers[il].dense_bytes for il in on_card[i]) + (model.head_bytes if i == last else 0)
         kv = sum(_kv_bytes(model, il, context) for il in on_card[i])
         work = GRAPH_BYTES + RING_SLOTS * slot
@@ -122,13 +250,15 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
         left.append(room)
         shares.append(CardShare(dev.name, dev.llama_device, on_card[i], sorted(kept), weights, kv, work, 0,
                                 dev.usable_bytes))
+    cards = local  # (what follows is about this PC's cards; in ``shares`` they come after the remote ones)
 
     # Generated tokens compute their attention on the last card alone. With the layers on the cards in
     # turn, a generated token makes each card work in short bursts, and a card that drives a display
     # clocks down between them (engine/README.md: 7.3 -> 9.9 tokens/s on the development PC). The card
     # then holds a second copy of the other cards' layers whose experts are in RAM, without the experts,
-    # and of their keys and values. No expert leaves a card for this: without the room, generation keeps
-    # the placement, and a small kernel keeps the last card busy instead (8.4-8.9 tokens/s there).
+    # and of their keys and values. Without the room for them the card gives experts back to RAM
+    # (``make_room``) when RAM has the room; else generation keeps the placement, and a small kernel
+    # keeps the last card busy instead (8.4-8.9 tokens/s there).
     # With the attention gathered, the card holds its clocks through an answer only when it starts the
     # answer with them up: after a short further question it started low and stayed low (7.9 tokens/s).
     # The same small kernel therefore runs for the first two seconds of every answer (the engine sees
@@ -137,9 +267,17 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
     if len(cards) > 1:
         twins = sum(model.layers[il].dense_bytes + _kv_bytes(model, il, context)
                     for il in sorted(host_experts) if il not in on_card[last])
+        # (``make_room``: the last card gives its experts back to RAM, the first layer's first, until the
+        # copies fit)
+        mine = shares[n_remote + last]
+        while make_room and twins > left[last] and mine.expert_layers:
+            il = mine.expert_layers.pop(0)
+            host_experts.add(il)
+            mine.weight_bytes -= model.layers[il].expert_bytes
+            left[last] += model.layers[il].expert_bytes
         if twins <= left[last]:
-            gather = last
-            shares[last].copy_bytes = twins
+            gather = n_remote + last
+            shares[gather].copy_bytes = twins
 
     # The experts that stay off the cards are read into RAM whole (--ram). On the development PC 49.0 GiB
     # of them left about 1 GiB of 64 free while a long prompt ran, so no more than the planner's own
@@ -153,11 +291,11 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
     if gather is not None:
         notes.append(f"generated tokens compute their attention on {shares[gather].device}")
     notes.append("the model is read into RAM; loading takes several minutes")
-    return Placement(model.name, context, shares, sorted(host_experts), in_ram, gather, notes)
+    return Placement(model.name, context, shares, sorted(host_experts), in_ram, gather, notes, n_remote)
 
 
 def engine_command(model: ModelProfile, devices: list[Device], context: int, threads: int | None = None,
-                   placement: Placement | None = None) -> LlamaCommand:
+                   placement: Placement | None = None, gen_threads: int | None = None) -> LlamaCommand:
     """The ``gpue-server`` arguments and environment for ``model`` on the local NVIDIA cards among ``devices``.
 
     Raises ``PlanError`` when the engine cannot run it. ``cpu_expert_layers``
@@ -167,9 +305,12 @@ def engine_command(model: ModelProfile, devices: list[Device], context: int, thr
     # --layers counts the last layers of the model and the output; with --alternate only the total
     # and one count per card matter
     counts = [len(share.layers) for share in p.cards]
-    counts[(model.n_layers - 1) % len(p.cards)] += 1
+    n_local = len(p.cards) - p.n_remote
+    n_placed = sum(counts) - sum(counts[:p.n_remote])
+    counts[p.n_remote + (n_placed - 1) % n_local] += 1
     args = ["--devices", ",".join(share.llama_device for share in p.cards), "--layers", ",".join(str(c) for c in counts),
-            "--alternate", "--ring", str(RING_SLOTS), "--ram", "--flash",
+            "--alternate"] + (["--block-first", str(p.n_remote)] if p.n_remote else []) + [
+            "--ring", str(RING_SLOTS), "--ram", "--flash",
             "--min-batch", str(MIN_BATCH), "--chunk", str(CHUNK), "-c", str(context)]
     if p.host_expert_layers:
         args += ["--host-experts", _ranges(p.host_expert_layers)]
@@ -177,13 +318,36 @@ def engine_command(model: ModelProfile, devices: list[Device], context: int, thr
         args += ["--gen-device", str(p.gather)]
     if threads:
         args += ["-t", str(min(threads, MAX_THREADS))]
+        # a generated token wants the cores of one processor only (measured with 8 of 16: 14.1-14.2
+        # against 13.6-13.8 tokens/s); prompts keep all the threads
+        if gen_threads and gen_threads < min(threads, MAX_THREADS):
+            args += ["--gen-threads", str(gen_threads)]
     env = {
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
         "GGML_OP_OFFLOAD_MIN_BATCH": str(MIN_BATCH),
-        # A small kernel that keeps the last card busy while tokens are generated, so its clocks stay
-        # up. With two or more cards it runs on a backend of its own (the fifth field), because the
-        # engine holds the cards for a whole token: all through an answer when generation keeps the
-        # placement, at the start of an answer when the attention is gathered on the last card.
-        "GPUE_AWAKE": f"0,512,{len(p.cards) - 1}" + (",0,1" if len(p.cards) > 1 else ""),
+        # A small kernel that keeps one card busy while tokens are generated, so its clocks stay up: the
+        # card the attention is gathered on, else the last card. With two or more cards it runs on a
+        # backend of its own (the fifth field), because the engine holds the cards for a whole token: all
+        # through an answer when generation keeps the placement, at the start of an answer when the
+        # attention is gathered. (The gathering card is the one with the last layer, which is not always
+        # the last device: with 25 layers on two local cards it is the first of them. The kernel then ran
+        # on the other card, and the gathering card sat at its low clock: 8.1-8.3 tokens/s, experiment 47.)
+        "GPUE_AWAKE": f"0,512,{p.gather if p.gather is not None else len(p.cards) - 1}"
+                      + (",0,1" if len(p.cards) > 1 else ""),
+        # While tokens are generated, each local card computes the experts of the layer its ring slot
+        # still holds from the prompt (measured with a third card on another PC: 12.3-12.7 -> 13.2-13.5
+        # tokens/s).
+        "GPUE_PARK": "1",
     }
+    if p.gather is not None:
+        # With the attention gathered, the card still dropped its clocks some seconds into an answer;
+        # the kernel works again for 300 ms every 3 s (measured with a third card on another PC: 13.1-13.4
+        # against 11.9-12.4 tokens/s, and no drop to the low clock).
+        env["GPUE_KICK_EVERY_MS"] = "3000"
+        env["GPUE_KICK_AGAIN_MS"] = "300"
+    if p.host_expert_layers:
+        # On a PC with two or more processors, each processor computes the experts kept in RAM from its
+        # own memory (measured on two 8-core processors with a card of another PC added: 12.0-13.2 ->
+        # 15.2-15.5 tokens/s, experiment 63). The engine does nothing with it on a PC with one.
+        env["GPUE_SPLIT"] = "auto"
     return LlamaCommand(args=args, env=env, cpu_expert_layers=list(p.host_expert_layers), notes=list(p.notes))

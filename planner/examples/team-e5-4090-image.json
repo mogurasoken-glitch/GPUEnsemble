@@ -1,0 +1,8 @@
+{
+  "_comment": "Conductor mode with a picture member: the main model on the 4090 PC (worker --serve), a language agent on the E5's 2080 Ti, Z-Image-Turbo (stable-diffusion.cpp) on the 2080 SUPER. up --mode conductor --team team-e5-4090-image.json --remote auto:100.64.0.20",
+  "conductor": {"model": "qwen3.8-27b", "gpu": "remote"},
+  "agents": [
+    {"name": "code", "role": "code", "model": "gpt-oss-20b", "gpu": "CUDA0"},
+    {"name": "image", "role": "image", "model": "z-image-turbo", "gpu": "CUDA1"}
+  ]
+}

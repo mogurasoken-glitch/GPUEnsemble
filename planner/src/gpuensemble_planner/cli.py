@@ -12,6 +12,11 @@
     up [--model ID|FILE]             all of it: pick the best model for this PC (or the one
                                      given), download it and llama.cpp if needed, place it on
                                      the GPUs and start llama-server
+    up --mode conductor [--team FILE]
+                                     a model of its own on each card, and a main model that
+                                     asks them as agents (experimental; the team is picked
+                                     from the cards and the catalog unless a file is given)
+    team [--save FILE]               the team conductor mode would pick for these cards
     models                           list the catalog and which models are downloaded
     catalog --update                 bring the list of models up to date (repository, Hugging Face)
     catalog --add REPO [--quant Q]   put any GGUF model on Hugging Face on this PC's own list
@@ -46,20 +51,22 @@ import sys
 import time
 import webbrowser
 
-from .devices import GIB, detect_gpus, detect_host, is_loopback, load_gpus, load_rig, other_cards
+from .devices import (GIB, available_ram_bytes, detect_gpus, detect_host, is_loopback, load_gpus, load_rig, other_cards,
+                      ram_for_weights_now)
 from .discovery import discovery_port, find_workers, is_this_pc, measure_rtt, one_address_each
 from .fetch import Piece, ask_to_fetch, stage_tensors
 from .gguf import GGUFError, read_model
 from .hub import find_local, home_dir, models_dir, pull, source_url
 from .llamabin import DEFAULT_TAG, installed, setup
 from .model import ModelProfile, profile_from_gguf
-from .llamacpp import READY_TIMEOUT, llama_command, run
-from .ownengine import CHUNK, Placement, engine_command, engine_placement
+from .llamacpp import READY_TIMEOUT, LineLog, llama_command, run
+from .ownengine import (CHUNK, Placement, engine_command, engine_features, engine_placement, engine_runtime_folders,
+                        find_engine)
 from .plan import Plan, PlanError, make_plan, remote_load_seconds, serving_pc
 from .recommend import MIN_SPEED, evaluate, format_table, load_catalog, pick
 from .remote import profile_of
 from . import __version__
-from . import appstate, boost, cardhold, catalogs, homelan, monitor, serving, tailscale, worker
+from . import appstate, boost, cardhold, cardkick, catalogs, conductor, homelan, hub, imagegen, monitor, preview, serving, tailscale, worker
 
 # How the user starts this program, for the commands it suggests. The Windows
 # zip's launcher sets it to gpuensemble.cmd.
@@ -204,6 +211,16 @@ def _hardware(args: argparse.Namespace, wait: float = 0.0, install: bool = False
         log = lambda s: print(s, file=sys.stderr, flush=True)  # noqa: E731
         devices, notes = local_gpus(log, install)
         host = detect_host(args.ram_gib)
+        if args.ram_gib is None:
+            # Other programs may hold more than the share left to them (a 32 GB PC with a browser open
+            # had 20 GiB free, not 24): plan with what is free now, as the model has to fit it now.
+            share = host.ram_bytes
+            free = available_ram_bytes()
+            host.ram_bytes = ram_for_weights_now(share, free)
+            if host.ram_bytes < share and free is not None:
+                notes.append(f"other programs hold more RAM than usual ({free / GIB:.1f} GiB free now): plans keep "
+                             f"{host.ram_bytes / GIB:.1f} GiB of weights in RAM instead of {share / GIB:.1f}; "
+                             "closing programs lets larger models fit")
         print(f"detected: {len(devices)} GPU(s), {host.ram_bytes / GIB:.0f} GiB of RAM for weights, "
               f"{host.threads} CPU threads (a rig file gives better speed estimates)", file=sys.stderr)
         for note in notes:
@@ -576,12 +593,25 @@ def _start_there(args: argparse.Namespace, entry: dict, devices, host, log) -> i
 def _up(args: argparse.Namespace) -> int:
     """detect -> recommend -> pull -> setup -> plan on the real file -> llama-server."""
     log = lambda s: print(s, file=sys.stderr, flush=True)  # noqa: E731
-    own = getattr(args, "engine", "llama.cpp") == "own"  # GPUEnsemble's own engine instead of llama-server
+    if getattr(args, "mode", "ensemble") == "conductor":
+        return _up_conductor(args, log)
+    # GPUEnsemble's own engine instead of llama-server: asked for (own), or used when it can run this
+    # model on this PC and left for llama.cpp when it cannot (auto)
+    engine = getattr(args, "engine", "llama.cpp")
+    own, auto = engine in ("own", "auto"), engine == "auto"
+    engine_exe = None
+    if own:
+        engine_exe = (getattr(args, "engine_exe", None) or os.environ.get("GPUENSEMBLE_ENGINE_EXE")
+                      or find_engine(home_dir()))
+        if auto and not engine_exe:
+            own = False  # (no gpue-server on this PC: nothing to say)
     try:
         # Someone at the console can walk over to a worker and type y there the first time.
         wait = APPROVAL_WAIT if not args.yes and sys.stdin.isatty() else 0.0
         devices, host = _hardware(args, wait, install=True)
         host.expert_path = "cpu"  # the plan is carried out by llama.cpp
+        if getattr(args, "threads", None):
+            host.threads = args.threads
         entry, path = None, None
         if args.model and args.model.lower().endswith(".gguf"):
             path = args.model
@@ -599,7 +629,9 @@ def _up(args: argparse.Namespace) -> int:
                 return 1
             entry = best.entry
         if entry is not None:
-            # the own engine runs on this PC's cards only
+            # the own engine always runs on this PC (it may use a card on another PC as one of its devices)
+            if auto and own and "gpt-oss" not in str(entry.get("id", "")).lower():
+                own = False  # (the engine runs gpt-oss only; said below when a file was named instead)
             code = None if own else _start_there(args, entry, devices, host, log)
             if code is not None:
                 return code
@@ -611,25 +643,56 @@ def _up(args: argparse.Namespace) -> int:
                     return 1
                 path = pull(entry, base=args.dir)
         exe = args.exe
-        if own:
-            exe = getattr(args, "engine_exe", None) or os.environ.get("GPUENSEMBLE_ENGINE_EXE")
-            if not exe:
-                raise ValueError("--engine own needs --engine-exe (or GPUENSEMBLE_ENGINE_EXE): the path of a gpue-server "
-                                 "built from engine/ (it is not part of the release yet)")
-        elif exe is None:
-            inst = installed() or setup(log=log)
-            exe = inst.server
+        if own and not engine_exe:
+            raise ValueError("--engine own needs a gpue-server built from engine/ (the Windows zip carries one in its "
+                             "engine folder): give its path with --engine-exe or GPUENSEMBLE_ENGINE_EXE, or put it into "
+                             + os.path.join(home_dir(), "engine"))
         log(f"model: {path}")
         model = _load_model(path)
         plan = make_plan(model, devices, host, context=args.ctx, kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
+        # The card with the display is set to work now and then while tokens are generated, when the CPU
+        # computes part of the model (cardkick). That takes some of the card's memory: plan again without it.
+        kick_mode = ("off" if own or args.no_hold_clocks or getattr(args, "no_kick_clocks", False)
+                     else "on" if getattr(args, "kick_clocks", False) else "auto")
+        kick_cards = cardkick.cards_for(plan, devices, kick_mode)
+        if kick_cards:
+            roomy = cardkick.with_room(devices, kick_cards)
+            try:
+                tight = make_plan(model, roomy, host, context=args.ctx, kv_type=args.kv,
+                                  chunk=getattr(args, "chunk", "auto"))
+            except PlanError:
+                kick_cards = []  # the model fits only with that memory: it matters more than the clocks
+            else:
+                kick_cards = [i for i in kick_cards if i in cardkick.cards_for(tight, roomy, kick_mode, lambda: kick_cards)]
+                if kick_cards:
+                    devices, plan = roomy, tight
         placement = None
         if own:
             # The engine places the layers itself; llama.cpp's plan is kept only to tell which cards to hold
             # at full clocks (cardhold, boost).
-            placement = engine_placement(model, devices, args.ctx, ram_bytes=host.ram_bytes or None)
-            command = engine_command(model, devices, args.ctx, threads=host.threads, placement=placement)
-            command.notes = []  # format_placement shows them
-        else:
+            try:
+                mine = devices
+                features = engine_features(engine_exe) if any(d.is_remote for d in devices) else set()
+                if features is None or (any(d.is_remote for d in devices) and "rpc" not in features):
+                    mine = [d for d in devices if not d.is_remote]
+                    log("note: the own engine leaves the cards on other PCs unused: this gpue-server "
+                        + ("did not say what it can do (--features)" if features is None
+                           else "was built without GGML_RPC"))
+                placement = engine_placement(model, mine, args.ctx, ram_bytes=host.ram_bytes or None)
+                command = engine_command(model, mine, args.ctx, threads=host.threads, placement=placement,
+                                         gen_threads=None if getattr(args, "threads", None) else host.package_cores)
+                command.notes = []  # format_placement shows them
+                exe = engine_exe
+                command.path_first = engine_runtime_folders(engine_exe, lambda: installed() or setup(log=log))
+            except PlanError as e:
+                if not auto:
+                    raise
+                log(f"note: llama.cpp runs this model, not GPUEnsemble's own engine: {e}")
+                own, placement = False, None
+        if not own:
+            if exe is None:
+                inst = installed() or setup(log=log)
+                exe = inst.server
             command = llama_command(plan, model, devices, tool="server", threads=host.threads, ram_bytes=host.ram_bytes)
     except KeyboardInterrupt:
         log("\nstopped; run up again to continue where it stopped")
@@ -640,7 +703,7 @@ def _up(args: argparse.Namespace) -> int:
     log("")
     log(format_placement(placement) if own else format_plan(plan))
     if own:
-        log("note: experimental: GPUEnsemble's own engine runs this model instead of llama.cpp")
+        log("note: beta: GPUEnsemble's own engine runs this model instead of llama.cpp")
     for note in command.notes:
         log(f"note: {note}")
     if not _rpc_servers_up(command, log):
@@ -695,26 +758,365 @@ def _up(args: argparse.Namespace) -> int:
     except OSError as e:
         log(f"note: monitor cannot see this model ({e})")
 
+    was_ready = []
+    kicks: list = []
+
     def on_ready(host: str, port: int) -> None:
+        was_ready.append(True)
         shown = "127.0.0.1" if host in ("0.0.0.0", "::") else host
         if run_path is not None:
             # The warm-up's requests are not answers: `monitor` counts the speed from here.
             monitor.mark_ready(monitor.read_metrics(shown, port), run_path)
+        if hold is not None and kick_cards:
+            kicks.extend(cardkick.start_for(hold.held, os.path.dirname(exe), f"http://{shown}:{port}", log,
+                                            displays=lambda: kick_cards))
         if args.open and not own:
             url = f"http://{shown}:{port}/"
             log(f"opening {url} in the browser")
             webbrowser.open(url)
     try:
-        return run(exe, command, path, extra, warmup=not args.no_warmup, on_ready=on_ready,
+        code = run(exe, command, path, extra, warmup=not args.no_warmup, on_ready=on_ready,
                    ready_timeout=READY_TIMEOUT + remote_load_seconds(plan, devices))
     finally:
         if run_path is not None:
             monitor.clear_run(run_path)
+        cardkick.stop(kicks)
         if hold is not None:
             hold.close()
         if boosted is not None and not boosted.close():
             log("warning: boost: the clocks may still be locked; they reset when Windows restarts, or with "
                 "`nvidia-smi -rgc` as administrator")
+    if own and auto and code not in (0, 130) and not was_ready:
+        # The engine ended before it was ready (no memory, a worker that cannot be reached, a model it
+        # cannot read): the model still starts, with llama.cpp.
+        log(f"note: GPUEnsemble's own engine did not start (exit code {code}); starting the model with llama.cpp")
+        args.engine = "llama.cpp"
+        return _up(args)
+    return code
+
+
+class _Prefixed(LineLog):
+    """One member's llama-server log, each line marked with the member's name."""
+
+    def __init__(self, prefix: str, shared: LineLog) -> None:
+        super().__init__(shared.out)
+        self.lock = shared.lock
+        self.prefix = prefix
+
+    def say(self, text: str) -> None:
+        super().say(f"[{self.prefix}] {text}")
+
+
+def _painters(args: argparse.Namespace, devices) -> list[dict]:
+    """``--image MODEL[@GPU]`` and ``--video MODEL[@GPU]`` as the members pick_team adds: on the named
+    card, else the picture member on this PC's smallest card (the language models need the large ones
+    more) and the video member on its largest (a video model needs the room). Both on one card is
+    refused."""
+    out = []
+    for role, flag, pick in (("image", "--image", min), ("video", "--video", max)):
+        spec = getattr(args, role, None)
+        if not spec:
+            continue
+        model, _, gpu = spec.partition("@")
+        imagegen.find_model(model, role)
+        if gpu:
+            card = conductor.find_device(gpu, devices)
+            if card.is_remote:
+                raise ValueError(f"{flag}: the {'picture' if role == 'image' else 'video'} member runs on a "
+                                 "card of this PC")
+        else:
+            taken = {o["gpu"] for o in out}
+            local = [d for d in devices if not d.is_remote and (d.llama_device or d.name) not in taken]
+            if not local:
+                raise ValueError(f"{flag}: this PC has no free card for the "
+                                 f"{'picture' if role == 'image' else 'video'} member")
+            card = pick(local, key=lambda d: d.usable_bytes)
+        gpu_name = card.llama_device or card.name
+        if any(o["gpu"] == gpu_name for o in out):
+            raise ValueError(f"{flag}: the picture and video members need a card each")
+        out.append({"model": model, "gpu": gpu_name, "role": role})
+    return out
+
+
+def _pick_team(args: argparse.Namespace, devices, host, base_port: int, entries: list[dict] | None = None):
+    """The team ``conductor.pick_team`` chooses from the catalog for these cards: with the models
+    already downloaded first (decided 2026-11-26), and the better-ranked ones that would need a download
+    as proposals; with ``--best``, those instead. Returns (team, picks, proposals)."""
+    entries = entries if entries is not None else load_catalog(args.catalog)
+    painters = _painters(args, devices)
+
+    def chosen(have=None):
+        return conductor.pick_team(entries, devices, host, args.ctx, lambda e: profile_of(e, fetch=False),
+                                   lambda m, d, h, context: make_plan(m, d, h, context=context),
+                                   base_port=base_port, have=have, painters=painters)
+    best_team, best_picks = chosen()
+    if getattr(args, "best", False):
+        return best_team, best_picks, []
+    downloaded: dict[str, bool] = {}
+
+    def have(e: dict) -> bool:
+        if e["id"] not in downloaded:
+            downloaded[e["id"]] = find_local(e, getattr(args, "dir", None)) is not None
+        return downloaded[e["id"]]
+    team, picks = chosen(have)
+    return team, picks, conductor.better_picks(team, picks, best_team, best_picks)
+
+
+def _team(args: argparse.Namespace) -> int:
+    """Which model conductor mode would run on which card, and in which role."""
+    try:
+        devices, host = _hardware(args)
+        host.expert_path = "cpu"
+        entries = load_catalog(args.catalog)
+        team, picks, better = _pick_team(args, devices, host, base_port=args.port + 10, entries=entries)
+    except (RuntimeError, ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(conductor.format_picks(team, picks))
+    if better:
+        print(conductor.format_better(better))
+    unread = unread_note(entries, [e for e in entries if _has_profile(e)])
+    if unread:
+        print(unread)
+    data = conductor.team_json(team)
+    if args.save:
+        with open(args.save, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        print(f"saved to {args.save}; edit it and start it with `{PROG} up --mode conductor --team {args.save}`")
+    else:
+        print()
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        print(f"to start it: `{PROG} up --mode conductor` (or save it with --save FILE, edit it and give it with --team)")
+    return 0
+
+
+def _has_profile(entry: dict) -> bool:
+    try:
+        profile_of(entry, fetch=False)
+        return True
+    except Exception:
+        return False
+
+
+def _picture_commands(seats, devices, args: argparse.Namespace, log) -> dict[str, list[str]]:
+    """The sd-server command of each picture and video member: its files (downloaded after a yes),
+    sd-server (installed when missing) and the name sd-server gives its card. A model larger than its
+    card (or one that asks for it) keeps its weights in RAM and moves them in turns (--offload-to-cpu)."""
+    painters = [s for s in seats if s.member.is_media]
+    if not painters:
+        return {}
+    inst = imagegen.installed() or imagegen.setup(log=log)
+    out = {}
+    for s in painters:
+        model = imagegen.find_model(s.member.model, "video" if s.member.is_video else "image")
+        files = imagegen.find_files(model, args.dir)
+        if files is None:
+            if not _confirm(f"download {model['name']} ({imagegen.download_gib(model):.1f} GiB) from Hugging Face?",
+                            args.yes):
+                raise ValueError(f"{model['name']} is not downloaded; nothing was downloaded")
+            files = imagegen.pull(model, base=args.dir)
+        # two cards of the same name: the n-th of them here is taken as sd-server's n-th
+        same = [d for d in devices if not d.is_remote and d.name == s.device.name]
+        ordinal = same.index(s.device) if s.device in same else 0
+        device = imagegen.device_for(s.device.name, ordinal, inst.devices) if inst.backend != "cpu" else None
+        offload = s.device.usable_bytes < model.get("vram_gib", 0) * 2**30
+        if offload:
+            log(f"{s.member.name}: {model['name']} is larger than {s.device.name}; its weights wait in RAM")
+        out[s.member.name] = imagegen.command(inst.server, files, s.member.port, device, offload)
+    return out
+
+
+def _up_conductor(args: argparse.Namespace, log) -> int:
+    """Conductor mode: each member of the team on a card of its own, the gateway on --port."""
+    import threading
+    import urllib.request
+
+    try:
+        wait = APPROVAL_WAIT if not args.yes and sys.stdin.isatty() else 0.0
+        devices, host = _hardware(args, wait, install=True)
+        host.expert_path = "cpu"  # carried out by llama.cpp
+        if getattr(args, "threads", None):
+            host.threads = args.threads
+        if getattr(args, "team", None):
+            team = conductor.load_team(args.team, base_port=args.port + 10)
+        else:
+            team, picks, better = _pick_team(args, devices, host, base_port=args.port + 10)
+            log(conductor.format_picks(team, picks))
+            if better:
+                log(conductor.format_better(better))
+
+        def resolve(name: str):
+            if name.lower().endswith(".gguf"):
+                return _load_model(name), name
+            entry = _find_entry(name, args.catalog)
+            path = find_local(entry, args.dir)
+            if path is None:
+                size = entry.get("file_gib", 0)
+                if not _confirm(f"download {entry['name']} ({size:.1f} GiB) from Hugging Face?", args.yes):
+                    raise ValueError(f"{name} is not downloaded; nothing was downloaded")
+                path = pull(entry, base=args.dir)
+            model = _load_model(path)
+            model.name = entry.get("name", model.name)
+            return model, path
+
+        def projector(name: str) -> str:
+            """The projector that lets a member read pictures: next to the model, downloaded after a yes."""
+            if name.lower().endswith(".gguf"):
+                folder = os.path.dirname(os.path.abspath(name))
+                found = sorted(f for f in os.listdir(folder)
+                               if f.lower().startswith("mmproj") and f.lower().endswith(".gguf"))
+                if not found:
+                    raise LookupError(f"no mmproj .gguf next to {name}")
+                return os.path.join(folder, found[0])
+            return hub.pull_mmproj(_find_entry(name, args.catalog), base=args.dir,
+                                   confirm=lambda q: _confirm(q, args.yes))
+
+        seats = conductor.seat_team(team, devices, host, args.ctx, resolve,
+                                    lambda m, d, h, context: make_plan(m, d, h, context=context, kv_type=args.kv),
+                                    projector)
+        exe = (args.exe or (installed() or setup(log=log)).server
+               if any(not s.remote and not s.member.is_media for s in seats) else None)
+        pictures = _picture_commands(seats, devices, args, log)
+    except KeyboardInterrupt:
+        log("\nstopped")
+        return 130
+    except (GGUFError, PlanError, LookupError, RuntimeError, ValueError, OSError) as e:
+        log(f"error: {e}")
+        return 1
+    log("")
+    log(conductor.format_team(seats))
+    shared = LineLog()
+    stop = threading.Event()
+    ended: list[str] = []
+    threads = []
+    relays: list = []
+    sessions: list = []
+    for seat in seats:
+        m = seat.member
+        if m.is_media:
+            argv = pictures[m.name]
+            log(f"starting {m.name}: " + " ".join(f'"{a}"' if " " in a else a for a in argv))
+
+            def painter(argv=argv, name=m.name) -> None:
+                imagegen.serve(argv, _Prefixed(name, shared), stop)
+                ended.append(name)
+
+            t = threading.Thread(target=painter, daemon=True)
+            t.start()
+            threads.append(t)
+            continue
+        if seat.remote:
+            address, _, rpc_port = seat.device.rpc.rpartition(":")
+            log(f"asking {address} to start {m.model} for {m.name}")
+
+            def remote(seat=seat, address=address, rpc_port=int(rpc_port)) -> None:
+                name = seat.member.name
+                say = _Prefixed(f"{name}@{address}", shared).say
+                try:
+                    session = serving.ask(address, discovery_port(rpc_port), seat.member.model, args.ctx, say,
+                                          **({"see": True} if seat.member.see else {}))
+                except OSError as e:
+                    say(f"error: the other PC did not start it ({e})")
+                    ended.append(name)
+                    return
+                sessions.append(session)
+                if seat.member.see and not session.see:
+                    # an older GPUEnsemble there, or no projector for the model: pictures are not sent to it
+                    seat.member.see = False
+                    say("note: the model there does not read pictures (update GPUEnsemble on that PC)")
+                try:
+                    relay = serving.Relay(("127.0.0.1", seat.member.port), (address, session.port), say)
+                    relays.append(relay)
+                    relay.start()
+                except OSError as e:
+                    say(f"error: port {seat.member.port}: {e}")
+                    session.close()
+                    ended.append(name)
+                    return
+                code = session.wait(lambda line: None if stop.is_set() else say(line))
+                if stop.is_set():
+                    say("stopped; the other PC stops the model and frees its cards")
+                else:
+                    say(f"the model there stopped (exit code {code})")
+                    ended.append(name)
+
+            t = threading.Thread(target=remote, daemon=True)
+            t.start()
+            threads.append(t)
+            continue
+        command = llama_command(seat.plan, seat.model, seat.devices, tool="server", threads=host.threads,
+                                ram_bytes=host.ram_bytes)
+        for note in command.notes:
+            log(f"note: {m.name}: {note}")
+        # --jinja: the model's own chat template, which carries tool calls (the conductor's way to ask)
+        extra = ["--host", "127.0.0.1", "--port", str(m.port), "-a", m.name, "--jinja", "--metrics", *args.extra]
+        if seat.mmproj:
+            extra[:0] = ["--mmproj", seat.mmproj]  # reads the pictures the user attaches
+        log(f"starting {m.name}: " + command.shell(exe, model=seat.path, extra=extra))
+
+        def member(seat=seat, command=command, extra=extra) -> None:
+            run(exe, command, seat.path, extra, warmup=False, log=_Prefixed(seat.member.name, shared), stop=stop)
+            ended.append(seat.member.name)
+
+        t = threading.Thread(target=member, daemon=True)
+        t.start()
+        threads.append(t)
+
+    up_now: set[str] = set()
+
+    def ready() -> bool:
+        for m in team.members:
+            if m.name in up_now:
+                continue
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{m.port}"
+                                            + (imagegen.HEALTH if m.is_media else "/health"), timeout=2) as r:
+                    if r.status == 200:
+                        up_now.add(m.name)
+                        continue
+            except OSError:
+                pass
+            return False
+        return True
+
+    # pictures the team makes are also kept on disk
+    orchestra = conductor.Orchestra(team, media=conductor.Media(os.path.join(home_dir(), "pictures")))
+    try:
+        gateway = conductor.make_gateway(orchestra, args.host, args.port, ready, log=shared.say)
+    except OSError as e:
+        stop.set()
+        log(f"error: port {args.port}: {e}")
+        return 1
+    threading.Thread(target=gateway.serve_forever, daemon=True).start()
+    shown = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    run_path = monitor.write_run(conductor.run_info(seats, args.host, args.port))  # for `monitor` and the app
+    said = False
+    code = 0
+    try:
+        while not ended:
+            if not said and ready():
+                said = True
+                monitor.mark_ready(None, run_path)
+                shared.say(f"ready: http://{shown}:{args.port}/v1 (conductor mode, {len(team.agents)} agent(s); "
+                           f"chat page: http://{shown}:{args.port}/chat; who does what: http://{shown}:{args.port}/conductor/status; "
+                           "Ctrl+C stops all)")
+            time.sleep(1.0)
+        log(f"error: {', '.join(ended)} stopped; stopping the team")
+        code = 1
+    except KeyboardInterrupt:
+        code = 130
+    finally:
+        stop.set()
+        gateway.shutdown()
+        monitor.clear_run(run_path)
+        for session in sessions:
+            session.close()  # the other PC stops the model and frees its cards
+        for relay in relays:
+            relay.close()
+        for t in threads:
+            t.join(timeout=30)
+    return code
 
 
 def _monitor(args: argparse.Namespace) -> int:
@@ -805,12 +1207,20 @@ def _state(args: argparse.Namespace) -> int:
         return 1
     candidates = evaluate(entries, devices, host, args.ctx)
     best = pick(candidates, args.min_speed)
+
+    def team(pcs: dict[str, str]) -> dict:
+        try:
+            chosen, picks, better = _pick_team(args, devices, host, base_port=8090, entries=entries)
+        except ValueError as e:
+            return {"members": [], "error": str(e), "better": []}
+        return conductor.team_state(chosen, picks, pcs, better)
+
     state = appstate.build(
         devices, host, candidates, best,
         local_paths={e["id"]: find_local(e, args.dir) for e in entries},
         workers=[(w, is_this_pc(w)) for w in found],
         context=args.ctx, home=home_dir(), models_dir=args.dir or models_dir(),
-        llama_cpp=installed() is not None, notes=notes)
+        llama_cpp=installed() is not None, notes=notes, team=team if preview.CONCERTO else None)
     out = json.dumps(state, ensure_ascii=False, indent=1)
     # The app reads UTF-8 whatever the console's code page is.
     sys.stdout.buffer.write(out.encode("utf-8") + b"\n")
@@ -878,9 +1288,22 @@ def _break_is_ctrl_c() -> None:
             pass
 
 
+def _description() -> str:
+    """The module's text for --help, without the commands of features the release leaves out (preview.py)."""
+    if preview.CONCERTO:
+        return __doc__
+    out, skip = [], False
+    for line in __doc__.splitlines():
+        if line.startswith("    ") and not line.startswith("     "):
+            skip = line.split()[0] == "team" or line.strip().startswith("up --mode conductor")
+        if not skip:
+            out.append(line)
+    return "\n".join(out)
+
+
 def main(argv: list[str] | None = None) -> int:
     _break_is_ctrl_c()
-    parser = argparse.ArgumentParser(prog=PROG, description=__doc__,
+    parser = argparse.ArgumentParser(prog=PROG, description=_description(),
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"GPUEnsemble {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -982,11 +1405,18 @@ def main(argv: list[str] | None = None) -> int:
     p_up.add_argument("--dir", default=None, help="models folder (default: the GPUEnsemble home)")
     p_up.add_argument("--catalog", help="model catalog JSON (default: the built-in one)")
     p_up.add_argument("--exe", default=None, help="llama-server to use (default: the one `setup` installs)")
-    p_up.add_argument("--engine", choices=["llama.cpp", "own"], default="llama.cpp",
+    p_up.add_argument("--threads", type=int, default=None,
+                      help="CPU threads for the model (-t; default: every logical processor of this PC; the own engine "
+                           "then generates with the cores of one processor)")
+    p_up.add_argument("--engine", choices=["llama.cpp", "own", "auto"], default="llama.cpp",
                       help="what runs the model: llama.cpp (default), or own = GPUEnsemble's own engine (experimental: "
-                           "gpt-oss on this PC's NVIDIA cards only, faster on long prompts, slower at generating)")
+                           "gpt-oss on this PC's NVIDIA cards, faster on long prompts, slower at generating; a card on "
+                           "another PC is used too when gpue-server was built with GGML_RPC), or auto = the own "
+                           "engine when a gpue-server is on this PC and can run the model, llama.cpp otherwise "
+                           "and when the engine does not start")
     p_up.add_argument("--engine-exe", default=None,
-                      help="with --engine own: path of gpue-server (default: the GPUENSEMBLE_ENGINE_EXE variable)")
+                      help="with --engine own or auto: path of gpue-server (default: the GPUENSEMBLE_ENGINE_EXE "
+                           "variable, then gpue-server in the engine folder of the GPUEnsemble home)")
     p_up.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0 for the LAN)")
     p_up.add_argument("--port", type=int, default=8080)
     p_up.add_argument("--yes", "-y", action="store_true", help="download without asking")
@@ -1004,12 +1434,55 @@ def main(argv: list[str] | None = None) -> int:
     p_up.add_argument("--no-hold-clocks", action="store_true",
                       help="do not hold a Vulkan device open on this PC's cards while the model runs (held when "
                            "the model is split, so that the cards keep their clocks while they wait; Windows)")
+    p_up.add_argument("--kick-clocks", action="store_true",
+                      help="set the card that drives the display to work for 300 ms every 3 s while tokens are "
+                           "generated, in a process of its own, so that it does not fall to a low clock between its "
+                           "turns, also when the whole model is on the cards (by default only when the CPU computes "
+                           "part of the model: measured on the development PC 8.6 -> 11 tokens/s then, and no "
+                           "change otherwise; about 170 MiB of that card's memory and 15 W; needs the held cards, "
+                           "so not with --no-hold-clocks; Windows)")
+    p_up.add_argument("--no-kick-clocks", action="store_true",
+                      help="never set the card with the display to work between its turns")
     p_up.add_argument("--boost", action="store_true",
                       help="boost mode: lock the graphics clocks of this PC's cards that run the model (nvidia-smi "
                            "-lgc) until it stops, so that they do not slow down while they wait; asks for "
                            "administrator rights; Windows; more power")
     p_up.add_argument("extra", nargs="*", help="extra arguments passed to llama-server (after --)")
-    for p in (p_plan, p_args, p_run, p_rec, p_up, p_state):
+    concerto: list[argparse.ArgumentParser] = []
+    if preview.CONCERTO:  # not in the public release yet (preview.py)
+        p_up.add_argument("--mode", choices=["ensemble", "conductor"], default="ensemble",
+                          help="ensemble (default): one model split over the cards; conductor: a model of its own on "
+                               "each card, directed by a main model on the largest card (experimental; the team is "
+                               "picked from the cards and the catalog unless --team gives it; `team` shows it first)")
+        p_up.add_argument("--best", action="store_true",
+                          help="with --mode conductor and no --team: the best-ranked models for the cards, downloading "
+                               "what is missing (default: the downloaded ones first)")
+        p_up.add_argument("--team", default=None, metavar="FILE",
+                          help="with --mode conductor: which model runs on which card and in which role "
+                               "(see planner/examples/team-e5.json)")
+        p_team = sub.add_parser("team", help="conductor mode: which model would run on which card, and in which role")
+        p_team.add_argument("--rig", help="rig description JSON (default: detect this PC)")
+        p_team.add_argument("--ctx", type=int, default=8192, help="context length in tokens (default 8192)")
+        p_team.add_argument("--ram-gib", type=float, default=None)
+        p_team.add_argument("--catalog", help="model catalog JSON (default: the built-in one)")
+        p_team.add_argument("--port", type=int, default=8080, help="the port up will listen on (the members get the "
+                            "ones after it +10)")
+        p_team.add_argument("--save", metavar="FILE", help="write the team to FILE (for up --mode conductor --team FILE)")
+        p_team.add_argument("--dir", default=None, help="models folder (default: the GPUEnsemble home)")
+        p_team.add_argument("--best", action="store_true",
+                            help="the best-ranked models for these cards, downloaded or not (default: the downloaded ones "
+                                 "first, with better ones proposed)")
+        for p in (p_up, p_team):
+            p.add_argument("--image", metavar="MODEL[@GPU]", default=None,
+                           help="with conductor mode and no --team: add a picture member (stable-diffusion.cpp) on a "
+                                "card of its own, by default this PC's smallest; models: "
+                                + ", ".join(m["id"] for m in imagegen.IMAGE_MODELS))
+            p.add_argument("--video", metavar="MODEL[@GPU]", default=None,
+                           help="with conductor mode and no --team: add a video member (stable-diffusion.cpp) on a "
+                                "card of its own, by default this PC's largest; models: "
+                                + ", ".join(m["id"] for m in imagegen.VIDEO_MODELS if m.get("available", True)))
+        concerto = [p_team]
+    for p in (p_plan, p_args, p_run, p_rec, p_up, p_state, *concerto):
         p.add_argument("--remote", action="append", metavar="FILE|auto",
                        help="GPUs on another PC: a file as `worker` prints it, or auto to find workers started "
                             "with --lan on the LAN and on this PC's Tailscale network (auto:ADDRESS,... asks "
@@ -1066,6 +1539,8 @@ def main(argv: list[str] | None = None) -> int:
         return _setup(args)
     if args.command == "recommend":
         return _recommend(args)
+    if args.command == "team":
+        return _team(args)
     if args.command == "state":
         return _state(args)
     if args.command == "pull":

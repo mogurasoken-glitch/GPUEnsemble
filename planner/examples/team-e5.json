@@ -1,0 +1,9 @@
+{
+  "_comment": "Conductor mode on the E5 (2080 Ti = CUDA0, 2080 SUPER = CUDA1): the main model on the larger card, one agent on the other with its experts in RAM. up --mode conductor --team team-e5.json",
+  "conductor": {"model": "qwen3.5-9b", "gpu": "CUDA0"},
+  "agents": [
+    {"name": "expert", "model": "qwen3.6-35b-a3b", "gpu": "CUDA1",
+     "description": "Harder questions: code, math and step-by-step reasoning, long explanations.",
+     "prompt": "You are an expert in programming, math and reasoning. Work carefully, check your result, and answer the task completely. Put code in fenced code blocks."}
+  ]
+}

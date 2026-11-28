@@ -92,7 +92,7 @@ def read_remote(entry: dict, token: str | None = None, opener: Callable = urllib
 
 
 # Raised whenever profile_from_gguf reads a header differently, so kept profiles are read again.
-PROFILE_VERSION = 4
+PROFILE_VERSION = 6
 
 
 def cache_path(entry: dict, base: str | None = None) -> str:

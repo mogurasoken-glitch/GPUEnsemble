@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from gpuensemble_planner import cli, devices, hub
+from gpuensemble_planner import cli, devices, hub, preview
 from gpuensemble_planner.discovery import Found
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
@@ -52,6 +52,37 @@ class StateTest(unittest.TestCase):
                     self.assertLessEqual(st["used_gib"], st["capacity_gib"] + 0.05)
             if not m["fits"]:
                 self.assertTrue(m["error"])
+
+    @mock.patch.object(preview, "CONCERTO", True)
+    def test_the_conductor_mode_team(self) -> None:
+        code, s, _ = state("--rig", RIG)
+        self.assertTrue(s["concerto"])
+        team = s["team"]
+        self.assertIsNone(team["error"])
+        gpus = {g["name"] for g in s["gpus"]}
+        self.assertTrue(team["members"][0]["conductor"])
+        self.assertEqual(team["members"][0]["gpus"], ["RTX 2080 Ti 11GB"])  # the largest card
+        for m in team["members"]:
+            self.assertEqual(set(m), {"name", "role", "label", "conductor", "model", "model_name", "gpus", "here", "pc",
+                                      "speed", "think", "file_gib"})
+            self.assertTrue(set(m["gpus"]) <= gpus)
+            self.assertGreater(m["speed"], 0)
+
+    @mock.patch.object(preview, "CONCERTO", False)
+    def test_the_release_without_concerto_mode(self) -> None:
+        code, s, _ = state("--rig", RIG)
+        self.assertEqual(code, 0)
+        self.assertFalse(s["concerto"])
+        self.assertEqual(s["team"]["members"], [])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            cli.main(["team"])
+        for argv in (["--help"], ["up", "--help"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+                cli.main(argv)
+            self.assertNotIn("conductor", out.getvalue())
+            self.assertNotIn("--team", out.getvalue())
 
     def test_without_any_gpu_it_still_answers(self) -> None:
         # A PC with 64 GiB of RAM: what fits in RAM depends on it, and the CI's Windows runner has 16.

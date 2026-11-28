@@ -1,0 +1,180 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 154d3c8..45278a5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -650,6 +650,7 @@ llama_context::llama_context(
+ static void cpp_exec_prefetch_drain();
+ static void cpp_exec_mark_decode_cache(const llama_model & model);
+ static void cpp_exec_pf_release_extra(int64_t n_tokens);
++static void cpp_exec_pf_set_final(bool final_ubatch);
+ 
+ llama_context::~llama_context() {
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+@@ -2392,7 +2393,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         ggml_status status;
+ 
++        // cpp-exec (LLAMA_PF_DECODE_PRELOAD): guess whether this ubatch ends a prompt (generation may follow): the last
++        // ubatch of a batch that has outputs or that is shorter than n_batch. llama-server sends the last few prompt
++        // tokens (with the output) as a separate small batch, so its last large chunk has no outputs but is short; the
++        // guess is wrong for the first chunk of a prompt longer than n_batch (the preload is then dropped, see leave_cache)
++        cpp_exec_pf_set_final(n_tokens_prev + (int64_t) ubatch.n_tokens == (int64_t) n_tokens_all &&
++                              (n_outputs > 0 || n_tokens_all < cparams.n_batch));
+         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
++        cpp_exec_pf_set_final(false);
+ 
+         if (!res) {
+             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+@@ -3295,6 +3303,14 @@ struct cpp_exec_prefetcher {
+     std::map<const ggml_tensor *, int> cache_slot;       // decode-cached tensor -> its slot
+     std::map<const ggml_tensor *, cpp_exec_pf_extra> extra; // decode-cached tensors beyond the K slots (buf null: released)
+     int64_t                           extra_fail = 0;
++    // cpp-exec preload (LLAMA_PF_DECODE_PRELOAD=1): in the last ubatch of a prompt, the slots freed after the last ring
++    // tensor are refilled with the decode-cache tensors instead of the next ubatch's first tensors
++    int                               last_pos  = -1;    // seq position queued last (-1: none since the ring (re)started)
++    int                               pre_n     = 0;     // decode-cache tensors preloaded in this round
++    bool                              preloaded = false; // some slots hold preloaded decode-cache tensors
++    int64_t                           preloads  = 0;     // rounds where every cache tensor was preloaded
++    int64_t                           pre_ubatch = -1;   // ubatch (g_cpp_exec_pf_ubatch) of the preload
++    int64_t                           pre_wasted = 0;    // preloads dropped because a large batch came next
+     // stats
+     double                            up_bytes = 0, up_s = 0, wait_s = 0;
+     int64_t                           hits = 0, misses = 0;
+@@ -3322,9 +3338,9 @@ static void cpp_exec_prefetch_drain() {
+                     ggml_backend_name(p->be), (long long) p->hits, (long long) p->misses, p->up_bytes/1e9, p->up_s,
+                     p->up_bytes/1e9/std::max(p->up_s, 1e-9), p->wait_s);
+             if (!p->cache_slot.empty()) {
+-                fprintf(stderr, "prefetch_final %s: decode cache %zu + %zu extra tensors, %lld hits, %lld loads, %lld no room, %lld mode switches\n",
++                fprintf(stderr, "prefetch_final %s: decode cache %zu + %zu extra tensors, %lld hits, %lld loads, %lld no room, %lld mode switches, %lld preloads (%lld dropped)\n",
+                         ggml_backend_name(p->be), p->cache_slot.size(), p->extra.size(), (long long) p->cache_hits, (long long) p->cache_loads,
+-                        (long long) p->extra_fail, (long long) p->mode_switches);
++                        (long long) p->extra_fail, (long long) p->mode_switches, (long long) p->preloads, (long long) p->pre_wasted);
+             }
+         }
+         for (auto & e : p->extra) {
+@@ -3424,18 +3440,67 @@ static void cpp_exec_pf_worker(cpp_exec_prefetcher * p) {
+     }
+ }
+ 
++static bool    g_cpp_exec_pf_final = false; // the ubatch being computed is the last one of a prompt (see decode)
++static int64_t g_cpp_exec_pf_ubatch = 0;     // counts ubatches, to tell a preload of this ubatch from an older one
++
++// called before (with the ubatch's value) and after (false) each ubatch of llama_context::decode
++static void cpp_exec_pf_set_final(bool final_ubatch) {
++    g_cpp_exec_pf_ubatch++;
++    g_cpp_exec_pf_final = final_ubatch;
++}
++
++static bool cpp_exec_pf_preload_on() {
++    static const bool on = getenv("LLAMA_PF_DECODE_PRELOAD") != nullptr && atoi(getenv("LLAMA_PF_DECODE_PRELOAD")) != 0;
++    return on;
++}
++
+ // queue uploads until K tensors are in slots or on the way
+ static void cpp_exec_pf_fill(cpp_exec_prefetcher & p) {
+     if (!p.learned) {
+         return;
+     }
+     std::lock_guard<std::mutex> lk(p.mu);
++    const int ncache = (int) p.cache_slot.size();
+     for (int n = 0; n < p.K; n++) {
+         const int s = p.next_slot;
+         if (p.in_slot[s] != nullptr) {
+             break; // the ring is full
+         }
++        // preload: the ring has queued the last tensor of this ubatch and the prompt ends with it, so the next tensors
++        // would be for a ubatch that may never come; load the decode-cache tensors into the free slots instead
++        const bool wrap = p.last_pos == (int) p.seq.size() - 1 && p.next_pos == 0;
++        if (cpp_exec_pf_preload_on() && g_cpp_exec_pf_final && !p.cache_mode && ncache > 0 &&
++            ((wrap && p.pre_n == 0) || (p.pre_n > 0 && p.pre_n < ncache))) {
++            const ggml_tensor * c = nullptr;
++            for (const auto & kv : p.cache_slot) {
++                bool placed = false;
++                for (int k = 0; k < p.K; k++) {
++                    placed = placed || p.in_slot[k] == kv.first;
++                }
++                if (!placed) { c = kv.first; break; }
++            }
++            if (c == nullptr) {
++                break;
++            }
++            p.cache_slot[c] = s;   // the cache tensors may sit in any slots
++            p.next_slot     = (p.next_slot + 1) % p.K;
++            p.in_slot[s]    = c;
++            p.slot_done[s]  = 0;
++            p.q.push_back({c, s});
++            p.cache_loads++;
++            p.pre_n++;
++            p.preloaded   = true;
++            p.pre_ubatch  = g_cpp_exec_pf_ubatch;
++            if (p.pre_n == ncache) {
++                p.preloads++;
++            }
++            continue;
++        }
++        if (p.pre_n > 0) {
++            break; // all cache tensors preloaded: leave the remaining slots empty
++        }
+         const ggml_tensor * t = p.seq[p.next_pos];
++        p.last_pos  = p.next_pos;
+         p.next_pos  = (p.next_pos + 1) % (int) p.seq.size();
+         p.next_slot = (p.next_slot + 1) % p.K;
+         p.in_slot[s]   = t;
+@@ -3552,6 +3617,23 @@ static void cpp_exec_pf_release_extra(int64_t n_tokens) {
+ static void cpp_exec_pf_enter_cache(cpp_exec_prefetcher & p) {
+     {
+         std::unique_lock<std::mutex> lk(p.mu);
++        // preload: if every cache tensor is already in its slot (or on the way), keep them and the queued uploads
++        bool all = p.preloaded && !p.cache_slot.empty();
++        for (const auto & kv : p.cache_slot) {
++            all = all && p.in_slot[kv.second] == kv.first;
++        }
++        p.preloaded = false;
++        p.pre_n     = 0;
++        if (all) {
++            p.cache_mode = true;
++            p.mode_switches++;
++            return;
++        }
++        // a preload may have moved the cache tensors between slots: give them distinct slots again
++        int k0 = 0;
++        for (auto & kv : p.cache_slot) {
++            kv.second = k0++;
++        }
+         if (p.q.size() > 1) {
+             p.q.erase(p.q.begin() + 1, p.q.end());
+         }
+@@ -3582,6 +3664,13 @@ static void cpp_exec_pf_enter_cache(cpp_exec_prefetcher & p) {
+ static void cpp_exec_pf_leave_cache(cpp_exec_prefetcher & p, ggml_backend_t backend, const ggml_tensor * src) {
+     {
+         std::unique_lock<std::mutex> lk(p.mu);
++        if (p.preloaded && !p.cache_mode) {
++            // an unused preload (the prompt went on): drop its uploads that have not started
++            p.pre_wasted++;
++            if (p.q.size() > 1) {
++                p.q.erase(p.q.begin() + 1, p.q.end());
++            }
++        }
+         p.cv.wait(lk, [&] { return p.q.empty(); });
+     }
+     ggml_backend_synchronize(backend);
+@@ -3592,6 +3681,9 @@ static void cpp_exec_pf_leave_cache(cpp_exec_prefetcher & p, ggml_backend_t back
+             p.slot_done[k] = 0;
+         }
+         p.cache_mode = false;
++        p.preloaded  = false;
++        p.pre_n      = 0;
++        p.last_pos   = -1;
+         p.next_slot  = 0;
+         auto it = p.pos.find(src);
+         if (p.learned && it != p.pos.end()) {
+@@ -3712,7 +3804,8 @@ static bool cpp_exec_prefetch_copy(ggml_backend_t backend, const ggml_tensor * s
+         *cache_out = cpp_exec_slot_tensor(p, src, s);
+         return false; // the caller copies the used experts from cache_out
+     }
+-    if (p.cache_mode) {
++    if (p.cache_mode || (p.preloaded && p.pre_ubatch != g_cpp_exec_pf_ubatch)) {
++        // a large batch after the decode cache, or after a preload that was not used (a new prompt, not generation)
+         cpp_exec_pf_leave_cache(p, backend, src);
+     }
+ 

@@ -1,0 +1,455 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 9066e06..bd5024e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -17,9 +17,16 @@
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
++#include <condition_variable>
++#include <deque>
++#include <map>
++#include <mutex>
+ #include <stdexcept>
++#include <thread>
++#include <vector>
+ #include <string>
+ #include <unordered_map>
+ 
+@@ -572,13 +579,23 @@ llama_context::llama_context(
+ 
+         // TODO: move these checks to ggml_backend_sched
+         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
++        // cpp-exec experiment: LLAMA_FORCE_PIPELINE=1 drops the "all layers on GPU" and
++        // "no tensor overrides" conditions so pipelining also runs with CPU layers / -ot experts
++        const char * force_pp_env = getenv("LLAMA_FORCE_PIPELINE");
++        const bool force_pp = force_pp_env && atoi(force_pp_env) != 0;
+         bool pipeline_parallel =
+             model.n_devices() > 1 &&
+-            model.n_gpu_layers() > model.hparams.n_layer_all &&
++            (force_pp || model.n_gpu_layers() > model.hparams.n_layer_all) &&
+             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
+             cparams.offload_kqv &&
+-            !model.has_tensor_overrides() &&
++            (force_pp || !model.has_tensor_overrides()) &&
+             cparams.moe_cache_size == 0; // not supported by the MoE cache
++        if (force_pp) {
++            LLAMA_LOG_INFO("%s: LLAMA_FORCE_PIPELINE=1 (gpu-layers/tensor-override checks skipped)\n", __func__);
++        } else if (force_pp_env && force_pp_env[0] == '0') {
++            pipeline_parallel = false; // LLAMA_FORCE_PIPELINE=0: never pipeline (for on/off comparisons)
++            LLAMA_LOG_INFO("%s: LLAMA_FORCE_PIPELINE=0 (pipeline parallelism off)\n", __func__);
++        }
+ 
+         // pipeline parallelism requires support for async compute and events in all devices
+         if (pipeline_parallel) {
+@@ -630,10 +647,15 @@ llama_context::llama_context(
+     }
+ }
+ 
++static void cpp_exec_prefetch_drain();
++
+ llama_context::~llama_context() {
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+     synchronize();
+ 
++    // cpp-exec prototype: no uploads may read the model after this context (the model may be freed next)
++    cpp_exec_prefetch_drain();
++
+     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
+     if (!model.no_alloc() && !opt_ctx) {
+         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+@@ -3151,6 +3173,339 @@ ggml_status llama_context::graph_compute(
+     return status;
+ }
+ 
++// cpp-exec test patch (LLAMA_PINNED_STAGING=MiB): upload host weights through two pinned staging buffers per backend,
++// so the DMA runs at the pinned rate and the memcpy into one buffer overlaps the DMA from the other.
++// Test code: buffers and events are never freed.
++struct cpp_exec_staging {
++    ggml_backend_buffer_t buf[2] = {nullptr, nullptr};
++    ggml_backend_event_t  ev[2]  = {nullptr, nullptr};
++    bool                  used[2] = {false, false};
++    size_t                size = 0;
++    int                   next = 0;
++    bool                  ok   = false;
++};
++
++static size_t cpp_exec_staging_mib() {
++    static const size_t mib = getenv("LLAMA_PINNED_STAGING") ? (size_t) atoi(getenv("LLAMA_PINNED_STAGING")) : 0;
++    return mib;
++}
++
++static void cpp_exec_set_async(ggml_backend_t backend, ggml_tensor * dst, const uint8_t * src, size_t offset, size_t size) {
++    const size_t mib = cpp_exec_staging_mib();
++    if (mib == 0) {
++        ggml_backend_tensor_set_async(backend, dst, src, offset, size);
++        return;
++    }
++    static std::map<ggml_backend_t, cpp_exec_staging> all;
++    auto & s = all[backend];
++    if (s.size == 0) {
++        s.size = mib << 20;
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++        ggml_backend_buffer_type_t hbt = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
++        s.ok = hbt != nullptr;
++        for (int k = 0; k < 2 && s.ok; k++) {
++            s.buf[k] = ggml_backend_buft_alloc_buffer(hbt, s.size);
++            s.ev[k]  = ggml_backend_event_new(dev);
++            s.ok = s.buf[k] && s.ev[k];
++        }
++        fprintf(stderr, "cpp-exec: pinned staging %s for %s (2 x %zu MiB)\n", s.ok ? "on" : "FAILED", ggml_backend_name(backend), mib);
++    }
++    if (!s.ok) {
++        ggml_backend_tensor_set_async(backend, dst, src, offset, size);
++        return;
++    }
++    for (size_t done = 0; done < size; ) {
++        const size_t n = std::min(s.size, size - done);
++        const int k = s.next;
++        s.next ^= 1;
++        if (s.used[k]) {
++            ggml_backend_event_synchronize(s.ev[k]); // the DMA that read this staging buffer is done
++        }
++        uint8_t * stage = (uint8_t *) ggml_backend_buffer_get_base(s.buf[k]);
++        static const int nth = getenv("LLAMA_STAGING_THREADS") ? atoi(getenv("LLAMA_STAGING_THREADS")) : 1;
++        if (nth <= 1 || n < ((size_t) 4 << 20)) {
++            memcpy(stage, src + done, n);
++        } else {
++            std::vector<std::thread> th;
++            const size_t per = (n + nth - 1) / nth;
++            for (int t = 0; t < nth; t++) {
++                const size_t a = std::min(n, t*per), b = std::min(n, a + per);
++                if (a < b) th.emplace_back([=] { memcpy(stage + a, src + done + a, b - a); });
++            }
++            for (auto & t : th) t.join();
++        }
++        ggml_backend_tensor_set_async(backend, dst, stage, offset + done, n);
++        ggml_backend_event_record(s.ev[k], backend);
++        s.used[k] = true;
++        done += n;
++    }
++}
++
++// cpp-exec prototype (LLAMA_PREFETCH=K): per card, a ring of K device slots holds whole expert tensors uploaded ahead of
++// use by a worker thread (pinned staging, LLAMA_STAGING_THREADS memcpy threads) on a second stream of the same card.
++// The order in which each card asks for host expert tensors is learned during the first graph and repeats every ubatch,
++// so the next K tensors of that card are uploaded while the cards compute. When a tensor is asked for and is in a slot,
++// it is copied device-to-device into the scheduler's copy (the same bytes the normal upload would write, all experts).
++// Test code: nothing is freed.
++struct cpp_exec_pf_job {
++    const ggml_tensor * src;
++    int                 slot;
++};
++
++struct cpp_exec_prefetcher {
++    ggml_backend_t                    be      = nullptr; // compute backend (owned by the scheduler)
++    ggml_backend_t                    pb      = nullptr; // second backend on the same device: its own stream
++    ggml_backend_buffer_t             slotbuf = nullptr;
++    size_t                            slot_size = 0;
++    int                               K = 0;
++    std::vector<const ggml_tensor *>  seq;               // learned order of host expert tensors for this card
++    std::map<const ggml_tensor *, int> pos;
++    bool                              learned = false;   // seq is complete (the first tensor came round again)
++    std::vector<const ggml_tensor *>  in_slot;           // tensor each slot holds or is getting
++    std::vector<int>                  slot_done;         // 1 when the worker has issued all uploads of the slot
++    int                               next_pos = 0;      // next position of seq to prefetch
++    int                               next_slot = 0;
++    // worker
++    std::thread                       th;
++    std::mutex                        mu;
++    std::condition_variable           cv;
++    std::deque<cpp_exec_pf_job>       q;
++    // staging
++    ggml_backend_buffer_t             stage[2] = {nullptr, nullptr};
++    ggml_backend_event_t              stage_ev[2] = {nullptr, nullptr};
++    bool                              stage_used[2] = {false, false};
++    size_t                            stage_size = 0;
++    int                               stage_next = 0;
++    ggml_backend_event_t              ev_compute = nullptr;   // compute stream -> prefetch stream
++    // stats
++    double                            up_bytes = 0, up_s = 0, wait_s = 0;
++    int64_t                           hits = 0, misses = 0;
++};
++
++static std::map<ggml_backend_t, cpp_exec_prefetcher *> g_cpp_exec_pf;
++
++// wait until the workers have issued and finished all queued uploads, then free the rings; the worker threads stay
++// blocked on their (empty) queues and their prefetcher objects are kept, only removed from the map
++static void cpp_exec_prefetch_drain() {
++    for (auto & kv : g_cpp_exec_pf) {
++        cpp_exec_prefetcher * p = kv.second;
++        if (p == nullptr || p->K <= 0) {
++            continue;
++        }
++        {
++            std::unique_lock<std::mutex> lk(p->mu);
++            p->cv.wait(lk, [&] { return p->q.empty(); });
++        }
++        ggml_backend_synchronize(p->pb);
++        static const bool stats = getenv("LLAMA_COPY_STATS") != nullptr;
++        if (stats) {
++            fprintf(stderr, "prefetch_final %s: hits %lld misses %lld, uploaded %.2f GB in %.2f s busy (%.2f GB/s), compute waited %.2f s\n",
++                    ggml_backend_name(p->be), (long long) p->hits, (long long) p->misses, p->up_bytes/1e9, p->up_s,
++                    p->up_bytes/1e9/std::max(p->up_s, 1e-9), p->wait_s);
++        }
++        ggml_backend_buffer_free(p->slotbuf);
++        ggml_backend_buffer_free(p->stage[0]);
++        ggml_backend_buffer_free(p->stage[1]);
++        p->slotbuf = nullptr;
++        p->K = 0;
++    }
++    g_cpp_exec_pf.clear();
++}
++
++static int cpp_exec_prefetch_k() {
++    static const int k = getenv("LLAMA_PREFETCH") ? atoi(getenv("LLAMA_PREFETCH")) : 0;
++    return k;
++}
++
++static void cpp_exec_pf_upload(cpp_exec_prefetcher & p, ggml_tensor * slot_t, const uint8_t * src, size_t size) {
++    static const int nth = getenv("LLAMA_STAGING_THREADS") ? std::max(1, atoi(getenv("LLAMA_STAGING_THREADS"))) : 8;
++    const int64_t t0 = ggml_time_us();
++    for (size_t done = 0; done < size; ) {
++        const size_t n = std::min(p.stage_size, size - done);
++        const int k = p.stage_next;
++        p.stage_next ^= 1;
++        if (p.stage_used[k]) {
++            ggml_backend_event_synchronize(p.stage_ev[k]);
++        }
++        uint8_t * st = (uint8_t *) ggml_backend_buffer_get_base(p.stage[k]);
++        std::vector<std::thread> th;
++        const size_t per = (n + nth - 1) / nth;
++        for (int t = 0; t < nth; t++) {
++            const size_t a = std::min(n, t*per), b = std::min(n, a + per);
++            if (a < b) th.emplace_back([=] { memcpy(st + a, src + done + a, b - a); });
++        }
++        for (auto & t : th) t.join();
++        ggml_backend_tensor_set_async(p.pb, slot_t, st, done, n);
++        ggml_backend_event_record(p.stage_ev[k], p.pb);
++        p.stage_used[k] = true;
++        done += n;
++    }
++    // the upload is done when the last staging buffer's DMA is: wait for it here, on the worker, to time it
++    ggml_backend_synchronize(p.pb);
++    p.up_bytes += size;
++    p.up_s += (ggml_time_us() - t0)/1e6;
++}
++
++static ggml_tensor cpp_exec_slot_tensor(cpp_exec_prefetcher & p, const ggml_tensor * src, int slot) {
++    ggml_tensor t = *src;
++    t.buffer   = p.slotbuf;
++    t.data     = (uint8_t *) ggml_backend_buffer_get_base(p.slotbuf) + (size_t) slot*p.slot_size;
++    t.view_src = nullptr;
++    t.view_offs = 0;
++    t.extra    = nullptr;
++    return t;
++}
++
++static void cpp_exec_pf_worker(cpp_exec_prefetcher * p) {
++    for (;;) {
++        cpp_exec_pf_job job;
++        {
++            std::unique_lock<std::mutex> lk(p->mu);
++            p->cv.wait(lk, [&] { return !p->q.empty(); });
++            job = p->q.front();
++        }
++        ggml_tensor t = cpp_exec_slot_tensor(*p, job.src, job.slot);
++        static const bool dbg = getenv("LLAMA_PF_DEBUG") != nullptr;
++        if (dbg) {
++            fprintf(stderr, "pf job %s slot %d %s %zu bytes data %p slot %p\n", ggml_backend_name(p->be), job.slot, job.src->name,
++                    ggml_nbytes(job.src), job.src->data, t.data);
++        }
++        cpp_exec_pf_upload(*p, &t, (const uint8_t *) job.src->data, ggml_nbytes(job.src));
++        if (dbg) {
++            fprintf(stderr, "pf job done %s slot %d\n", ggml_backend_name(p->be), job.slot);
++        }
++        {
++            std::lock_guard<std::mutex> lk(p->mu);
++            p->q.pop_front();
++            p->slot_done[job.slot] = 1;
++        }
++        p->cv.notify_all();
++    }
++}
++
++// queue uploads until K tensors are in slots or on the way
++static void cpp_exec_pf_fill(cpp_exec_prefetcher & p) {
++    if (!p.learned) {
++        return;
++    }
++    std::lock_guard<std::mutex> lk(p.mu);
++    for (int n = 0; n < p.K; n++) {
++        const int s = p.next_slot;
++        if (p.in_slot[s] != nullptr) {
++            break; // the ring is full
++        }
++        const ggml_tensor * t = p.seq[p.next_pos];
++        p.next_pos  = (p.next_pos + 1) % (int) p.seq.size();
++        p.next_slot = (p.next_slot + 1) % p.K;
++        p.in_slot[s]   = t;
++        p.slot_done[s] = 0;
++        p.q.push_back({t, s});
++    }
++    p.cv.notify_all();
++}
++
++static bool cpp_exec_prefetch_copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) {
++    const int K = cpp_exec_prefetch_k();
++    if (K <= 0) {
++        return false;
++    }
++    cpp_exec_prefetcher *& pp = g_cpp_exec_pf[backend];
++    if (pp == nullptr) {
++        pp = new cpp_exec_prefetcher;
++        auto & p = *pp;
++        p.be = backend;
++        p.K  = K;
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++        fprintf(stderr, "cpp-exec: prefetch init for %s\n", ggml_backend_name(backend));
++        p.pb = ggml_backend_dev_init(dev, nullptr);
++        fprintf(stderr, "cpp-exec: prefetch backend %s\n", p.pb ? ggml_backend_name(p.pb) : "NULL");
++        static const size_t slot_mib = getenv("LLAMA_PREFETCH_SLOT_MIB") ? (size_t) atoi(getenv("LLAMA_PREFETCH_SLOT_MIB")) : 0;
++        p.slot_size = slot_mib ? slot_mib << 20 : GGML_PAD(ggml_nbytes(src), 4096);
++        p.slotbuf = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), p.slot_size*K);
++        p.stage_size = (size_t) 128 << 20;
++        ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(dev);
++        for (int k = 0; k < 2; k++) {
++            p.stage[k]    = hbt ? ggml_backend_buft_alloc_buffer(hbt, p.stage_size) : nullptr;
++            p.stage_ev[k] = ggml_backend_event_new(dev);
++        }
++        p.ev_compute = ggml_backend_event_new(dev);
++        const bool ok = p.pb && p.slotbuf && p.stage[0] && p.stage[1] && p.stage_ev[0] && p.ev_compute;
++        fprintf(stderr, "cpp-exec: prefetch %s for %s: %d slots x %.0f MiB\n", ok ? "on" : "FAILED", ggml_backend_name(backend),
++                K, p.slot_size/1048576.0);
++        if (!ok) {
++            p.K = 0;
++        } else {
++            p.in_slot.assign(K, nullptr);
++            p.slot_done.assign(K, 0);
++            p.th = std::thread(cpp_exec_pf_worker, pp);
++            p.th.detach();
++        }
++    }
++    auto & p = *pp;
++    if (p.K <= 0 || ggml_nbytes(src) > p.slot_size) {
++        return false;
++    }
++
++    // learn the order: the first time a tensor comes round again, the sequence is complete
++    if (!p.learned) {
++        auto it = p.pos.find(src);
++        if (it == p.pos.end()) {
++            p.pos[src] = (int) p.seq.size();
++            p.seq.push_back(src);
++            return false;
++        }
++        p.learned  = true;
++        p.next_pos = it->second;
++        fprintf(stderr, "cpp-exec: prefetch order for %s learned: %zu tensors\n", ggml_backend_name(backend), p.seq.size());
++        cpp_exec_pf_fill(p);
++    }
++
++    // is it in a slot (done or on the way)?
++    int s = -1;
++    {
++        std::lock_guard<std::mutex> lk(p.mu);
++        for (int k = 0; k < p.K; k++) {
++            if (p.in_slot[k] == src) { s = k; break; }
++        }
++    }
++    if (s < 0) {
++        p.misses++;
++        return false; // out of order (e.g. a graph that is not the usual ubatch): normal upload
++    }
++    const int64_t t0 = ggml_time_us();
++    {
++        std::unique_lock<std::mutex> lk(p.mu);
++        p.cv.wait(lk, [&] { return p.slot_done[s] == 1; });
++    }
++    p.wait_s += (ggml_time_us() - t0)/1e6;
++    p.hits++;
++    static const bool dbg = getenv("LLAMA_PF_DEBUG") != nullptr;
++    if (dbg) {
++        fprintf(stderr, "pf hit %s slot %d %s -> dst %s %zu bytes data %p\n", ggml_backend_name(backend), s, src->name, dst->name,
++                ggml_nbytes(dst), dst->data);
++    }
++
++    // the copy on the prefetch stream must not overwrite dst while the compute stream may still read it
++    ggml_backend_event_record(p.ev_compute, backend);
++    ggml_backend_event_wait(p.pb, p.ev_compute);
++    ggml_tensor t = cpp_exec_slot_tensor(p, src, s);
++    ggml_backend_tensor_copy_async(p.pb, backend, &t, dst);
++    // the slot can be refilled after the device-to-device copy: later uploads are on the same (prefetch) stream
++    {
++        std::lock_guard<std::mutex> lk(p.mu);
++        p.in_slot[s] = nullptr;
++    }
++    cpp_exec_pf_fill(p);
++
++    static const bool stats = getenv("LLAMA_COPY_STATS") != nullptr;
++    if (stats && (p.hits % 300) == 0) {
++        fprintf(stderr, "prefetch_stats %s: hits %lld misses %lld, uploaded %.2f GB in %.2f s busy (%.2f GB/s), compute waited %.2f s\n",
++                ggml_backend_name(backend), (long long) p.hits, (long long) p.misses, p.up_bytes/1e9, p.up_s,
++                p.up_bytes/1e9/std::max(p.up_s, 1e-9), p.wait_s);
++    }
++    return true;
++}
++
+ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
+     auto * lctx = static_cast<llama_context *>(user_data);
+ 
+@@ -3175,6 +3530,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         return true;
+     }
+ 
++    // cpp-exec prototype: whole expert tensor from the prefetch ring, if it is there
++    if (cpp_exec_prefetch_copy(backend, src, dst)) {
++        return true;
++    }
++
+     const int64_t n_expert    = src->ne[2];
+     const size_t  expert_size = src->nb[2];
+ 
+@@ -3195,6 +3555,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         st.ids = ids;
+     }
+ 
++    st.offered += (double) ggml_nbytes(src);
+     // group consecutive experts and copy them together
+     for (int64_t first = 0; first < n_expert; ) {
+         if (!st.used[first]) {
+@@ -3226,7 +3587,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
+         const size_t size    = (last + 1 - next)*expert_size + padding;
+         if (size > 0) {
+-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
++            // cpp-exec instrumentation (LLAMA_COPY_STATS=1): host time spent issuing expert uploads and bytes
++            static const bool stats = getenv("LLAMA_COPY_STATS") != nullptr;
++            const int64_t t0 = stats ? ggml_time_us() : 0;
++            cpp_exec_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
++            if (stats) {
++                static int64_t tot_us = 0, tot_bytes = 0, n = 0;
++                tot_us += ggml_time_us() - t0; tot_bytes += size; n++;
++                if (n % 500 == 0) {
++                    fprintf(stderr, "copy_stats: %lld uploads, %.2f GB of %.2f GB offered, %.2f s issuing, %.2f GB/s\n", (long long) n,
++                            tot_bytes/1e9, st.offered/1e9, tot_us/1e6, tot_bytes/1e3/(double) std::max<int64_t>(tot_us, 1));
++                }
++            }
+         }
+ 
+         first = last + 1;
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 45eca45..cbfa691 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -415,6 +415,7 @@ private:
+     struct copy_experts_info {
+         const ggml_tensor *  ids = nullptr;
+         std::vector<int32_t> ids_data;
++        double offered = 0; // cpp-exec instrumentation: bytes of expert tensors seen by the copy callback (never reset)
+         std::vector<bool>    used;
+ 
+         void reset() {

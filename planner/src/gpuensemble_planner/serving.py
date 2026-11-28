@@ -19,7 +19,11 @@ starts llama-server on 127.0.0.1, and puts a gate in front of it (the
 worker's port + 2) that lets in only the PC that asked. It answers in lines
 of JSON: ``{"log": "..."}`` for each line of its progress and of
 llama-server's output, ``{"ready": true, "port": N}`` once the model answers,
-and ``{"stopped": code}`` or ``{"error": "..."}`` at the end. The connection
+and ``{"stopped": code}`` or ``{"error": "..."}`` at the end.
+A request may add ``"see": true``: the model then also reads pictures (llama-server with its
+projector, ``--mmproj``, downloaded from the model's repository like the model), and
+the ready line says ``"see": true`` when it does. An older worker ignores the key and
+says nothing, so the main PC knows the model there does not read pictures. The connection
 stays open while the model runs: when the main PC closes it (``up`` stopped)
 or goes away, the worker stops llama-server and frees the cards.
 
@@ -37,11 +41,13 @@ from, or arguments for llama-server.
 from __future__ import annotations
 
 import json
+import os
 import re
 import select
 import socket
 import threading
 import time
+from dataclasses import replace
 from typing import Callable
 
 from . import hub
@@ -90,13 +96,18 @@ def launch(model_id: str, ctx: int, port: int, log: LineLog, stop: threading.Eve
            catalog: str | None = None, base: str | None = None,
            host_of: Callable = detect_host, install: Callable = lambda log: installed() or setup(log=log),
            find: Callable = hub.find_local, pull: Callable = hub.pull,
-           load: Callable = lambda path: profile_from_gguf(read_model(path)), start: Callable = run) -> int:
+           load: Callable = lambda path: profile_from_gguf(read_model(path)), start: Callable = run,
+           see: bool = False, projector: Callable = hub.pull_mmproj) -> int:
     """Download, plan and run ``model_id`` on this PC's ``devices()`` with llama-server on 127.0.0.1:``port``.
 
     Returns llama-server's exit code (130 once ``stop`` is set). Raises
     LookupError for a model this PC's catalog does not have and RuntimeError
     when it does not fit on the cards alone; the main PC then starts the
     model itself, with these cards over RPC as before.
+
+    With ``see`` the model also reads pictures: its projector is found or downloaded
+    (``projector``), the first card keeps room for it, and ``on_ready`` is called with
+    ``see=True``. Without a projector the model runs as before and says so in the log.
     """
     entry = next((e for e in load_catalog(catalog) if e.get("id") == model_id), None)
     if entry is None:
@@ -110,8 +121,18 @@ def launch(model_id: str, ctx: int, port: int, log: LineLog, stop: threading.Eve
     path = find(entry, base)
     if path is None:
         path = pull(entry, base=base, say=say)
+    mmproj = None
+    if see:
+        try:
+            mmproj = projector(entry, base=base, say=say)
+        except (LookupError, OSError) as e:
+            say(f"{entry['name']} runs without reading pictures ({e})")
     inst = install(log.say)
     cards = devices()
+    if mmproj and cards:
+        from .conductor import PROJECTOR_WORK_BYTES
+        room = os.path.getsize(mmproj) + PROJECTOR_WORK_BYTES
+        cards = [replace(cards[0], reserve_bytes=cards[0].reserve_bytes + room), *cards[1:]]
     host = host_of(None)
     host.expert_path = "cpu"  # the plan is carried out by llama.cpp
     model = load(path)
@@ -124,9 +145,17 @@ def launch(model_id: str, ctx: int, port: int, log: LineLog, stop: threading.Eve
     say(f"{entry['name']} on {len(used)} GPU(s) of this PC, context {ctx}: "
         f"estimated {plan.tokens_per_second:.1f} tokens/s with half the context filled")
     # --metrics: the main PC's monitor reads the speed of the answers through the gate, as it does here.
-    extra = ["--host", "127.0.0.1", "--port", str(port), "-a", model_id, "--metrics"]
+    # --jinja: the model's own chat template, which carries tool calls and splits off the reasoning
+    # (a conductor-mode member on this PC is asked through tools).
+    extra = ["--host", "127.0.0.1", "--port", str(port), "-a", model_id, "--metrics", "--jinja"]
+    ready = on_ready
+    if mmproj:
+        extra[:0] = ["--mmproj", mmproj]  # reads the pictures the main PC passes on
+
+        def ready(host, port):
+            on_ready(host, port, see=True)
     say("starting: " + command.shell(inst.server, model=path, extra=extra))
-    return start(inst.server, command, path, extra, warmup=True, on_ready=on_ready, log=log, stop=stop)
+    return start(inst.server, command, path, extra, warmup=True, on_ready=ready, log=log, stop=stop)
 
 
 class _Forward(LineLog):
@@ -167,18 +196,19 @@ class Serving:
         except ValueError as e:
             say({"error": str(e)})
             return
+        see = request.get("see") is True
         if not self.busy.acquire(blocking=False):
             say({"error": f"this PC is already running {self.running}"})
             return
         try:
             self.running = f"{model_id} for the PC at {peer}"
-            self._run_for(model_id, ctx, client, peer, say)
+            self._run_for(model_id, ctx, client, peer, say, see)
         finally:
             self.running = ""
             self.busy.release()
 
     def _run_for(self, model_id: str, ctx: int, client: socket.socket, peer: str,
-                 say: Callable[[dict], None]) -> None:
+                 say: Callable[[dict], None], see: bool = False) -> None:
         stop = threading.Event()
         telling = threading.Lock()  # llama-server's output and this thread both write to the main PC
 
@@ -225,8 +255,10 @@ class Serving:
             thread.start()
         started = time.monotonic()
         try:
-            code = self.launch(model_id, ctx, inner, _Forward(tell, self.out), stop,
-                               lambda host, port: tell({"ready": True, "port": self.listen[1], "model": model_id}))
+            def ready(host, port, see=False):
+                tell({"ready": True, "port": self.listen[1], "model": model_id, **({"see": True} if see else {})})
+            code = self.launch(model_id, ctx, inner, _Forward(tell, self.out), stop, ready,
+                               **({"see": True} if see else {}))
             last = {"stopped": code}
         except Stopped:
             last = {"stopped": 130}
@@ -266,6 +298,7 @@ class Session:
         self.address = address
         self.port = port  # of that PC's gate for the API
         self._buffer = buffer
+        self.see = False  # the model there reads pictures (asked for, and its ready line said so)
 
     def messages(self, timeout: float = 1.0):
         """The other PC's next messages, waiting up to ``timeout`` s for one; None once it has closed."""
@@ -320,14 +353,14 @@ class Session:
 
 
 def ask(address: str, port: int, model_id: str, ctx: int, on_log: Callable[[str], None],
-        stall: float = STALL, connect: Callable = socket.create_connection) -> Session:
+        stall: float = STALL, connect: Callable = socket.create_connection, see: bool = False) -> Session:
     """Ask the worker at ``address`` (its request port) to run the model, and wait until it answers requests.
 
     OSError says why it will not or cannot; the caller then starts the model
     itself. A worker that says nothing for ``stall`` seconds is given up.
     Ctrl+C while waiting closes the connection, which stops the worker's work.
     """
-    request = {MAGIC: "serve", "v": VERSION, "model": model_id, "ctx": ctx}
+    request = {MAGIC: "serve", "v": VERSION, "model": model_id, "ctx": ctx, **({"see": True} if see else {})}
     sock = connect((address, port), timeout=10)
     session = Session(sock, address, 0)
     try:
@@ -359,6 +392,7 @@ def ask(address: str, port: int, model_id: str, ctx: int, on_log: Callable[[str]
                     if not isinstance(port_there, int) or isinstance(port_there, bool) or not 0 < port_there < 65536:
                         raise OSError("it answered something else")
                     session.port = port_there
+                    session.see = see and message.get("see") is True
                     return session
     except BaseException:
         session.close()

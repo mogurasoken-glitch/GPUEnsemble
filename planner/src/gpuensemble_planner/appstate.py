@@ -16,7 +16,19 @@ one without changing the app too.
                  "speed_empty", "there", "placement", "layout", "error", "cpu_layers",
                  "stages": [{"gpu", "first", "last", "used_gib", "capacity_gib"}]}],
      "best": "gpt-oss-120b" | null,
+     "concerto": true,
+     "team": {"members": [{"name", "role", "label", "conductor", "model", "model_name", "gpus", "here", "pc",
+                           "speed", "think", "file_gib"}], "delegate": "prefer", "error": null,
+              "better": [{"name", "conductor", "gpu", "gpus", "model", "model_name", "speed", "file_gib",
+                          "instead_of", "instead_of_name"}]}
+             | {"members": [], "error": "why there is no team", "better": []},
      "notes": ["..."]}
+
+``concerto`` says whether this version offers conductor mode (``preview.CONCERTO``; false in the
+public release, whose ``team`` is then empty). ``team`` is what conductor mode (``up --mode conductor``) would run: the team
+``conductor.pick_team`` picks for these cards (``gpus`` are names in ``gpus``,
+``speed`` the estimate on its own cards). This PC's cards get downloaded models first;
+``better`` lists the better-ranked ones that would need a download (``up --mode conductor --best``).
 
 ``stages`` is how the plan splits the model's layers over the GPUs (``gpu``
 is the name in ``gpus``; ``first``/``last`` are null for a GPU that only holds
@@ -31,6 +43,9 @@ shows as text (``placement``, ``notes``) are English, as the rest of the engine'
 
 from __future__ import annotations
 
+from typing import Callable
+
+from . import preview
 from .devices import GIB, Device, Host
 from .plan import faster_on_other_pc
 from .recommend import Candidate, _placement
@@ -119,11 +134,13 @@ def model_entry(c: Candidate, path: str | None) -> dict:
 
 def build(devices: list[Device], host: Host, candidates: list[Candidate], best: Candidate | None,
           local_paths: dict[str, str | None], workers: list[tuple[object, bool]], context: int,
-          home: str, models_dir: str, llama_cpp: bool, notes: list[str] | None = None) -> dict:
+          home: str, models_dir: str, llama_cpp: bool, notes: list[str] | None = None,
+          team: Callable[[dict[str, str]], dict] | None = None) -> dict:
     """The state as the app reads it.
 
     ``local_paths`` maps a catalog id to its downloaded file (or None);
-    ``workers`` holds each worker that answered with whether it is this PC itself.
+    ``workers`` holds each worker that answered with whether it is this PC itself;
+    ``team(pcs)`` gives the ``team`` entry.
     """
     pcs = {d.rpc: d.rpc for d in devices if d.rpc}
     for w, _ in workers:
@@ -141,5 +158,8 @@ def build(devices: list[Device], host: Host, candidates: list[Candidate], best: 
         "workers": [worker_entry(w, this_pc) for w, this_pc in workers],
         "models": [model_entry(c, local_paths.get(c.entry["id"])) for c in candidates],
         "best": best.entry["id"] if best is not None else None,
+        # whether this version offers concerto mode (preview.py); the app shows its switch only then
+        "concerto": preview.CONCERTO,
+        "team": team(pcs) if team is not None else {"members": [], "error": "not asked"},
         "notes": list(notes or []),
     }

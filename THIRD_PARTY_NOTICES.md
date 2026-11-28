@@ -7,6 +7,7 @@ GPUEnsemble's own code is under the MIT license ([LICENSE](LICENSE)). It contain
 | What | Where from | License |
 | --- | --- | --- |
 | `GPUEnsemble.exe` (the window app, only in the `-app` zip) | this repository ([app/windows](app/windows)) | MIT, as the rest of GPUEnsemble. It runs on .NET Framework 4.8, which is part of Windows and not in the zip; the reference assemblies used to build it ([Microsoft.NETFramework.ReferenceAssemblies](https://www.nuget.org/packages/Microsoft.NETFramework.ReferenceAssemblies), MIT) are used at build time only |
+| `engine\gpue-server.exe` and its DLLs (GPUEnsemble's own engine, a beta) | built from this repository ([engine](engine)) against [llama.cpp](https://github.com/ggml-org/llama.cpp) b12375, whose ggml, llama and common libraries it carries, with their bundled [cpp-httplib](https://github.com/yhirose/cpp-httplib) and [nlohmann/json](https://github.com/nlohmann/json) | MIT (GPUEnsemble, llama.cpp/ggml, cpp-httplib, nlohmann/json). The ggml CUDA library is compiled with NVIDIA's CUDA Toolkit 12.4; the CUDA runtime and cuBLAS are not in the zip (the engine uses those that come with the downloaded llama.cpp below) |
 | Python 3.12 (embeddable package), unmodified | [python.org](https://www.python.org/downloads/windows/) | [PSF License Agreement](https://docs.python.org/3/license.html); the text is in the zip as `python\LICENSE.txt` |
 
 ## Downloaded when it runs
@@ -30,6 +31,7 @@ Models are not part of GPUEnsemble and are not redistributed by it: each one is 
 | MiMo-V2.6-Flash 309B-A15B MXFP4 | [ggml-org/MiMo-V2.6-Flash-RL-GGUF](https://huggingface.co/ggml-org/MiMo-V2.6-Flash-RL-GGUF) |
 | Hy3 299B-A21B Q4_K_M | [bartowski/Hy3-GGUF](https://huggingface.co/bartowski/Hy3-GGUF) |
 | Qwen3.8-Flash-Next 177B-A6B Q4_K_XL | [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) |
+| Qwen3.8-Flash-Next 177B-A6B IQ3_XXS / IQ2_XS (ISTA GSQ-RCO, Apache-2.0) | [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) |
 | Step-3.7-Flash 197B-A11B Q4_K_XL | [unsloth/Step-3.7-Flash-GGUF](https://huggingface.co/unsloth/Step-3.7-Flash-GGUF) |
 | Qwen3-235B-A22B-2507 Q4_K_M | [unsloth/Qwen3-235B-A22B-Instruct-2507-GGUF](https://huggingface.co/unsloth/Qwen3-235B-A22B-Instruct-2507-GGUF) |
 | gpt-oss-120b MXFP4 | [ggml-org/gpt-oss-120b-GGUF](https://huggingface.co/ggml-org/gpt-oss-120b-GGUF) |

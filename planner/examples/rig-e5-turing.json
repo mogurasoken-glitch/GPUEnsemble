@@ -20,6 +20,8 @@
     "ram_for_weights_gib": 52,
     "cpu_bandwidth_gbs": 25,
     "cpu_kv_gbs": {"f16": 3.0, "q8_0": 1.9},
+    "_expert_type_rates": "Per byte, the CPU runs experts of these types at this share of expert_bandwidth_gbs (fitted to MXFP4): Qwen3.8-Flash-Next IQ3_XXS generated at 8.98 tokens/s where the MXFP4 rate gave 16.4, benchmarks/cpu-expert-types.md.",
+    "expert_type_rates": {"IQ1_S": 0.33, "IQ1_M": 0.33, "IQ2_XXS": 0.33, "IQ2_XS": 0.33, "IQ2_S": 0.33, "IQ3_XXS": 0.33, "IQ3_S": 0.33, "Q2_0": 0.33},
     "expert_bandwidth_gbs": 23.5,
     "expert_slowdown_per_gib": 0.016,
     "expert_path": "auto",

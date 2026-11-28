@@ -10,7 +10,7 @@ from gpuensemble_planner import cli, monitor
 from gpuensemble_planner.devices import GIB, Device, load_rig
 from gpuensemble_planner.llamabin import Install
 from gpuensemble_planner.model import LayerProfile, ModelProfile
-from gpuensemble_planner.ownengine import _ranges, engine_command, engine_placement
+from gpuensemble_planner.ownengine import _ranges, engine_command, engine_placement, engine_runtime_folders, find_engine
 from gpuensemble_planner.plan import PlanError
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
@@ -40,16 +40,35 @@ class EngineCommandTest(unittest.TestCase):
         self.assertEqual(cmd.env["GPUE_AWAKE"], "0,512,1,0,1")
         self.assertEqual(cmd.env["GGML_OP_OFFLOAD_MIN_BATCH"], arg(cmd, "--min-batch"))
         self.assertEqual(cmd.env["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        self.assertEqual(cmd.env["GPUE_PARK"], "1")
+        # experts stay in RAM: a PC with two processors computes them with both
+        self.assertEqual(cmd.env["GPUE_SPLIT"], "auto")
+        self.assertEqual("GPUE_KICK_EVERY_MS" in cmd.env, "--gen-device" in cmd.args)
         # generated tokens gather their attention on the 11 GB card
         self.assertEqual(arg(cmd, "--gen-device"), "1")
 
-    def test_generation_keeps_the_placement_when_the_last_card_has_no_room_for_the_copies(self) -> None:
+    def test_the_last_card_gives_experts_back_to_ram_when_it_has_no_room_for_the_copies(self) -> None:
         devs, host = load_rig(RIG)
         cmd = engine_command(GPT_OSS, devs, 16384, threads=16)
-        # the experts stay where they were with the smaller context: none moves to RAM to make room
+        # one more layer of experts in RAM than with the smaller context, and the attention is gathered
+        # (measured with a card of another PC: 14.3-14.9 -> 16.6-17.1 tokens/s, experiment 64)
+        self.assertEqual(arg(cmd, "--host-experts"), "0-31")
+        self.assertEqual(arg(cmd, "--gen-device"), "1")
+        self.assertEqual(cmd.env["GPUE_AWAKE"], "0,512,1,0,1")
+        # asked not to, generation keeps the placement
+        kept = engine_placement(GPT_OSS, devs, 16384, make_room=False)
+        cmd = engine_command(GPT_OSS, devs, 16384, threads=16, placement=kept)
         self.assertEqual(arg(cmd, "--host-experts"), "0-30")
         self.assertNotIn("--gen-device", cmd.args)
         self.assertEqual(cmd.env["GPUE_AWAKE"], "0,512,1,0,1")
+
+    def test_the_experts_stay_on_the_card_when_ram_has_no_room_for_them(self) -> None:
+        devs, host = load_rig(RIG)
+        kept = engine_placement(GPT_OSS, devs, 16384, make_room=False)
+        # RAM for exactly the experts that are in it already: nothing more can come back from the card
+        p = engine_placement(GPT_OSS, devs, 16384, ram_bytes=kept.host_expert_bytes)
+        self.assertEqual(p.host_expert_layers, kept.host_expert_layers)
+        self.assertIsNone(p.gather)
 
     def test_two_8_gb_cards_fit_but_need_more_ram_than_a_64_gb_pc_gives(self) -> None:
         devs, host = load_rig(RIG)
@@ -68,6 +87,71 @@ class EngineCommandTest(unittest.TestCase):
         # the development PC as it is passes the same check
         engine_placement(GPT_OSS, devs, 12288, ram_bytes=host.ram_bytes)
 
+    def test_a_card_on_another_pc_takes_a_run_of_whole_layers_from_the_start(self) -> None:
+        devs, host = load_rig(RIG)
+        far = Device("RTX 4090 24GB", 24 * GIB, 820e9, reserve_bytes=2 * GIB, rpc="192.0.2.7:50052")
+        p = engine_placement(GPT_OSS, devs + [far], 12288, ram_bytes=host.ram_bytes)
+        # as measured on the development PC with such a card: 12 layers there with their experts, the other
+        # 24 on the two local cards in turn, the experts of 19 layers in RAM (31 without the card)
+        self.assertEqual(p.n_remote, 1)
+        self.assertEqual(p.cards[0].layers, list(range(12)))
+        self.assertEqual(p.cards[0].expert_layers, list(range(12)))
+        self.assertEqual(p.cards[1].layers, list(range(12, 36, 2)))
+        self.assertEqual(p.cards[2].layers, list(range(13, 36, 2)))
+        self.assertEqual(p.host_expert_layers, list(range(12, 31)))
+        self.assertEqual(p.gather, 2)
+        for share in p.cards:
+            self.assertLessEqual(share.used_bytes, share.capacity_bytes)
+        cmd = engine_command(GPT_OSS, devs + [far], 12288, threads=16, placement=p)
+        self.assertEqual(arg(cmd, "--devices"), "rpc:192.0.2.7:50052,CUDA1,CUDA0")
+        self.assertEqual(arg(cmd, "--layers"), "12,12,13")
+        self.assertEqual(arg(cmd, "--block-first"), "1")
+        self.assertEqual(arg(cmd, "--host-experts"), "12-30")
+        self.assertEqual(arg(cmd, "--gen-device"), "2")
+        self.assertEqual(cmd.env["GPUE_AWAKE"], "0,512,2,0,1")
+        # without such a card nothing changes
+        self.assertNotIn("--block-first", engine_command(GPT_OSS, devs, 12288).args)
+
+    def test_the_keep_awake_kernel_runs_on_the_card_that_gathers(self) -> None:
+        # 11 layers on the far card leave 25 for two local cards: the last layer, and so the gathering,
+        # is then on the first of them, not on the last device (experiment 47)
+        devs, host = load_rig(RIG)
+        small = next(d for d in devs if "SUPER" in d.name)
+        other = dataclasses.replace(small, name="RTX 2080 SUPER 8GB #2", llama_device="CUDA0")
+        far = Device("RTX 4090 24GB", 24 * GIB, 820e9, reserve_bytes=4 * GIB, rpc="192.0.2.7:50052")
+        p = engine_placement(GPT_OSS, [other, small, far], 8192)
+        self.assertEqual([len(c.layers) for c in p.cards], [11, 13, 12])
+        self.assertEqual(p.gather, 1)
+        cmd = engine_command(GPT_OSS, [other, small, far], 8192, threads=16, placement=p)
+        self.assertEqual(arg(cmd, "--gen-device"), "1")
+        self.assertEqual(cmd.env["GPUE_AWAKE"], "0,512,1,0,1")
+        # without the gathering the kernel stays on the last card
+        q = engine_placement(GPT_OSS, [other, small, far], 8192, make_room=False)
+        self.assertIsNone(q.gather)
+        self.assertEqual(engine_command(GPT_OSS, [other, small, far], 8192, placement=q).env["GPUE_AWAKE"],
+                         "0,512,2,0,1")
+
+    def test_two_8_gb_cards_fit_in_ram_with_a_card_on_another_pc(self) -> None:
+        devs, host = load_rig(RIG)
+        small = next(d for d in devs if "SUPER" in d.name)
+        far = Device("RTX 4090 24GB", 24 * GIB, 820e9, reserve_bytes=2 * GIB, rpc="192.0.2.7:50052")
+        rig = [dataclasses.replace(small, llama_device="CUDA0"), dataclasses.replace(small, llama_device="CUDA1"), far]
+        p = engine_placement(GPT_OSS, rig, 12288, ram_bytes=host.ram_bytes)
+        self.assertEqual(len(p.cards[0].layers), 12)
+        # 20 layers of experts as placed, one more for the copies of the gathering card
+        self.assertEqual(len(p.host_expert_layers), 21)
+        self.assertIsNotNone(p.gather)
+        self.assertLess(p.host_expert_bytes, host.ram_bytes)
+
+    def test_two_cards_of_one_server_count_as_one_and_a_local_card_is_still_needed(self) -> None:
+        devs, host = load_rig(RIG)
+        a = Device("far a", 24 * GIB, 820e9, rpc="192.0.2.7:50052")
+        b = Device("far b", 24 * GIB, 820e9, rpc="192.0.2.7:50052")
+        p = engine_placement(GPT_OSS, devs + [a, b], 12288)
+        self.assertEqual(p.n_remote, 1)  # the engine reaches the first card of an rpc-server only
+        with self.assertRaisesRegex(PlanError, "NVIDIA card in this PC"):
+            engine_placement(GPT_OSS, [a], 12288)
+
     def test_one_large_card_keeps_more_experts(self) -> None:
         cmd = engine_command(GPT_OSS, [Device("big", 24 * GIB, 800e9, llama_device="CUDA0")], 8192)
         self.assertEqual(arg(cmd, "--devices"), "CUDA0")
@@ -84,6 +168,7 @@ class EngineCommandTest(unittest.TestCase):
         cmd = engine_command(small, [Device("a", 8 * GIB, 300e9, llama_device="CUDA0")], 4096)
         self.assertNotIn("--host-experts", cmd.args)
         self.assertEqual(cmd.cpu_expert_layers, [])
+        self.assertNotIn("GPUE_SPLIT", cmd.env)
 
     def test_other_models_and_other_cards_are_refused(self) -> None:
         devs, _ = load_rig(RIG)
@@ -132,7 +217,7 @@ class PlacementTest(unittest.TestCase):
 
     def test_no_copies_without_the_room(self) -> None:
         devs, _ = load_rig(RIG)
-        p = engine_placement(GPT_OSS, devs, 16384)
+        p = engine_placement(GPT_OSS, devs, 16384, make_room=False)
         self.assertIsNone(p.gather)
         self.assertEqual([share.copy_bytes for share in p.cards], [0, 0])
 
@@ -173,6 +258,7 @@ class UpWithOwnEngineTest(unittest.TestCase):
             mock.patch.object(cli, "setup", return_value=Install("b1", "cuda", "/opt/llama")),
             mock.patch.object(cli, "_load_model", return_value=GPT_OSS),
             mock.patch.object(cli, "run", return_value=0),
+            mock.patch.object(cli.cardkick, "display_cards", return_value=[]),
         ]
         for p in patches:
             p.start()
@@ -185,7 +271,11 @@ class UpWithOwnEngineTest(unittest.TestCase):
         return code, err.getvalue()
 
     def test_starts_gpue_server_with_its_own_placement(self) -> None:
-        code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "own", "--engine-exe", "/opt/gpue/gpue-server")
+        # (as off Windows, whatever runs the test: there the engine needs nothing of llama.cpp's)
+        with mock.patch.object(cli, "engine_runtime_folders",
+                               side_effect=lambda exe, ask: engine_runtime_folders(exe, ask, platform="linux")):
+            code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "own",
+                                "--engine-exe", "/opt/gpue/gpue-server")
         self.assertEqual(code, 0, err)
         exe, command, path, extra = cli.run.call_args.args
         self.assertEqual(exe, "/opt/gpue/gpue-server")
@@ -193,14 +283,110 @@ class UpWithOwnEngineTest(unittest.TestCase):
         self.assertEqual(arg(command, "--host-experts"), "0-30")
         # nothing of llama-server's own options
         self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "8080", "-a", "gpt-oss-120b"])
-        self.assertIn("experimental", err)
+        self.assertIn("beta", err)
         self.assertIn("starting gpue-server", err)
         cli.setup.assert_not_called()  # llama.cpp is not installed for it
+        self.assertEqual(command.path_first, [])
         # the table is the engine's own placement, not llama.cpp's plan
         self.assertIn("engine:  GPUEnsemble's own", err)
         self.assertRegex(err, r"(?m)^RTX 2080 Ti 11GB +1, 3 \.\. 35 +3 of 18 ")
         self.assertNotIn("estimated generation speed", err)
         self.assertNotIn("experts on GPU", err)
+
+    def test_on_windows_the_cuda_runtime_of_llama_cpp(self) -> None:
+        with mock.patch.object(cli, "engine_runtime_folders",
+                               side_effect=lambda exe, ask: engine_runtime_folders(exe, ask, platform="win32")):
+            code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "own",
+                                "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(code, 0, err)
+        cli.setup.assert_called_once()  # the zip's engine carries no cudart: llama.cpp's is used
+        self.assertEqual(cli.run.call_args.args[1].path_first, ["/opt/llama"])
+
+    def test_generation_takes_the_cores_of_one_processor(self) -> None:
+        devs, host = load_rig(RIG)
+        self.assertNotIn("--gen-threads", engine_command(GPT_OSS, devs, 12288, threads=32).args)
+        cmd = engine_command(GPT_OSS, devs, 12288, threads=32, gen_threads=8)
+        self.assertEqual((arg(cmd, "-t"), arg(cmd, "--gen-threads")), ("16", "8"))
+        # nothing to say when it is no fewer than the threads of everything else
+        self.assertNotIn("--gen-threads", engine_command(GPT_OSS, devs, 12288, threads=6, gen_threads=6).args)
+
+    def test_threads_can_be_given(self) -> None:
+        code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--threads", "12")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(arg(cli.run.call_args.args[1], "-t"), "12")
+        code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--threads", "12", "--engine", "own",
+                            "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(arg(cli.run.call_args.args[1], "-t"), "12")
+
+    def test_auto_without_a_gpue_server_is_llama_cpp(self) -> None:
+        code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "auto")
+        self.assertEqual(code, 0, err)
+        self.assertIn("llama-server", cli.run.call_args.args[0])
+        self.assertNotIn("own engine", err)
+
+    def test_auto_finds_the_gpue_server_in_the_home(self) -> None:
+        os.makedirs(os.path.join(self.home, "engine"))
+        exe = os.path.join(self.home, "engine", "gpue-server")
+        open(exe, "w").close()
+        code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "auto")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(cli.run.call_args.args[0], exe)
+        self.assertIn("starting gpue-server", err)
+
+    def test_auto_leaves_a_model_the_engine_cannot_run_to_llama_cpp(self) -> None:
+        with mock.patch.object(cli, "engine_placement", side_effect=cli.PlanError("the own engine would keep too much in RAM")):
+            code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "auto",
+                                "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(code, 0, err)
+        self.assertIn("llama-server", cli.run.call_args.args[0])
+        self.assertIn("note: llama.cpp runs this model, not GPUEnsemble's own engine: the own engine would keep", err)
+        self.assertIn("estimated generation speed", err)
+
+    def test_own_still_stops_when_the_engine_cannot_run_the_model(self) -> None:
+        with mock.patch.object(cli, "engine_placement", side_effect=cli.PlanError("no")):
+            code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "own",
+                                "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(code, 1)
+        cli.run.assert_not_called()
+
+    def test_auto_starts_llama_cpp_when_the_engine_ends_before_it_is_ready(self) -> None:
+        cli.run.side_effect = [1, 0]
+        code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "auto",
+                            "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([os.path.basename(c.args[0]).split(".")[0] for c in cli.run.call_args_list],
+                         ["gpue-server", "llama-server"])
+        self.assertIn("did not start (exit code 1); starting the model with llama.cpp", err)
+
+    def test_own_does_not_fall_back(self) -> None:
+        cli.run.side_effect = [1, 0]
+        code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "own",
+                            "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(code, 1)
+        self.assertEqual(cli.run.call_count, 1)
+
+    def test_a_card_on_another_pc_needs_a_gpue_server_with_rpc(self) -> None:
+        devs, host = load_rig(RIG)
+        devs = devs + [Device("RTX 4090 24GB", 24 * GIB, 820e9, reserve_bytes=2 * GIB, rpc="192.0.2.7:50052")]
+        for features, first, why in (({"rpc"}, "rpc:192.0.2.7:50052", None), ({"park"}, "CUDA1", "built without GGML_RPC"),
+                                     (None, "CUDA1", "did not say what it can do")):
+            with mock.patch.object(cli, "_hardware", return_value=(devs, host)), \
+                    mock.patch.object(cli, "engine_features", return_value=features), \
+                    mock.patch.object(cli, "_rpc_servers_up", return_value=True):
+                code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "own",
+                                    "--engine-exe", "/opt/gpue/gpue-server")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(arg(cli.run.call_args.args[1], "--devices").split(",")[0], first)
+            self.assertEqual("cards on other PCs unused" in err, why is not None)
+            self.assertIn(why or "", err)
+
+    def test_the_features_line(self) -> None:
+        from gpuensemble_planner.ownengine import engine_features
+        done = mock.Mock(returncode=0, stdout="gpue-server features: park rpc\n")
+        self.assertEqual(engine_features("x", run=lambda *a, **k: done), {"park", "rpc"})
+        old = mock.Mock(returncode=2, stdout="")
+        self.assertIsNone(engine_features("x", run=lambda *a, **k: old))
+        self.assertIsNone(engine_features(os.path.join(self.home, "nothing-here")))
 
     def test_monitor_gets_the_engines_placement(self) -> None:
         with mock.patch.object(monitor, "write_run", wraps=monitor.write_run) as write:
@@ -238,6 +424,66 @@ class UpWithOwnEngineTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(cli.run.call_args.args[0], os.path.join("/opt/llama", "llama-server"))
         self.assertIn("--metrics", cli.run.call_args.args[3])
+
+
+class ZipEngineTest(unittest.TestCase):
+    """The Windows zip carries gpue-server in engine/ beside its python folder (v0.1.2)."""
+
+    def test_found_beside_the_zips_python(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "python"))
+            os.makedirs(os.path.join(root, "engine"))
+            os.makedirs(os.path.join(root, "data"))
+            exe = os.path.join(root, "engine", "gpue-server.exe")
+            open(exe, "w").close()
+            python = os.path.join(root, "python", "python.exe")
+            self.assertEqual(find_engine(os.path.join(root, "data"), executable=python), exe)
+            # one put into the home by hand comes first
+            os.makedirs(os.path.join(root, "data", "engine"))
+            mine = os.path.join(root, "data", "engine", "gpue-server.exe")
+            open(mine, "w").close()
+            self.assertEqual(find_engine(os.path.join(root, "data"), executable=python), mine)
+
+    def test_not_looked_for_beside_another_python(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "bin"))
+            os.makedirs(os.path.join(root, "engine"))
+            open(os.path.join(root, "engine", "gpue-server.exe"), "w").close()
+            self.assertIsNone(find_engine(os.path.join(root, "home"), executable=os.path.join(root, "bin", "python")))
+
+    def test_cpu_build_picked_by_the_processor(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            for sub in ("avx2", "avx"):
+                os.makedirs(os.path.join(root, "engine", sub))
+                open(os.path.join(root, "engine", sub, "gpue-server.exe"), "w").close()
+            os.makedirs(os.path.join(root, "python"))
+            python = os.path.join(root, "python", "python.exe")
+            home = os.path.join(root, "data")
+            self.assertEqual(find_engine(home, executable=python, avx2=True),
+                             os.path.join(root, "engine", "avx2", "gpue-server.exe"))
+            self.assertEqual(find_engine(home, executable=python, avx2=False),
+                             os.path.join(root, "engine", "avx", "gpue-server.exe"))
+
+    def test_dll_folders_on_the_path(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            engine = os.path.join(root, "engine")
+            os.makedirs(os.path.join(engine, "avx"))
+            exe = os.path.join(engine, "avx", "gpue-server.exe")
+            open(exe, "w").close()
+            open(os.path.join(engine, "ggml-cuda.dll"), "w").close()
+            inst = Install(tag="b12375", backend="cuda", folder=os.path.join(root, "llama"))
+            ask = mock.Mock(return_value=inst)
+            self.assertEqual(engine_runtime_folders(exe, ask, platform="win32"), [engine, inst.folder])
+            self.assertEqual(engine_runtime_folders(exe, ask, platform="linux"), [])
+            open(os.path.join(engine, "cudart64_12.dll"), "w").close()  # a build that carries its own runtime
+            self.assertEqual(engine_runtime_folders(exe, ask, platform="win32"), [engine])
+            ask.assert_called_once()
+            # one built by hand, all in one folder with its runtime
+            mine = os.path.join(root, "mine", "gpue-server.exe")
+            os.makedirs(os.path.dirname(mine))
+            open(mine, "w").close()
+            open(os.path.join(root, "mine", "cudart64_12.dll"), "w").close()
+            self.assertEqual(engine_runtime_folders(mine, ask, platform="win32"), [])
 
 
 if __name__ == "__main__":

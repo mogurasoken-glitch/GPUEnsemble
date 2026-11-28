@@ -304,6 +304,64 @@ def pull(entry: dict, base: str | None = None, token: str | None = None,
     return dests[0]
 
 
+# ---------------------------------------------------------------- the projector that lets a model see
+
+# Projector precisions in the order they are taken: F16 is what llama.cpp's own repositories ship and
+# what most cards run fastest; BF16 next, then the small Q8_0 and the big F32.
+_MMPROJ_ORDER = ("f16", "bf16", "q8_0", "f32")
+
+
+def select_mmproj(files: list[RemoteFile]) -> RemoteFile:
+    """A model repository's projector (``mmproj*.gguf``): the file that turns a picture into tokens the
+    model reads, given to llama-server as ``--mmproj``. The top folder first, then F16, BF16, Q8_0, F32."""
+    found = [f for f in files
+             if f.path.rsplit("/", 1)[-1].lower().startswith("mmproj") and f.path.lower().endswith(".gguf")]
+    if not found:
+        raise LookupError("no projector (mmproj .gguf) in this repository: the model cannot see pictures")
+
+    def rank(f: RemoteFile) -> tuple:
+        name = f.path.rsplit("/", 1)[-1].lower()[: -len(".gguf")]
+        kind = next((i for i, k in enumerate(_MMPROJ_ORDER)
+                     if re.search(rf"(?<![a-z0-9]){k}(?![a-z0-9])", name)), len(_MMPROJ_ORDER))
+        return (f.path.count("/"), kind, len(f.path), f.path)
+    return min(found, key=rank)
+
+
+def find_mmproj(entry: dict, base: str | None = None) -> str | None:
+    """The projector of a pulled catalog model on this PC, if it was downloaded."""
+    if "hf_repo" not in entry:
+        return None
+    folder = local_path(entry, base)
+    if not os.path.isdir(folder):
+        return None
+    try:
+        f = select_mmproj(_local_files(folder))
+    except LookupError:
+        return None
+    return os.path.join(folder, *f.path.split("/"))
+
+
+def pull_mmproj(entry: dict, base: str | None = None, token: str | None = None,
+                opener: Callable = urllib.request.urlopen, say: Callable[[str], None] = _say,
+                confirm: Callable[[str], bool] = lambda question: True) -> str:
+    """Download a catalog model's projector into the model's folder (``confirm`` is asked first, with
+    its size); LookupError when the repository has none or the download is declined."""
+    found = find_mmproj(entry, base)
+    if found:
+        return found
+    if "hf_repo" not in entry:
+        raise LookupError(f"{entry.get('name', entry.get('id'))} has no download source in the catalog")
+    token = token or os.environ.get("HF_TOKEN") or None
+    f = select_mmproj(list_repo(entry["hf_repo"], token, opener))
+    if not confirm(f"download the picture reader of {entry.get('name', entry['id'])} "
+                   f"({f.size / 1024**3:.2f} GiB) from Hugging Face?"):
+        raise LookupError("the picture reader was not downloaded")
+    dest = os.path.join(local_path(entry, base), *f.path.split("/"))
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    url = f"{HF}/{entry['hf_repo']}/resolve/main/{urllib.parse.quote(f.path)}"
+    return download(url, dest, f.size, f.sha256, token, opener, say=say)
+
+
 def _have(dest: str) -> int:
     """Bytes of ``dest`` already on disk, finished or partial."""
     for path in (dest, dest + ".part"):

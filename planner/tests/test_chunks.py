@@ -48,6 +48,19 @@ class ChunkTest(unittest.TestCase):
         # and so does a context that 4096 does not leave room in
         self.assertEqual(self.plan("gpt-oss-120b.json", context=4096)[0].ubatch, 512)
 
+    def test_a_shorter_chunk_stands_in_when_4096_leaves_too_much_in_ram(self) -> None:
+        # E5 with two 2080 SUPERs (2026-11-27), gpt-oss-120b: with 51.7 GiB of RAM free the chunks of 4096
+        # no longer fitted and the plan fell back to 512, reading a 4000-token prompt in 88 s instead of 30 s.
+        devs, host = self.rig()
+        supers = [dataclasses.replace(devs[1], name=f"RTX 2080 SUPER {i}") for i in range(2)]
+        model = ModelProfile.from_json_file(os.path.join(EXAMPLES, "gpt-oss-120b.json"))
+        roomy = make_plan(model, supers, host)
+        self.assertEqual(roomy.ubatch, 4096)
+        need = roomy.cpu_bytes
+        tight = make_plan(model, supers, dataclasses.replace(host, ram_bytes=need - 512 * 1024**2))
+        self.assertIn(tight.ubatch, (2048, 1024))
+        self.assertLessEqual(tight.cpu_bytes, need - 512 * 1024**2)
+
     def test_experts_in_ram_with_a_longer_chunk_copy_to_the_gpu(self) -> None:
         plan, model, devs = self.plan("gpt-oss-120b.json", chunk=1024)
         short = self.plan("gpt-oss-120b.json", chunk=512)[0]

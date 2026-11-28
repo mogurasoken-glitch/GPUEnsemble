@@ -12,3 +12,6 @@
 - [`cpu-rates-held.md`](cpu-rates-held.md): 予想速度が実測より約 20% 低かった原因（CPU の速さを、カードが待つ間にクロックを下げていた頃の計測で決めていた）と、クロックを保った状態で測り直した値（CPU の層 19.6 → 25 GB/s、エキスパート 17 → 23.5 GB/s。gpt-oss-120b の 3 枚は予想 12.2 → 約 15.1、実測 15.3〜15.5）
 - [`mvp-70b-e5.md`](mvp-70b-e5.md): MVP の完了条件の確認（2026-11-17）。開発機だけで Llama 3.3 70B Q4_K_M を動かし、プランナの配置が 1.22 tok/s、手で詰めた llama.cpp の層分割が 1.23 tok/s（比 0.99）。モニタを実機で動かして見つかった点も
 - [`no-gpu-main-e5.md`](no-gpu-main-e5.md): GPU のない主 PC の確認（2026-11-17）。E5 を GPU なしと見なし、llama.cpp の CPU 版から 4090 だけで Qwen3.8-27B を動かして 11〜23 tok/s（予想 25。4090 の PC で丸ごと動かすと 46）、質問ごとに 3〜5 秒の固定の待ち。CPU だけでは 1.7 tok/s。Vulkan 版でのカードの見分けも
+- [`cpu-expert-types.md`](cpu-expert-types.md): Qwen3.8-Flash-Next IQ3_XXS の予想 16.4 に対して実測 9.0 tok/s だった原因（AVX だけの CPU では低ビットの i-quant 型が 1 バイトあたり MXFP4 の約 3 分の 1 の速さ）と、短いプロンプトを GPU に回す境目（このモデルでは 600 ではなく 64〜256 の間）（2026-11-25）
+- [`first-token.md`](first-token.md): 短い質問で最初のトークンまで約 5 秒かかった原因（チャットテンプレートが毎回入れる 42 トークンのシステムプロンプトを CPU で読んでいた）と、`up` の温めでそれをキャッシュに入れる変更（1 問目 16 秒 → 1.8 秒、以降 1.3〜1.5 秒）。考える量（reasoning effort）ごとの答えまでの時間と正しさ（2026-11-26）
+- [`e5-two-supers-rig.md`](e5-two-supers-rig.md): 2080 SUPER 2 枚になった開発機で `up` を動かした実測（gpt-oss-120b 11.79、Qwen3.8-Flash-Next IQ3_XXS 11.06、Qwen3.8-27B 7.46、Qwen3.5-9B 59.2 tok/s）と、それに合わせた `examples/rig-e5-supers.json`（CPU の密な層 30 GB/s、IQ 系の型 0.40 倍、RAM に置いたエキスパートの遅れなし）（2026-11-27）

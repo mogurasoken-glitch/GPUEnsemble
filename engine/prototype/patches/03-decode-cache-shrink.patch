@@ -1,0 +1,437 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 65d2bea..1f746c3 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -919,6 +919,22 @@ static bool ggml_gallocr_reserve_n_impl(
+                 realloc = true;
+             }
+         }
++        // cpp-exec (GGML_GALLOC_SHRINK=1): also reallocate when the graph needs less than half of the buffer, so that the
++        // device memory of a large-batch compute buffer is given back while decoding (the next large batch grows it again)
++        if (!realloc && !no_alloc && galloc->buffers[i] != NULL) {
++            static int shrink = -1;
++            if (shrink < 0) {
++                shrink = getenv("GGML_GALLOC_SHRINK") != NULL && atoi(getenv("GGML_GALLOC_SHRINK")) != 0;
++            }
++            bool shared = false;
++            for (int j = 0; j < i; j++) {
++                shared = shared || galloc->buffers[j] == galloc->buffers[i];
++            }
++            const size_t cur_size = ggml_vbuffer_size(galloc->buffers[i]);
++            if (shrink && !shared && cur_size > ((size_t) 64 << 20) && new_size < cur_size/2) {
++                realloc = true;
++            }
++        }
+         if (realloc) {
+ #ifndef NDEBUG
+             {
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index da07511..c8952ca 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1402,6 +1402,16 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
+                             own = il % src_backend_id;
+                         }
+                     }
++                    // cpp-exec decode cache (LLAMA_PF_DECODE_LAYERS): weights flagged by llama-context are kept in the
++                    // card's prefetch slots for small batches, so their ops are offloaded whatever the batch size
++                    const bool decode_cached = (src->flags & (1 << 20)) != 0;
++                    if (decode_cached) {
++                        const int b = own >= 0 && own < src_backend_id ? own : 0;
++                        if (ggml_backend_supports_op(sched->backends[b], tensor)) {
++                            SET_CAUSE(tensor, "1.dcache");
++                            return b;
++                        }
++                    }
+                     if (own >= 0 && own < src_backend_id &&
+                         ggml_backend_supports_op(sched->backends[own], tensor) && ggml_backend_offload_op(sched->backends[own], tensor)) {
+                         SET_CAUSE(tensor, "1.own");
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index bd5024e..154d3c8 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -648,6 +648,8 @@ llama_context::llama_context(
+ }
+ 
+ static void cpp_exec_prefetch_drain();
++static void cpp_exec_mark_decode_cache(const llama_model & model);
++static void cpp_exec_pf_release_extra(int64_t n_tokens);
+ 
+ llama_context::~llama_context() {
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+@@ -802,6 +804,7 @@ void llama_context::sched_new(const sched_params & params) {
+             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+ 
+     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
++    cpp_exec_mark_decode_cache(model); // cpp-exec: LLAMA_PF_DECODE_LAYERS
+     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+ 
+     sched_params_cur = params;
+@@ -1843,6 +1846,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++    // cpp-exec decode cache: free the extra decode slots before a large batch, so its compute buffer can grow back
++    cpp_exec_pf_release_extra(ubatch.n_tokens);
++
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
+@@ -3248,8 +3254,15 @@ static void cpp_exec_set_async(ggml_backend_t backend, ggml_tensor * dst, const
+ // it is copied device-to-device into the scheduler's copy (the same bytes the normal upload would write, all experts).
+ // Test code: nothing is freed.
+ struct cpp_exec_pf_job {
+-    const ggml_tensor * src;
+-    int                 slot;
++    const ggml_tensor *   src;
++    int                   slot;             // -1: an extra decode slot (buf)
++    ggml_backend_buffer_t buf = nullptr;
++};
++
++// cpp-exec decode cache: an extra device buffer for one whole tensor, only while decoding (see cpp_exec_pf_release_extra)
++struct cpp_exec_pf_extra {
++    ggml_backend_buffer_t buf  = nullptr;
++    int                   done = 0;
+ };
+ 
+ struct cpp_exec_prefetcher {
+@@ -3277,9 +3290,15 @@ struct cpp_exec_prefetcher {
+     size_t                            stage_size = 0;
+     int                               stage_next = 0;
+     ggml_backend_event_t              ev_compute = nullptr;   // compute stream -> prefetch stream
++    // cpp-exec decode cache (LLAMA_PF_DECODE_LAYERS): for small batches the slots hold fixed whole expert tensors
++    bool                              cache_mode = false;
++    std::map<const ggml_tensor *, int> cache_slot;       // decode-cached tensor -> its slot
++    std::map<const ggml_tensor *, cpp_exec_pf_extra> extra; // decode-cached tensors beyond the K slots (buf null: released)
++    int64_t                           extra_fail = 0;
+     // stats
+     double                            up_bytes = 0, up_s = 0, wait_s = 0;
+     int64_t                           hits = 0, misses = 0;
++    int64_t                           cache_hits = 0, cache_loads = 0, mode_switches = 0;
+ };
+ 
+ static std::map<ggml_backend_t, cpp_exec_prefetcher *> g_cpp_exec_pf;
+@@ -3302,6 +3321,17 @@ static void cpp_exec_prefetch_drain() {
+             fprintf(stderr, "prefetch_final %s: hits %lld misses %lld, uploaded %.2f GB in %.2f s busy (%.2f GB/s), compute waited %.2f s\n",
+                     ggml_backend_name(p->be), (long long) p->hits, (long long) p->misses, p->up_bytes/1e9, p->up_s,
+                     p->up_bytes/1e9/std::max(p->up_s, 1e-9), p->wait_s);
++            if (!p->cache_slot.empty()) {
++                fprintf(stderr, "prefetch_final %s: decode cache %zu + %zu extra tensors, %lld hits, %lld loads, %lld no room, %lld mode switches\n",
++                        ggml_backend_name(p->be), p->cache_slot.size(), p->extra.size(), (long long) p->cache_hits, (long long) p->cache_loads,
++                        (long long) p->extra_fail, (long long) p->mode_switches);
++            }
++        }
++        for (auto & e : p->extra) {
++            if (e.second.buf) {
++                ggml_backend_buffer_free(e.second.buf);
++                e.second.buf = nullptr;
++            }
+         }
+         ggml_backend_buffer_free(p->slotbuf);
+         ggml_backend_buffer_free(p->stage[0]);
+@@ -3364,7 +3394,14 @@ static void cpp_exec_pf_worker(cpp_exec_prefetcher * p) {
+             p->cv.wait(lk, [&] { return !p->q.empty(); });
+             job = p->q.front();
+         }
+-        ggml_tensor t = cpp_exec_slot_tensor(*p, job.src, job.slot);
++        ggml_tensor t = job.slot >= 0 ? cpp_exec_slot_tensor(*p, job.src, job.slot) : *job.src;
++        if (job.slot < 0) {
++            t.buffer    = job.buf;
++            t.data      = ggml_backend_buffer_get_base(job.buf);
++            t.view_src  = nullptr;
++            t.view_offs = 0;
++            t.extra     = nullptr;
++        }
+         static const bool dbg = getenv("LLAMA_PF_DEBUG") != nullptr;
+         if (dbg) {
+             fprintf(stderr, "pf job %s slot %d %s %zu bytes data %p slot %p\n", ggml_backend_name(p->be), job.slot, job.src->name,
+@@ -3377,7 +3414,11 @@ static void cpp_exec_pf_worker(cpp_exec_prefetcher * p) {
+         {
+             std::lock_guard<std::mutex> lk(p->mu);
+             p->q.pop_front();
+-            p->slot_done[job.slot] = 1;
++            if (job.slot >= 0) {
++                p->slot_done[job.slot] = 1;
++            } else {
++                p->extra[job.src].done = 1;
++            }
+         }
+         p->cv.notify_all();
+     }
+@@ -3404,7 +3445,164 @@ static void cpp_exec_pf_fill(cpp_exec_prefetcher & p) {
+     p.cv.notify_all();
+ }
+ 
+-static bool cpp_exec_prefetch_copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) {
++// cpp-exec decode cache: model expert tensors marked with this flag (LLAMA_PF_DECODE_LAYERS) are offloaded by the
++// scheduler also for small batches (patch in ggml-backend.cpp, same value there); for those batches the prefetch slots
++// of the card hold these whole tensors and the used experts are copied device-to-device from them
++#define CPP_EXEC_FLAG_DECODE_CACHED (1 << 20)
++
++static void cpp_exec_mark_decode_cache(const llama_model & model) {
++    const char * e = getenv("LLAMA_PF_DECODE_LAYERS");
++    if (e == nullptr || cpp_exec_prefetch_k() <= 0) {
++        return;
++    }
++    std::vector<int> layers;
++    for (const char * s = e; *s; ) {
++        layers.push_back(atoi(s));
++        while (*s && *s != ',' && *s != ';') s++;  // ';' also separates (drive.py splits env lists on ',')
++        if (*s) s++;
++    }
++    int n = 0;
++    for (const auto & kv : model.tensors_by_name) {
++        const std::string & name = kv.first;
++        ggml_tensor * t = kv.second;
++        if (name.rfind("blk.", 0) != 0 || name.find("_exps.weight") == std::string::npos) {
++            continue;
++        }
++        const int il = atoi(name.c_str() + 4);
++        if (std::find(layers.begin(), layers.end(), il) == layers.end() || t->buffer == nullptr ||
++            !ggml_backend_buffer_is_host(t->buffer)) {
++            continue;
++        }
++        if (!(t->flags & CPP_EXEC_FLAG_DECODE_CACHED)) {
++            t->flags |= CPP_EXEC_FLAG_DECODE_CACHED;
++            fprintf(stderr, "cpp-exec: decode cache: %s (%.0f MiB)\n", name.c_str(), ggml_nbytes(t)/1048576.0);
++        }
++        n++;
++    }
++    if (n == 0) {
++        fprintf(stderr, "cpp-exec: decode cache: no host expert tensors in layers %s\n", e);
++    }
++}
++
++static int64_t cpp_exec_small_batch() {
++    // same threshold as the CUDA backend's op offload (GGML_OP_OFFLOAD_MIN_BATCH, default 32)
++    static const int64_t mb = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoll(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 32;
++    return mb;
++}
++
++// extra decode slot for t if the card has room now (the compute buffer of a small batch is small, see GGML_GALLOC_SHRINK);
++// call with p.mu held
++static bool cpp_exec_pf_alloc_extra(cpp_exec_prefetcher & p, const ggml_tensor * t) {
++    static const size_t margin = (size_t) (getenv("LLAMA_PF_DECODE_MARGIN_MIB") ? atoi(getenv("LLAMA_PF_DECODE_MARGIN_MIB")) : 300) << 20;
++    ggml_backend_dev_t dev = ggml_backend_get_device(p.be);
++    size_t fr = 0, tot = 0;
++    ggml_backend_dev_memory(dev, &fr, &tot);
++    const size_t need = GGML_PAD(ggml_nbytes(t), 4096);
++    if (fr < need + margin) {
++        return false;
++    }
++    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), need);
++    if (buf == nullptr) {
++        return false;
++    }
++    auto & e = p.extra[t];
++    e.buf  = buf;
++    e.done = 0;
++    p.q.push_back({t, -1, buf});
++    p.cache_loads++;
++    return true;
++}
++
++// free the extra decode slots of all cards before a batch of more than LLAMA_PF_DECODE_EXTRA_MAXB tokens (default 8)
++static void cpp_exec_pf_release_extra(int64_t n_tokens) {
++    static const int64_t maxb = getenv("LLAMA_PF_DECODE_EXTRA_MAXB") ? atoll(getenv("LLAMA_PF_DECODE_EXTRA_MAXB")) : 8;
++    if (n_tokens <= maxb) {
++        return;
++    }
++    for (auto & kv : g_cpp_exec_pf) {
++        cpp_exec_prefetcher * p = kv.second;
++        if (p == nullptr || p->K <= 0) {
++            continue;
++        }
++        bool any = false;
++        for (auto & e : p->extra) {
++            any = any || e.second.buf != nullptr;
++        }
++        if (!any) {
++            continue;
++        }
++        {
++            std::unique_lock<std::mutex> lk(p->mu);
++            p->cv.wait(lk, [&] { return p->q.empty(); });
++        }
++        ggml_backend_synchronize(p->be); // the compute stream may still copy from them
++        std::lock_guard<std::mutex> lk(p->mu);
++        for (auto & e : p->extra) {
++            if (e.second.buf) {
++                ggml_backend_buffer_free(e.second.buf);
++            }
++            e.second.buf  = nullptr;
++            e.second.done = 0;
++        }
++    }
++}
++
++// switch a card's slots from the ring to the decode cache: drop the queued ring uploads that have not started, wait for
++// the one in progress, then queue the uploads of the cache tensors seen before (they load in the background)
++static void cpp_exec_pf_enter_cache(cpp_exec_prefetcher & p) {
++    {
++        std::unique_lock<std::mutex> lk(p.mu);
++        if (p.q.size() > 1) {
++            p.q.erase(p.q.begin() + 1, p.q.end());
++        }
++        p.cv.wait(lk, [&] { return p.q.empty(); });
++        for (int k = 0; k < p.K; k++) {
++            p.in_slot[k]   = nullptr;
++            p.slot_done[k] = 0;
++        }
++        p.cache_mode = true;
++        for (const auto & kv : p.cache_slot) {
++            p.in_slot[kv.second]   = kv.first;
++            p.slot_done[kv.second] = 0;
++            p.q.push_back({kv.first, kv.second});
++            p.cache_loads++;
++        }
++        // and the extra ones seen before, if they fit now
++        for (auto & kv : p.extra) {
++            if (kv.second.buf == nullptr && !cpp_exec_pf_alloc_extra(p, kv.first)) {
++                p.extra_fail++;
++            }
++        }
++    }
++    p.mode_switches++;
++    p.cv.notify_all();
++}
++
++// back to the ring: the compute stream may still read a slot (device-to-device copies), so wait for it first
++static void cpp_exec_pf_leave_cache(cpp_exec_prefetcher & p, ggml_backend_t backend, const ggml_tensor * src) {
++    {
++        std::unique_lock<std::mutex> lk(p.mu);
++        p.cv.wait(lk, [&] { return p.q.empty(); });
++    }
++    ggml_backend_synchronize(backend);
++    {
++        std::lock_guard<std::mutex> lk(p.mu);
++        for (int k = 0; k < p.K; k++) {
++            p.in_slot[k]   = nullptr;
++            p.slot_done[k] = 0;
++        }
++        p.cache_mode = false;
++        p.next_slot  = 0;
++        auto it = p.pos.find(src);
++        if (p.learned && it != p.pos.end()) {
++            p.next_pos = it->second; // restart the ring at this tensor
++        }
++    }
++    p.mode_switches++;
++    cpp_exec_pf_fill(p);
++}
++
++static bool cpp_exec_prefetch_copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, int64_t n_tokens, ggml_tensor * cache_out) {
+     const int K = cpp_exec_prefetch_k();
+     if (K <= 0) {
+         return false;
+@@ -3446,6 +3644,78 @@ static bool cpp_exec_prefetch_copy(ggml_backend_t backend, const ggml_tensor * s
+         return false;
+     }
+ 
++    // decode cache: small batches only reach here for the marked tensors
++    if (n_tokens < cpp_exec_small_batch()) {
++        if (!(src->flags & CPP_EXEC_FLAG_DECODE_CACHED)) {
++            return false;
++        }
++        if (!p.cache_mode) {
++            cpp_exec_pf_enter_cache(p);
++        }
++        int s = -1;
++        bool ext = false;
++        {
++            std::lock_guard<std::mutex> lk(p.mu);
++            auto it = p.cache_slot.find(src);
++            if (it != p.cache_slot.end()) {
++                s = it->second;
++            } else if ((int) p.cache_slot.size() < p.K) {
++                s = (int) p.cache_slot.size();
++                p.cache_slot[src] = s;
++                fprintf(stderr, "cpp-exec: decode cache %s slot %d: %s\n", ggml_backend_name(backend), s, src->name);
++            } else {
++                // beyond the K slots: an extra device buffer while decoding, if there is room
++                auto ie = p.extra.find(src);
++                const bool known = ie != p.extra.end();
++                ext = (known && ie->second.buf != nullptr) || cpp_exec_pf_alloc_extra(p, src);
++                if (ext && !known) {
++                    fprintf(stderr, "cpp-exec: decode cache %s extra: %s\n", ggml_backend_name(backend), src->name);
++                }
++            }
++            if (s >= 0 && p.in_slot[s] != src) {
++                p.in_slot[s]   = src;
++                p.slot_done[s] = 0;
++                p.q.push_back({src, s});
++                p.cache_loads++;
++            }
++        }
++        p.cv.notify_all();
++        if (ext) {
++            const int64_t t0 = ggml_time_us();
++            ggml_backend_buffer_t eb = nullptr;
++            {
++                std::unique_lock<std::mutex> lk(p.mu);
++                p.cv.wait(lk, [&] { return p.extra[src].done == 1; });
++                eb = p.extra[src].buf;
++            }
++            p.wait_s += (ggml_time_us() - t0)/1e6;
++            p.cache_hits++;
++            *cache_out = *src;
++            cache_out->buffer    = eb;
++            cache_out->data      = ggml_backend_buffer_get_base(eb);
++            cache_out->view_src  = nullptr;
++            cache_out->extra     = nullptr;
++            return false;
++        }
++        if (s < 0) {
++            p.misses++;
++            p.extra_fail++;
++            return false; // no room on this card: normal upload of the used experts
++        }
++        const int64_t t0 = ggml_time_us();
++        {
++            std::unique_lock<std::mutex> lk(p.mu);
++            p.cv.wait(lk, [&] { return p.slot_done[s] == 1; });
++        }
++        p.wait_s += (ggml_time_us() - t0)/1e6;
++        p.cache_hits++;
++        *cache_out = cpp_exec_slot_tensor(p, src, s);
++        return false; // the caller copies the used experts from cache_out
++    }
++    if (p.cache_mode) {
++        cpp_exec_pf_leave_cache(p, backend, src);
++    }
++
+     // learn the order: the first time a tensor comes round again, the sequence is complete
+     if (!p.learned) {
+         auto it = p.pos.find(src);
+@@ -3531,7 +3801,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+     }
+ 
+     // cpp-exec prototype: whole expert tensor from the prefetch ring, if it is there
+-    if (cpp_exec_prefetch_copy(backend, src, dst)) {
++    // cpp-exec decode cache: or, for a small batch, the used experts from the whole tensor kept in a slot
++    ggml_tensor cache_t = {};
++    if (cpp_exec_prefetch_copy(backend, src, dst, ids->ne[1], &cache_t)) {
+         return true;
+     }
+ 
+@@ -3586,7 +3858,19 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         const size_t offset  = next*expert_size;
+         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
+         const size_t size    = (last + 1 - next)*expert_size + padding;
+-        if (size > 0) {
++        if (size > 0 && cache_t.data != nullptr) {
++            // cpp-exec decode cache: device-to-device on the compute stream (the slot was loaded and synchronized)
++            ggml_tensor a = {};
++            a.type = GGML_TYPE_I8;
++            a.ne[0] = (int64_t) size; a.ne[1] = a.ne[2] = a.ne[3] = 1;
++            a.nb[0] = 1; a.nb[1] = a.nb[2] = a.nb[3] = size;
++            ggml_tensor b = a;
++            a.buffer = cache_t.buffer;
++            a.data   = (uint8_t *) cache_t.data + offset;
++            b.buffer = dst->view_src ? dst->view_src->buffer : dst->buffer;
++            b.data   = (uint8_t *) dst->data + offset;
++            ggml_backend_tensor_copy_async(backend, backend, &a, &b);
++        } else if (size > 0) {
+             // cpp-exec instrumentation (LLAMA_COPY_STATS=1): host time spent issuing expert uploads and bytes
+             static const bool stats = getenv("LLAMA_COPY_STATS") != nullptr;
+             const int64_t t0 = stats ? ggml_time_us() : 0;

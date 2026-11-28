@@ -478,7 +478,7 @@ namespace GPUEnsembleApp
             if (page != Page.Log) Render();
             var r = await Engine.ReadState(askOtherPcs: !LendOnly);
             reading = false;
-            if (r.State != null) { state = r.State; readError = ""; }
+            if (r.State != null) { state = r.State; readError = ""; Settings.ConcertoOffered = state.Concerto; }
             else readError = r.Log.Trim();
             foreach (var line in r.Log.Split('\n'))
                 if (line.Trim().Length > 0) AppendLog("[state] " + line.TrimEnd());
@@ -659,7 +659,9 @@ namespace GPUEnsembleApp
 
         void OpenChat()
         {
-            try { Process.Start(new ProcessStartInfo(server.ChatUrl) { UseShellExecute = true }); }
+            // conductor mode: GPUEnsemble's own chat page, which shows who was asked and the drawings
+            var url = server.Conductor ? server.ChatUrl + "chat" : server.ChatUrl;
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
             catch (Exception e) { MessageBox.Show(this, e.Message, "GPUEnsemble"); }
         }
 
@@ -700,8 +702,12 @@ namespace GPUEnsembleApp
         /// <summary>The catalog id of the model running or starting, else the recommended one.</summary>
         string? CurrentId() => server.Running || server.State == RunState.Ready ? server.RunningModel ?? server.ModelId ?? state?.Best : state?.Best;
 
+        /// <summary>Conductor mode: the running server's mode, else the one the start button uses.</summary>
+        bool ConductorMode => server.Running || server.State == RunState.Ready ? server.Conductor : Settings.Conductor;
+
         string CurrentName()
         {
+            if (ConductorMode) return T("コンチェルトモード", "Concerto mode");
             var id = CurrentId();
             var m = id != null ? state?.Model(id) : null;
             return m != null ? State.Str(m, "name") : id ?? "";
@@ -886,7 +892,8 @@ namespace GPUEnsembleApp
             card.MinimumSize = new Size(w, 0);
             card.MaximumSize = new Size(w, 0);
             var id = CurrentId();
-            var model = id != null ? state?.Model(id) : null;
+            var conducting = ConductorMode;
+            var model = id != null && !conducting ? state?.Model(id) : null;
             var inner = w - Px(48);
 
             switch (server.State)
@@ -895,12 +902,13 @@ namespace GPUEnsembleApp
                     card.Controls.Add(Status(T("動いています", "Running"), Good));
                     card.Controls.Add(Label(CurrentName(), Big));
                     if (model != null) LiveSpeed(card, model);
-                    LiveText(card, MonitorText, inner, Body, Ink);
+                    LiveText(card, conducting ? (Func<(string, bool)>)TeamNowText : MonitorText, inner, Body, Ink);
                     if (server.Boosted)
                         card.Controls.Add(Label(T("ブースト: オン（GPU のクロックを固定しています）", "Boost: on (the GPUs' clocks are locked)"), Small, Gold));
                     else if (server.BoostNote.Length > 0)
                         card.Controls.Add(Wrap(T("ブーストはかかっていません: ", "Boost is not on: ") + server.BoostNote, inner, Small, Muted));
-                    card.Controls.Add(Label(T($"チャット: {server.ChatUrl}　API: {server.ChatUrl}v1", $"Chat: {server.ChatUrl}   API: {server.ChatUrl}v1"), Small, Muted));
+                    var chatAt = server.Conductor ? server.ChatUrl + "chat" : server.ChatUrl;
+                    card.Controls.Add(Label(T($"チャット: {chatAt}　API: {server.ChatUrl}v1", $"Chat: {chatAt}   API: {server.ChatUrl}v1"), Small, Muted));
                     card.Controls.Add(Row(
                         Button(T("チャットを開く", "Open chat"), true, (s, e) => OpenChat()),
                         Button(T("停止", "Stop"), false, (s, e) => server.Stop())));
@@ -943,6 +951,11 @@ namespace GPUEnsembleApp
                                                  $"Another PC ({who}) is using this PC's GPUs. Once it stops its model, you can start one here."), inner, Body, heldBack ? Bad : Muted));
                         card.Controls.Add(Row(Button(T("つながる PC へ", "Other PCs"), false, (s, e) => Show(Page.Link))));
                     }
+                    else if (conducting && state != null)
+                    {
+                        TeamPlan(card, inner);
+                        ModeChoice(card, inner);
+                    }
                     else if (model != null)
                     {
                         card.Controls.Add(Label(T("おすすめのモデル", "Recommended model"), Small, Muted));
@@ -957,6 +970,7 @@ namespace GPUEnsembleApp
                             card.Controls.Add(Wrap(T("使っていない間は、この PC の GPU をほかの PC に貸しています。起動を押すと、貸すのをやめてここで動かします。",
                                                      "While no model runs here, this PC lends its GPUs to other PCs. Start stops the lending and runs the model here."), inner, Small, Muted));
                         BoostChoice(card, inner);
+                        ModeChoice(card, inner);
                     }
                     else if (state != null)
                         card.Controls.Add(Label(T("この PC で動かせるモデルが見つかりませんでした。", "No model in the catalog fits on this PC."), Body, Muted));
@@ -1679,6 +1693,111 @@ namespace GPUEnsembleApp
             if (chosen == "main") worker.Stop();
             else if (!server.Running && !worker.Running) worker.Start();
             ReadState();
+            Render();
+        }
+
+        /// <summary>The engine's English role of a team member, as the pages show it.</summary>
+        static string RoleName(Dictionary<string, object> m)
+        {
+            if (State.Flag(m, "conductor")) return T("指揮者", "Conductor");
+            switch (State.Str(m, "role"))
+            {
+                case "code": return T("コード担当", "Code");
+                case "reasoning": return T("推論・計算担当", "Reasoning");
+                case "general": return T("一般担当", "General");
+                case "drawing": return T("図面担当", "Drawing");
+                default: return State.Str(m, "name");
+            }
+        }
+
+        /// <summary>Conductor mode, stopped: the team the start button would run, one member per line.</summary>
+        void TeamPlan(Control card, int inner)
+        {
+            var members = state!.TeamMembers.ToList();
+            card.Controls.Add(Label(T("コンチェルトモードの担当", "Concerto mode team"), Small, Muted));
+            if (members.Count == 0)
+            {
+                card.Controls.Add(Wrap(T("このカードの組み合わせでは担当を組めませんでした: ", "No team fits these cards: ") + state.TeamError, inner, Body, Muted));
+                return;
+            }
+            foreach (var m in members)
+            {
+                var where = string.Join(" + ", ((object[]?)(m.TryGetValue("gpus", out var g) ? g : null) ?? new object[0]).Select(x => ShortGpu(Convert.ToString(x) ?? "")));
+                if (!State.Flag(m, "here")) where += T($"（{PcName(State.Str(m, "pc"))}）", $" ({PcName(State.Str(m, "pc"))})");
+                var line = Row(
+                    Label(RoleName(m), State.Flag(m, "conductor") ? Bold : Body, State.Flag(m, "conductor") ? Gold : Ink),
+                    Label($"{State.Str(m, "model_name")} ・ {where} ・ {T("見込み", "est.")} {State.Num(m, "speed"):0} {T("トークン/秒", "tokens/s")}", Small, Muted));
+                line.WrapContents = true;
+                line.Margin = new Padding(0, Px(4), 0, 0);
+                card.Controls.Add(line);
+            }
+            card.Controls.Add(Wrap(T("カードごとに別のモデルを動かし、一番大きいカードの指揮者が質問を担当に振り分けます。この PC のカードには、ダウンロード済みのモデルを優先して選んでいます。",
+                                     "Each card runs a model of its own; the conductor on the largest card hands questions to the others. This PC's cards get downloaded models first."),
+                                   inner, Small, Muted));
+            var better = state.TeamBetter.ToList();
+            if (better.Count > 0)
+            {
+                var head = Label(T("もっと良い候補（未ダウンロード）", "Better models (not downloaded)"), Small, Gold);
+                head.Margin = new Padding(0, Px(10), 0, 0);
+                card.Controls.Add(head);
+                foreach (var b in better)
+                {
+                    var who = State.Flag(b, "conductor") ? T("指揮者", "Conductor") : State.Str(b, "name");
+                    card.Controls.Add(Wrap($"{who}: {State.Str(b, "model_name")} ・ {T("見込み", "est.")} {State.Num(b, "speed"):0} {T("トークン/秒", "tokens/s")} ・ {Gib(State.Num(b, "file_gib"))}"
+                                           + T($"（今は {State.Str(b, "instead_of_name")}）", $" (now {State.Str(b, "instead_of_name")})"), inner, Small, Muted));
+                }
+            }
+            var download = better.Sum(b => State.Num(b, "file_gib"));
+            card.Controls.Add(Row(
+                Button(T("起動", "Start"), true, (s, e) => { server.BestTeam = false; StartServer(null); }),
+                better.Count > 0
+                    ? Button(T($"良い候補で起動（{Gib(download)} をダウンロード）", $"Start with the better models (downloads {Gib(download)})"), false, (s, e) => { server.BestTeam = true; StartServer(null); })
+                    : Button(T("ログを見る", "Show log"), false, (s, e) => Show(Page.Log))));
+        }
+
+        /// <summary>Conductor mode, running: what each member does now, from the monitor.</summary>
+        (string, bool) TeamNowText()
+        {
+            var m = monitor.Last;
+            if (m == null || !State.Flag(m, "running")) return (T("担当の様子を調べています…", "Reading the team…"), false);
+            if (!m.TryGetValue("members", out var v) || !(v is object[] members))
+                return (T("モニタが担当を見つけられません", "The monitor does not see the team"), false);
+            var lines = new List<string>();
+            foreach (var o in members.OfType<Dictionary<string, object>>())
+            {
+                string now;
+                var task = State.Str(o, "task");
+                if (task.Length > 0) now = T("頼まれた仕事: ", "working on: ") + (task.Length > 40 ? task.Substring(0, 40) + "…" : task);
+                else if (State.Flag(o, "busy")) now = T("回答中", "answering");
+                else if (State.Flag(o, "ready") || !State.Flag(o, "here")) now = T("待機中", "idle");
+                else now = T("読み込み中", "loading");
+                var speed = o.TryGetValue("speed", out var sp) && sp != null ? T($" ・ {SpeedText(State.Num(o, "speed"))} トークン/秒", $" · {SpeedText(State.Num(o, "speed"))} tokens/s") : "";
+                lines.Add($"{RoleName(o)}  {State.Str(o, "model")}: {now}{speed}");
+            }
+            return (string.Join("\n", lines), false);
+        }
+
+        /// <summary>Ensemble or conductor mode for the next start, kept for the next starts.</summary>
+        void ModeChoice(Control card, int inner)
+        {
+            if (!Settings.ConcertoOffered) return;  // this version does not offer it (preview.py)
+            var on = Settings.Conductor;
+            var title = Label(T("動かし方", "How to run"), Bold);
+            title.Margin = new Padding(0, Px(14), 0, 0);
+            card.Controls.Add(title);
+            card.Controls.Add(Wrap(on
+                ? T("コンチェルト: カードごとに別のモデルを動かし、指揮者がほかのモデルに仕事を振り分けます（試験段階）。",
+                    "Concerto: each card runs a model of its own, and the conductor hands work to the others (experimental).")
+                : T("アンサンブル: 1 つの大きなモデルを GPU に分けて載せます。",
+                    "Ensemble: one large model is split over the GPUs."), inner, Small, Muted));
+            card.Controls.Add(Row(
+                Button(T("アンサンブル", "Ensemble"), !on, (s, e) => SetConductor(false)),
+                Button(T("コンチェルト", "Concerto"), on, (s, e) => SetConductor(true))));
+        }
+
+        void SetConductor(bool on)
+        {
+            try { Settings.Conductor = on; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
             Render();
         }
 
