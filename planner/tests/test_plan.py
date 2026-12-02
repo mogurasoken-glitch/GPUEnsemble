@@ -368,3 +368,40 @@ class Phase0CalibrationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AutoContextTest(unittest.TestCase):
+    """`up` with no --ctx: the longest context at about the speed of 8192 tokens."""
+
+    def setUp(self) -> None:
+        from gpuensemble_planner.devices import load_rig
+        self.load_rig = load_rig
+        self.examples = os.path.join(os.path.dirname(__file__), "..", "examples")
+
+    def plan(self, model: str, rig: str, max_context: int = 131072):
+        from gpuensemble_planner.plan import auto_context
+        m = ModelProfile.from_json_file(os.path.join(self.examples, model + ".json"))
+        m.max_context = max_context
+        devices, host = self.load_rig(os.path.join(self.examples, rig + ".json"))
+        return auto_context(m, devices, host), make_plan(m, devices, host, context=8192)
+
+    def test_room_on_the_cards_becomes_context(self) -> None:
+        plan, base = self.plan("gpt-oss-20b", "rig-e5-turing")
+        self.assertEqual(plan.context, 65536)
+        self.assertEqual(plan.depth, base.depth)  # its speed reads like the one at 8192
+        self.assertGreaterEqual(plan.tokens_per_second * 1.03, base.tokens_per_second)
+        self.assertEqual(plan.kv_type, base.kv_type)
+
+    def test_no_context_that_moves_layers_to_the_cpu(self) -> None:
+        # Qwen3-32B on the two 2080 SUPER: 16384 would put two more layers on the CPU, 8 % slower
+        plan, base = self.plan("qwen3-32b-q4_k_m", "rig-e5-supers")
+        self.assertEqual(plan.context, 8192)
+        self.assertEqual(plan.cpu_layers, base.cpu_layers)
+
+    def test_the_models_own_limit_and_an_unknown_one(self) -> None:
+        plan, _ = self.plan("gpt-oss-20b", "rig-e5-turing", max_context=16384)
+        self.assertEqual(plan.context, 16384)
+        plan, _ = self.plan("gpt-oss-20b", "rig-e5-turing", max_context=4096)
+        self.assertEqual(plan.context, 4096)  # shorter than 8192: the model's own
+        plan, _ = self.plan("gpt-oss-20b", "rig-e5-turing", max_context=0)
+        self.assertEqual(plan.context, 32768)  # not known: at most AUTO_CONTEXT_UNKNOWN_MAX

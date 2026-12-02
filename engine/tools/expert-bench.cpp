@@ -9,7 +9,7 @@
 //
 //   gpue-expert-bench [--layers 4] [--type mxfp4] [--threads 8] [--tokens 200] [--warm 20]
 //                     [--embd 2880] [--ff 2880] [--experts 128] [--used 4] [--seed 1]
-//                     [--split auto | "0-15;16-31"] [--check]
+//                     [--split auto | "0-15;16-31"] [--check] [--large-pages]
 //
 // Each layer holds three tensors of --experts matrices (up, gate, down), as gpt-oss does. One token
 // picks --used experts in each layer at random and computes up/gate, the activation and down, layer
@@ -61,6 +61,7 @@
 #else
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
 #endif
 
 namespace {
@@ -126,12 +127,63 @@ struct split_model {
     }
 };
 
-void * big_block(size_t bytes) {
+// --large-pages: the weights in pages of 2 MiB instead of 4 KiB, so that reading them asks the processor
+// for 512 times fewer page table entries. Windows gives such pages only to an account with the right to
+// lock pages in memory ("Lock pages in memory" in the local security policy; the account must sign in
+// again after it is given), all of them at once and never to the page file; Linux gives them where it
+// can when asked (transparent huge pages).
 #ifdef _WIN32
+// turns on the right to lock pages for this process; false when the account does not have it
+bool lock_pages_right() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return false;
+    TOKEN_PRIVILEGES tp = {};
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    bool ok = LookupPrivilegeValueA(nullptr, "SeLockMemoryPrivilege", &tp.Privileges[0].Luid) != 0;
+    ok = ok && AdjustTokenPrivileges(token, FALSE, &tp, 0, nullptr, nullptr) != 0 && GetLastError() == ERROR_SUCCESS;
+    CloseHandle(token);
+    return ok;
+}
+
+// the NUMA node of a logical processor (0 when the system does not tell)
+int node_of(int cpu) {
+    PROCESSOR_NUMBER pn = {};
+    pn.Group = (WORD) (cpu / 64);
+    pn.Number = (BYTE) (cpu % 64);
+    USHORT node = 0;
+    return GetNumaProcessorNodeEx(&pn, &node) && node != 0xffff ? (int) node : 0;
+}
+#endif
+
+// `node`: with large pages on Windows the memory is taken at once, from this NUMA node (nothing is left
+// for the first write to decide)
+void * big_block(size_t bytes, bool large = false, int node = 0) {
+#ifdef _WIN32
+    if (large) {
+        const size_t page = GetLargePageMinimum();
+        if (page == 0) return nullptr;
+        bytes = (bytes + page - 1) / page * page;
+        void * p = VirtualAllocExNuma(GetCurrentProcess(), nullptr, bytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
+                                      PAGE_READWRITE, (DWORD) node);
+        if (p == nullptr) {
+            // 1450: not enough memory free in whole large pages; 1314: the right to lock pages is not held
+            fprintf(stderr, "gpue-expert-bench: Windows gave no %.0f MiB in large pages (error %lu)\n",
+                    (double) bytes / (1 << 20), (unsigned long) GetLastError());
+        }
+        return p;
+    }
     return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
+    (void) node;
     void * p = nullptr;
-    return posix_memalign(&p, 4096, bytes) == 0 ? p : nullptr;
+    const size_t align = large ? ((size_t) 2 << 20) : 4096;
+    if (large) bytes = (bytes + align - 1) / align * align;
+    if (posix_memalign(&p, align, bytes) != 0) return nullptr;
+#ifdef MADV_HUGEPAGE
+    if (large) madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+    return p;
 #endif
 }
 
@@ -237,7 +289,7 @@ void rms_norm(float * v, int n) {
 int main(int argc, char ** argv) {
     int layers = 4, threads = 8, tokens = 200, warm = 20, embd = 2880, ff = 2880, experts = 128, used = 4, seed = 1;
     std::string type_name = "mxfp4", split;
-    bool check = false;
+    bool check = false, large = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto value = [&]() -> const char * {
@@ -259,10 +311,11 @@ int main(int argc, char ** argv) {
         else if (a == "--seed") seed = atoi(value());
         else if (a == "--split") split = value();
         else if (a == "--check") check = true;
+        else if (a == "--large-pages") large = true;
         else {
             fprintf(stderr, "usage: gpue-expert-bench [--layers 4] [--type mxfp4] [--threads 8] [--tokens 200] [--warm 20]\n"
                             "                         [--embd 2880] [--ff 2880] [--experts 128] [--used 4] [--seed 1]\n"
-                            "                         [--split auto|\"0-15;16-31\"] [--check]\n");
+                            "                         [--split auto|\"0-15;16-31\"] [--check] [--large-pages]\n");
             return 2;
         }
     }
@@ -295,6 +348,19 @@ int main(int argc, char ** argv) {
             return 2;
         }
     }
+    if (large && groups.size() != 1) {
+        // Windows takes large pages from one node for a whole block, and the rows of two groups lie in turn
+        // inside a block: this measures what the pages themselves give, with one group
+        fprintf(stderr, "gpue-expert-bench: --large-pages measures one group of processors for now: give --split with one list, \"0-15\"\n");
+        return 2;
+    }
+#ifdef _WIN32
+    if (large && !lock_pages_right()) {
+        fprintf(stderr, "gpue-expert-bench: this account has no right to lock pages in memory, which Windows asks for large pages "
+                        "(local security policy, \"Lock pages in memory\"; sign in again after it is given)\n");
+        return 3;
+    }
+#endif
     const bool with_ggml = split.empty() || check;
 
     ggml_backend_load_all();
@@ -399,12 +465,18 @@ int main(int argc, char ** argv) {
         }
         sm.layers.assign((size_t) layers, split_layer{});
         for (split_layer & l : sm.layers) {
-            l.up = (uint8_t *) big_block(in.size() * experts);
-            l.gate = (uint8_t *) big_block(in.size() * experts);
-            l.down = (uint8_t *) big_block(out.size() * experts);
+            int node = 0;
+#ifdef _WIN32
+            node = node_of(groups[0][0]);
+#endif
+            l.up = (uint8_t *) big_block(in.size() * experts, large, node);
+            l.gate = (uint8_t *) big_block(in.size() * experts, large, node);
+            l.down = (uint8_t *) big_block(out.size() * experts, large, node);
             for (uint8_t * b : {l.up, l.gate, l.down}) {
                 if (b == nullptr) {
-                    fprintf(stderr, "gpue-expert-bench: no memory for %d layers\n", layers);
+                    fprintf(stderr, "gpue-expert-bench: no memory for %d layers%s\n", layers,
+                            large ? " in large pages (Windows needs that much RAM free in whole pieces of 2 MiB: fewer --layers, "
+                                    "or soon after the PC starts)" : "");
                     return 1;
                 }
                 sm.blocks.push_back(b);
@@ -474,6 +546,7 @@ int main(int argc, char ** argv) {
         printf("gpue-expert-bench: %d layers of %d experts (%d x %d, %s), %d picked a token; weights %.2f GB, %.3f GB read a token; "
                "rows split over %d groups of processors, %d threads fixed to each\n",
                layers, experts, embd, ff, ggml_type_name(type), used, weight_gb, token_gb, (int) groups.size(), threads);
+        if (large) printf("the weights lie in large pages (--large-pages)\n");
     }
     if (check) {
         if (groups.empty()) {

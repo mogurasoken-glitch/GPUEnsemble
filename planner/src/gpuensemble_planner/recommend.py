@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 from .devices import GIB, Device, Host
 from .model import ModelProfile
-from .catalogs import BUNDLED as CATALOG, load_all
+from .catalogs import BUNDLED as CATALOG, UNCENSORED, load_all, tags_of
 from .plan import Plan, PlanError, faster_on_other_pc, make_plan, serving_pc
 from .remote import profile_of
 MIN_SPEED = 5.0  # tokens/s with half the context filled
@@ -80,8 +80,10 @@ def evaluate(entries: list[dict], devices: list[Device], host: Host, context: in
 
 
 def pick(candidates: list[Candidate], min_speed: float = MIN_SPEED) -> Candidate | None:
-    """The best-ranked model that fits and is fast enough, else the fastest one that fits."""
-    fitting = [c for c in candidates if c.plan is not None]
+    """The best-ranked model that fits and is fast enough, else the fastest one that fits.
+
+    An uncensored version (``catalogs.tags_of``) is never picked by itself: the user chooses it."""
+    fitting = [c for c in candidates if c.plan is not None and UNCENSORED not in tags_of(c.entry)]
     for c in sorted(fitting, key=lambda c: c.entry.get("rank", 999)):
         if c.speed >= min_speed:
             return c
@@ -125,7 +127,8 @@ def format_table(candidates: list[Candidate], best: Candidate | None, context: i
             speed = f"{empty:4.1f} /{half:5.1f} /{full:5.1f}"
         else:
             speed = "-"
-        lines.append(f" {mark} {c.entry['name']:<32} {size:8.1f}  {speed:>16}  {_placement(c)}")
+        name = c.entry["name"] + "".join(f" [{t}]" for t in tags_of(c.entry))
+        lines.append(f" {mark} {name:<32} {size:8.1f}  {speed:>16}  {_placement(c)}")
     lines.append("")
     if best is None:
         lines.append("nothing in the catalog fits on this PC")

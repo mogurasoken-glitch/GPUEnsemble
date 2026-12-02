@@ -68,10 +68,12 @@ IMAGE_MODELS: list[dict] = [
 ]
 
 # The video models offered, best fit for one consumer card first. ``frames`` at ``fps`` make the clip;
-# ``size`` is the landscape shape (portrait swaps it). ``offload``: the weights wait in RAM and go to the
-# card in turns (sd-server --offload-to-cpu), for a model larger than the card. ``available: False``
-# lists a model people ask about that cannot run here yet, with the reason. File names and VRAM are
-# from stable-diffusion.cpp's docs and recipes (master 00a944f, 2026-11-26), not yet measured here.
+# ``size`` is the landscape shape (portrait swaps it). Where the weights go (card, RAM, disk) is left to
+# sd-server's --auto-fit, by the memory free at the time: forcing them all into RAM with --offload-to-cpu
+# ran a 32 GB PC out of RAM with LTX-2.3 (RTX 4090, 2026-11-28), auto-fit made the clip. ``available: False``
+# lists a model people ask about that cannot run here yet, with the reason. File names are from
+# stable-diffusion.cpp's docs and recipes and were checked on Hugging Face; each model below made a clip
+# on an RTX 4090 (2026-11-27/28).
 VIDEO_MODELS: list[dict] = [
     {
         "id": "wan2.2-ti2v-5b",
@@ -99,15 +101,14 @@ VIDEO_MODELS: list[dict] = [
         "kind": "video",
         "name": "LTX 2.3 Distilled",
         "license": "LTX-2 Community License (free under US$10M yearly revenue)",
-        "vram_gib": 24.0,  # estimate: 22B at Q4 plus Gemma 3 12B; offloaded on smaller cards
-        "offload": True,
+        "vram_gib": 22.0,  # measured on an RTX 4090: 21.4 GiB peak (auto-fit swaps Gemma out for the 22B)
         "steps": 8,
         "cfg": 1.0,
         "size": (768, 512),
         "frames": 121,  # 5 s
         "fps": 24,
         "frame_step": 8,  # frames = 8n + 1
-        "note": "longer clips (5 s at 24 fps) in 8 steps; big (22B), needs RAM for offloading",
+        "note": "longer clips (5 s at 24 fps) in 8 steps; big (22B), wants a 24 GB card",
         "files": {
             "diffusion_model": {"repo": "unsloth/LTX-2.3-GGUF", "pattern": r"(?i)distilled.*q4_k_m.*\.gguf$", "gib": 13.0},
             "llm": {"repo": "unsloth/gemma-3-12b-it-GGUF", "quant": "Q4_K_M", "gib": 6.8},
@@ -117,20 +118,68 @@ VIDEO_MODELS: list[dict] = [
         },
     },
     {
+        "id": "minimax-h3-flash",
+        "kind": "video",
+        "name": "MiniMax H3 Flash (HyperFlow, 4B text encoder)",
+        "license": "MiniMax open weights licence (not for the EU, UK, KR or US)",
+        # measured on an RTX 4090 (2026-11-28): 17.8 GiB peak over the idle card, 39 frames at 864x480 with
+        # sound in 23 s; the 14B 6-step HyperFlow transformer and the 4B P-H3-Image text encoder in place
+        # of MiniMax's own Qwen3-VL-32B (smaller, so maybe a little worse at following the description)
+        "vram_gib": 18.0,
+        "steps": 6,
+        "cfg": 1.0,
+        "sample_method": "euler",
+        # sd-server's "hyperflow-h3-flash-6" schedule, sent with each request
+        "sigmas": [1.0, 0.982655942440033, 0.9146425724029541, 0.6747556924819946, 0.38522374629974365,
+                   0.15905533730983734, 0.0],
+        "size": (864, 480),
+        "frames": 39,  # about 1.6 s
+        "fps": 24,  # the model's own; fixed
+        "frame_step": 17,  # frames = 17n + 5
+        "frame_offset": 5,
+        "note": "video with sound in 6 steps (MiniMax H3, distilled); fast, about 18 GB of VRAM",
+        "files": {
+            "diffusion_model": {"repo": "VideoRebirthAI/hyperflow-h3-flash",
+                                "file": "fl2va_gguf/minimax_h3_fl2va_hyperflow_flash_14b-Q4_K_M.gguf", "gib": 8.4},
+            "llm": {"repo": "PrunaAI/P-H3-Image-Comfy",
+                    "file": "text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors", "gib": 4.8},
+            "vae": {"repo": "Comfy-Org/MiniMax-H3", "file": "vae/minimax_h3_video_vae_fp16.safetensors", "gib": 4.9},
+            "audio_vae": {"repo": "Comfy-Org/MiniMax-H3", "file": "vae/minimax_h3_audio_vae_fp32.safetensors",
+                          "gib": 0.6},
+        },
+    },
+    {
         "id": "minimax-h3",
         "kind": "video",
-        "name": "MiniMax H3 (Hailuo 3)",
+        "engine": "comfyui",  # run by ComfyUI (comfyvideo.py), not sd-server
+        "name": "MiniMax H3 (Hailuo 3, pi-H3 2 steps, X2 VAE)",
         "license": "MiniMax open weights licence (not for the EU, UK, KR or US)",
-        "vram_gib": 48.0,
-        "available": False,
-        "reason": ("its transformer is 66 GB and its Qwen3-VL-32B text encoder 51 GB in BF16: more than two 24 GB "
-                   "cards and 384 GB of RAM class; stable-diffusion.cpp runs it, but no quantized files small "
-                   "enough for these PCs were found yet"),
-        "size": (1344, 768),
-        "frames": 56,
+        # ComfyUI's Dynamic VRAM streams the weights through the card: 12 GB cards run it (RTX 4070: peak
+        # 11.6-11.8 GB, the recipe's author); on an RTX 4090 it takes what is free (2026-11-29)
+        "vram_gib": 12.0,
+        "size": (960, 544),  # what the model makes; the X2 VAE decodes it at twice the size (1920x1088)
+        "frames": 124,  # 5 s
+        "max_frames": 124,  # longer clips lose their sound quality (the recipe's tests: 14 s was bad)
         "fps": 24,
-        "note": "video with sound, references; a model users asked about",
-        "files": {},
+        "frame_step": 17,  # frames = 17n + 5
+        "frame_offset": 5,
+        "note": ("video with sound from MiniMax H3 itself (its 32B text encoder): 5 s at 1920x1088 in about "
+                 "15-80 s on an RTX 4090; RTX 30/40/50 cards on Windows; sets up its own ComfyUI (~8 GiB)"),
+        "files": {
+            "diffusion_model": {"repo": "Comfy-Org/MiniMax-H3",
+                                "file": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                                "gib": 19.5},
+            "text_encoder": {"repo": "Comfy-Org/MiniMax-H3",
+                             "file": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "gib": 14.6},
+            "vae": {"repo": "Comfy-Org/MiniMax-H3", "file": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+                    "gib": 2.6},
+            "audio_vae": {"repo": "Comfy-Org/MiniMax-H3", "file": "vae/minimax_h3_audio_vae_fp32.safetensors",
+                          "gib": 0.6},
+            "adapter": {"repo": "Lakonik/pi-H3", "file": "pi_h3_2step_adapter/diffusion_pytorch_model.safetensors",
+                        "gib": 0.5},
+            "x2_vae": {"repo": "speach1sdef178/MiniMax-H3-X2-Detail-VAE",
+                       "file": "MiniMax-H3-X2-Detail-v1.safetensors", "gib": 4.9},
+        },
     },
 ]
 
@@ -144,6 +193,19 @@ OPTION = {"diffusion_model": "--diffusion-model", "llm": "--llm", "vae": "--vae"
 
 def kind_of(model: dict) -> str:
     return model.get("kind", "image")
+
+
+def engine_of(model: dict) -> str:
+    """What runs the model: "sd-server" (stable-diffusion.cpp) or "comfyui" (comfyvideo.py)."""
+    return model.get("engine", "sd-server")
+
+
+def health(model_id: str) -> str:
+    """The address that answers once the member's server is up."""
+    from . import comfyvideo
+
+    model = next((m for m in MEDIA_MODELS if m["id"] == model_id.lower()), {})
+    return comfyvideo.HEALTH if engine_of(model) == comfyvideo.ENGINE else HEALTH
 
 
 def find_model(model_id: str, kind: str | None = None) -> dict:
@@ -404,15 +466,13 @@ def device_for(card_name: str, ordinal: int, devices: list[str]) -> str:
 # ---------------------------------------------------------------- running it
 
 
-def command(server: str, files: dict[str, str], port: int, device: str | None, offload: bool = False) -> list[str]:
+def command(server: str, files: dict[str, str], port: int, device: str | None) -> list[str]:
     """The sd-server command for one card (``device``, e.g. "cuda1"; None: the server's own choice)."""
     args = [server, "--listen-ip", "127.0.0.1", "--listen-port", str(port)]
     for slot, path in files.items():
         args += [OPTION[slot], path]
     if device:
         args += ["--backend", device]
-    if offload:
-        args.append("--offload-to-cpu")
     return args
 
 
@@ -495,8 +555,8 @@ class Video:
 
 
 VIDEO_SHAPES = ("landscape", "portrait", "square")
-VIDEO_FORMATS = ("webm", "webp", "avi")  # in the order taken: a browser plays WebM; WebP shows as a picture
-MIME = {"webm": "video/webm", "webp": "image/webp", "avi": "video/x-msvideo", "png": "image/png"}
+VIDEO_FORMATS = ("webm", "webp", "avi")  # what sd-server writes; ComfyUI's MiniMax H3 member writes mp4  # in the order taken: a browser plays WebM; WebP shows as a picture
+MIME = {"mp4": "video/mp4", "webm": "video/webm", "webp": "image/webp", "avi": "video/x-msvideo", "png": "image/png"}
 
 
 def video_shape(model: dict, shape: str) -> tuple[int, int]:
@@ -511,15 +571,16 @@ def video_shape(model: dict, shape: str) -> tuple[int, int]:
 
 def video_frames(model: dict, seconds: float | None) -> int:
     """Frames for a clip of about ``seconds`` (the model's own length when None), as the model counts
-    them (``frame_step`` n + 1), at most twice its own length."""
+    them (``frame_step`` n + ``frame_offset``, 1 unless set), at most twice its own length."""
     fps = int(model.get("fps") or 24)
     step = int(model.get("frame_step") or 1)
+    offset = int(model.get("frame_offset") or 1)
     own = int(model["frames"])
     if not seconds or seconds <= 0:
         return own
-    want = min(int(round(seconds * fps)), own * 2)
-    n = max(1, round((want - 1) / step))
-    return n * step + 1
+    want = min(int(round(seconds * fps)), int(model.get("max_frames") or own * 2))
+    n = max(1, round((want - offset) / step))
+    return n * step + offset
 
 
 def output_format(port: int, fetch: Callable = _json) -> str:
@@ -545,6 +606,10 @@ def make_video(port: int, prompt: str, model: dict, shape: str = "landscape", se
     sample = {"sample_steps": int(model.get("steps") or 20), "guidance": {"txt_cfg": float(model.get("cfg") or 1.0)}}
     if model.get("flow_shift") is not None:
         sample["flow_shift"] = float(model["flow_shift"])
+    if model.get("sample_method"):
+        sample["sample_method"] = model["sample_method"]
+    if model.get("sigmas"):
+        sample["custom_sigmas"] = [float(x) for x in model["sigmas"]]
     body = {"prompt": prompt, "width": width, "height": height, "seed": -1, "video_frames": frames,
             "fps": int(model.get("fps") or 24), "output_format": fmt, "sample_params": sample}
     base = f"http://127.0.0.1:{port}"

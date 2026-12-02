@@ -82,4 +82,7 @@ void split_touch(ggml_tensor * t);
 // n_used, 1], ids [n_used, 1] -> [rows, n_used, 1]. `as` must be weights in RAM.
 ggml_tensor * split_mul_mat_id(ggml_context * ctx, ggml_tensor * as, ggml_tensor * b, ggml_tensor * ids);
 
+// nanoseconds spent inside split_mul_mat_id's computation so far (the experts in RAM of generated tokens)
+int64_t split_ns();
+
 } // namespace gpue

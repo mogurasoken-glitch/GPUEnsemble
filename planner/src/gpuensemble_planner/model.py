@@ -57,6 +57,8 @@ class ModelProfile:
     # Bytes of routed expert weights of each weight type (ggml's name, e.g. "MXFP4", "IQ3_XXS"). The CPU
     # computes some types more slowly per byte than others (``Host.expert_type_rates``); empty: not known.
     expert_types: dict[str, int] = field(default_factory=dict)
+    # The longest context the model was trained for (the file's context_length; 0: not known).
+    max_context: int = 0
 
     def expert_rate_factor(self, rates: dict[str, float]) -> float:
         """How fast the CPU runs this model's experts per byte, as a share of its rate for the usual
@@ -155,6 +157,7 @@ class ModelProfile:
             lookup_bytes=int(data.get("lookup_gib", 0) * gib),
             lookup_touch_bytes=int(data.get("lookup_touch_bytes", 0)),
             expert_types={t: int(v * gib) for t, v in data.get("expert_types_gib", {}).items()},
+            max_context=int(data.get("max_context", 0)),
         )
 
 
@@ -391,4 +394,5 @@ def profile_from_gguf(g: GGUFFile, kv_bytes_per_element: int = 2) -> ModelProfil
         lookup_bytes=lookup,
         lookup_touch_bytes=lookup_touch,
         expert_types=expert_types,
+        max_context=int(g.arch_key("context_length", 0) or 0),
     )

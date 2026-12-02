@@ -372,7 +372,7 @@ class LineLog:
 
 def run(exe: str, command: LlamaCommand, model_path: str, extra: list[str] | None = None,
         warmup: bool = False, on_ready=None, ready_timeout: float = READY_TIMEOUT,
-        log: "LineLog | None" = None, stop=None) -> int:
+        log: "LineLog | None" = None, stop=None, public: "tuple[str, int] | None" = None) -> int:
     """Start llama.cpp with the plan's arguments and wait for it.
 
     For llama-server, prints a "ready" line once the model has loaded (and
@@ -381,6 +381,9 @@ def run(exe: str, command: LlamaCommand, model_path: str, extra: list[str] | Non
     program is stopped whenever this function leaves, including on Ctrl+C
     during loading, and the OS ends it if Python itself is killed
     (see ``childproc``).
+
+    ``public`` (host, port) is where users reach the server when something stands in front of it (the
+    handoff proxy): the "ready" line names it instead of the server's own address.
 
     ``log`` takes the server's output and this function's messages (stderr
     unless given). ``stop`` (a ``threading.Event``) lets another thread end
@@ -424,7 +427,10 @@ def run(exe: str, command: LlamaCommand, model_path: str, extra: list[str] | Non
                     timing += f", warmed up in {warm:.0f} s"
                 except OSError as e:
                     log.say(f"warning: warm-up failed ({e}); the first requests may be slow")
-            log.say(f"ready: http://{host}:{port}/v1 ({timing})")
+            shown_host, shown_port = public or (host, port)
+            if shown_host in ("0.0.0.0", "::"):
+                shown_host = "127.0.0.1"
+            log.say(f"ready: http://{shown_host}:{shown_port}/v1 ({timing})")
             if on_ready is not None:
                 try:
                     on_ready(host, port)

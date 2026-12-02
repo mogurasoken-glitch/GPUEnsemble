@@ -15,6 +15,8 @@ namespace GPUEnsembleApp
         public Color Ground, Chrome, Surface, Soft, Hover, Line, Line2, Ink, Muted;
         /// <summary>Accent colors for words (statuses, tags); on a dark ground lighter than the GPU colors.</summary>
         public Color DeepBlue, Purple, Gold;
+        /// <summary>The "Uncensored" tag on a model.</summary>
+        public Color Rose;
         public Color Good, Bad, Idle, Notice, NoticeLine;
         public Color Button, ButtonHover, ButtonText;
         /// <summary>An open row in a list, the line under each row, and the thin border between two GPUs of one PC.</summary>
@@ -42,6 +44,7 @@ namespace GPUEnsembleApp
             DeepBlue = Hex("#93A5F2"),
             Purple = Hex("#BC9BE6"),
             Gold = Hex("#DDBA6C"),
+            Rose = Hex("#E99AC0"),
             Good = Hex("#56C996"),
             Bad = Hex("#F08A7E"),
             Idle = Hex("#8F8880"),
@@ -73,6 +76,7 @@ namespace GPUEnsembleApp
             DeepBlue = Hex("#1E2A78"),
             Purple = Hex("#5B2A86"),
             Gold = Hex("#B08D3C"),
+            Rose = Hex("#A2346A"),
             Good = Hex("#0F7B4F"),
             Bad = Hex("#B3261E"),
             Idle = Hex("#8A8DA6"),

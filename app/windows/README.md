@@ -27,6 +27,10 @@ and starts, stops and links them. The Windows zip carries it next to the launche
   `--boost`, which locks this PC's cards' clocks while the model runs (Windows asks for administrator approval at
   each start). Home shows "Boost: on" once the engine says `boost: on`, or the engine's `note: --boost:` reason
   when the clocks were not locked.
+- Home has a context length choice under Start (`context` in `data\app-settings.json`: none for Auto, else
+  32768, 65536 or 131072): Auto lets `up` pick the longest context that costs about no speed; a length is
+  passed as `--ctx N` (capped at the model's own limit). While running, Home shows the context from the
+  `-c N` of the engine's `starting:` line.
 - Colors come from `Palette.cs`: `charcoal` (warm near-black, smoky gold buttons; the default, with Windows' dark
   title bar) or `light` (the earlier near-white look), picked by `theme` in `data\app-settings.json` or
   `--theme charcoal|light` for one start (pictures of both).

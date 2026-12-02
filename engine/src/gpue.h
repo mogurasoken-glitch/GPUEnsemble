@@ -207,6 +207,14 @@ public:
         std::atomic<int64_t> upload_ns{0};     // host to device
     };
     const ring_times & ring_time() const { return ring_times_; }
+    // Where the time of single generated tokens went so far (the kept graph of a few tokens).
+    struct token_times {
+        int64_t tokens = 0;
+        int64_t graph_ns = 0;    // the whole graph of a token: devices, experts in RAM, copies between them
+        int64_t expert_ns = 0;   // of graph_ns: the experts in RAM, when groups of processors compute them (GPUE_SPLIT; else 0)
+        int64_t before_ns = 0;   // before the graph: experts parked to the ring, keys and values brought to the generation device
+    };
+    const token_times & token_time() const { return token_times_; }
     void rewind(int n_past);
 
     // Generation on one device. With the layers placed on two devices in turn, a generated token makes
@@ -269,6 +277,7 @@ private:
     std::vector<std::array<ggml_tensor *, 6>> parked_; // per layer: its experts in a ring slot (null: not parked); empty: none
     std::atomic<int64_t>                ring_loads_{0};
     ring_times                          ring_times_;
+    token_times                         token_times_;
 };
 
 } // namespace gpue

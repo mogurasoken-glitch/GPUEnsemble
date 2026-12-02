@@ -12,7 +12,7 @@ A drawing comes back from the drawing role as a ```svg block; the page shows
 it as a picture (an ``<img>`` of the SVG, so a script in it does not run) with
 a link to save it. Pictures the picture member makes come back as Markdown
 images of ``/conductor/media/``; no other address becomes an image. Videos the
-video member makes come the same way: a ``.webm`` is shown as a ``<video>``
+video member makes come the same way: a ``.webm`` or ``.mp4`` is shown as a ``<video>``
 with controls, a ``.webp`` (animated) as an ``<img>``, an ``.avi`` (which
 browsers do not play) as a link to save it.
 
@@ -216,11 +216,11 @@ function nameOf(agent) {
   return m ? roleName(m) : agent;
 }
 
-// A picture or video the team made, with a link to save it: webm plays here, an animated webp is an image,
+// A picture or video the team made, with a link to save it: webm and mp4 play here, an animated webp is an image,
 // avi (which browsers do not play) is only the link.
 function media(alt, src, ext) {
   const save = ext === "png" ? L.savePicture : L.saveVideo;
-  const shown = ext === "webm" ? `<video controls loop playsinline title="${alt}" src="${src}"></video>`
+  const shown = ext === "webm" || ext === "mp4" ? `<video controls loop playsinline title="${alt}" src="${src}"></video>`
               : ext === "avi" ? "" : `<img alt="${alt}" title="${alt}" src="${src}">`;
   return (shown ? `<div class="picture">${shown}</div>` : "") + `<a class="save" download href="${src}">${save}</a>`;
 }
@@ -232,7 +232,7 @@ function render(text) {
   parts.forEach((part, i) => {
     if (i % 2 === 0) {
       // pictures the team made: only the gateway's own /conductor/media/ addresses become images
-      html += esc(part).replace(/!\[([^\]\n]*)\]\((\/conductor\/media\/[0-9]{8}-[0-9]{6}-[0-9a-f]{8}\.(png|webm|webp|avi))\)/g,
+      html += esc(part).replace(/!\[([^\]\n]*)\]\((\/conductor\/media\/[0-9]{8}-[0-9]{6}-[0-9a-f]{8}\.(png|mp4|webm|webp|avi))\)/g,
                                 (all, alt, src, ext) => media(alt, src, ext))
                        .replace(/`([^`\n]+)`/g, "<code>$1</code>")
                        .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>").replace(/\n/g, "<br>");

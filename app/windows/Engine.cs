@@ -241,10 +241,27 @@ namespace GPUEnsembleApp
         /// Boost mode: <c>up --boost</c> locks the clocks of this PC's cards that run the model until it stops. It asks for
         /// administrator rights each time and draws more power, so it is off unless the user turns it on.
         /// </summary>
+        /// <summary>Models tagged "uncensored" are listed on the Models page (off: they are hidden).</summary>
+        public static bool ShowUncensored
+        {
+            get => Get("show_uncensored") == "on";
+            set => Put("show_uncensored", value ? "on" : null);
+        }
+
         public static bool Boost
         {
             get => Get("boost") == "on";
             set => Put("boost", value ? "on" : null);
+        }
+
+        /// <summary>
+        /// The context length the model runs with (<c>up --ctx N</c>), in tokens; null for automatic (the longest this PC holds
+        /// at about the speed of 8192). A longer one lets more text in, and may move layers to the CPU, which is slower.
+        /// </summary>
+        public static int? Context
+        {
+            get => int.TryParse(Get("context"), out var n) && n > 0 ? n : (int?)null;
+            set => Put("context", value?.ToString());
         }
 
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -352,6 +369,15 @@ namespace GPUEnsembleApp
             x.TryGetValue(key, out var v) && v != null ? Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture) : 0.0;
 
         public static bool Flag(Dictionary<string, object> x, string key) => x.TryGetValue(key, out var v) && v is bool b && b;
+
+        /// <summary>A model's tags ("uncensored"), lower case; none from an older engine.</summary>
+        public static List<string> Tags(Dictionary<string, object> x)
+        {
+            var tags = new List<string>();
+            if (x.TryGetValue("tags", out var v) && v is object[] a)
+                foreach (var t in a) if (t is string s && s.Length > 0) tags.Add(s.ToLowerInvariant());
+            return tags;
+        }
     }
 
     /// <summary>
@@ -562,5 +588,9 @@ namespace GPUEnsembleApp
                 ? line.Substring(6) : null;
 
         public static string? Starting(string line) { var m = starting.Match(line); return m.Success ? m.Groups["name"].Value : null; }
+        // the started command: "starting: ... llama-server -m ... -c 32768 ..."
+        static readonly Regex contextArg = new Regex(@"^starting: .* -c (?<n>\d+)\b");
+        /// <summary>The context length in a "starting:" line, else null.</summary>
+        public static int? Context(string line) { var m = contextArg.Match(line); return m.Success ? int.Parse(m.Groups["n"].Value) : (int?)null; }
     }
 }

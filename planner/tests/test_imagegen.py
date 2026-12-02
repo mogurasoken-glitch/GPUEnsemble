@@ -8,7 +8,7 @@ import unittest
 import urllib.request
 from unittest import mock
 
-from gpuensemble_planner import cli, conductor, hub, imagegen, preview
+from gpuensemble_planner import cli, comfyvideo, conductor, hub, imagegen, preview
 from gpuensemble_planner.devices import GIB, Device, Host
 
 
@@ -323,9 +323,8 @@ class PickWithPainterTest(unittest.TestCase):
         args.video = "wan2.2-ti2v-5b@CUDA1"
         with self.assertRaisesRegex(ValueError, "a card each"):
             cli._painters(args, devices)
-        args.image, args.video = None, "minimax-h3"
-        with self.assertRaisesRegex(LookupError, "MiniMax"):
-            cli._painters(args, devices)
+        args.image, args.video = None, "minimax-h3"  # run by ComfyUI, offered like the others
+        self.assertEqual(cli._painters(args, devices), [{"model": "minimax-h3", "gpu": "CUDA0", "role": "video"}])
         args.video = "z-image-turbo"  # a picture model is not a video model
         with self.assertRaises(LookupError):
             cli._painters(args, devices)
@@ -358,15 +357,15 @@ class VideoModelTest(unittest.TestCase):
             if m.get("available", True):
                 self.assertIn("diffusion_model", m["files"])
                 for slot, part in m["files"].items():
-                    self.assertIn(slot, imagegen.OPTION)
+                    self.assertIn(slot, comfyvideo.FOLDER if imagegen.engine_of(m) == "comfyui" else imagegen.OPTION)
             else:
                 self.assertTrue(m["reason"])
         self.assertEqual(imagegen.kind_of(imagegen.find_model("wan2.2-ti2v-5b")), "video")
         self.assertEqual(imagegen.kind_of(imagegen.find_model("z-image-turbo")), "image")
         with self.assertRaises(LookupError):
             imagegen.find_model("wan2.2-ti2v-5b", "image")
-        with self.assertRaisesRegex(LookupError, "MiniMax"):
-            imagegen.find_model("minimax-h3")
+        self.assertEqual(imagegen.engine_of(imagegen.find_model("minimax-h3")), "comfyui")
+        self.assertEqual(imagegen.engine_of(imagegen.find_model("minimax-h3-flash")), "sd-server")
 
     def test_frames_and_shapes(self):
         wan = imagegen.find_model("wan2.2-ti2v-5b")
@@ -379,6 +378,33 @@ class VideoModelTest(unittest.TestCase):
         self.assertEqual(imagegen.video_shape(wan, "portrait"), (h, w))
         side, other = imagegen.video_shape(wan, "square")
         self.assertEqual((side, side % 32), (other, 0))
+
+    def test_minimax_h3_flash(self):
+        h3 = imagegen.find_model("minimax-h3-flash")
+        self.assertIn("audio_vae", h3["files"])
+        self.assertEqual(imagegen.video_frames(h3, None), 39)
+        for seconds in (0.5, 1, 2, 3):
+            self.assertEqual(imagegen.video_frames(h3, seconds) % 17, 5)  # MiniMax counts 17n + 5
+        self.assertEqual(imagegen.video_frames(h3, 1), 22)
+        argv = imagegen.command("sd-server", {"diffusion_model": "d.gguf", "llm": "e.safetensors",
+                                              "vae": "v.safetensors", "audio_vae": "a.safetensors"}, 8096, "CUDA0")
+        i = argv.index("--audio-vae")
+        self.assertEqual(argv[i + 1], "a.safetensors")
+        sent = []
+
+        def fetch(url, body):
+            if url.endswith("/capabilities"):
+                return {"output_formats_by_mode": {"vid_gen": ["webm"]}}
+            if url.endswith("/vid_gen"):
+                sent.append(body)
+                return {"id": "j"}
+            return {"status": "completed", "result": {"output_format": "webm", "fps": 24, "frame_count": 39,
+                                                       "b64_json": base64.b64encode(WEBM).decode()}}
+        imagegen.make_video(8096, "a cat", h3, fetch=fetch, sleep=lambda s: None)
+        params = sent[0]["sample_params"]
+        self.assertEqual(params["sample_method"], "euler")
+        self.assertEqual(len(params["custom_sigmas"]), 7)
+        self.assertEqual((sent[0]["width"], sent[0]["height"], sent[0]["video_frames"]), (864, 480, 39))
 
     def test_files_by_pattern(self):
         ltx = imagegen.find_model("ltx-2.3-distilled")
@@ -513,16 +539,19 @@ class VideoMemberTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-    def test_offloaded_when_larger_than_the_card(self):
+    def test_weights_placed_by_sd_server(self):
         small = Device("RTX 2080 SUPER", 7 * GIB, 362e9, llama_device="CUDA0")
         seat = mock.Mock(device=small, member=video_team().agents[1])
         seat.member.model = "ltx-2.3-distilled"
         inst = mock.Mock(server="sd-server", backend="cpu", devices=[])
         args = mock.Mock(dir=None, yes=True)
+        said = []
         with mock.patch.object(imagegen, "installed", return_value=inst), \
                 mock.patch.object(imagegen, "find_files", return_value={"diffusion_model": "d.gguf"}):
-            argv = cli._picture_commands([seat], [small], args, lambda s: None)["video"]
-        self.assertIn("--offload-to-cpu", argv)
+            argv = cli._picture_commands([seat], [small], args, said.append)["video"]
+        # forcing every weight into RAM ran a 32 GB PC out of it (2026-11-28); auto-fit placed them
+        self.assertNotIn("--offload-to-cpu", argv)
+        self.assertTrue(any("RAM or reads it from disk" in x for x in said))
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from .devices import GIB, Device
 from .llamacpp import LlamaCommand
 from .model import ModelProfile
-from .plan import PlanError
+from .plan import AUTO_CONTEXT_BASE, AUTO_CONTEXT_UNKNOWN_MAX, AUTO_CONTEXTS, PlanError
 
 CHUNK = 4096  # tokens of a prompt chunk; the measurements used this
 MIN_BATCH = 600  # shorter chunks compute their RAM experts on the CPU
@@ -28,6 +28,20 @@ MIN_BATCH = 600  # shorter chunks compute their RAM experts on the CPU
 # buffer on the 8 GB card, 0.9 GiB between ready and the peak on the 11 GB card).
 GRAPH_BYTES = 1 * GIB
 RING_SLOTS = 1
+# RAM the engine takes beside the experts it keeps there: the page-locked staging areas of each card's
+# ring (three of the largest expert tensor, 1.6 GiB a card with gpt-oss-120b), the activations of a
+# context and the weights that are not on a card. Measured on the development PC with two cards: free RAM
+# fell by 39.3 GiB with 34.8 GiB of experts in RAM (experiment 70), and the server's working set was
+# 2.4 GiB above the experts with one staging area a card instead of three (experiment 72).
+HOST_BYTES = int(4.5 * GIB)
+# ... and without the ring (no staging areas): the server's working set was 1.4 GiB above the experts and
+# free RAM fell by 1.75 GiB more than the experts (experiment 72, R3). The measured value, not a rounder
+# one: ``up`` holds the plan to the RAM free now less ``devices.FREE_RAM_MARGIN``, and the development PC
+# passes that by 0.3 GiB.
+HOST_BYTES_NO_RING = int(1.75 * GIB)
+# What a card needs beside weights and KV cache without the ring: the graph buffer and the operations on
+# experts in RAM that a prompt chunk sends to the card (--op-offload). Measured on the 8 GB cards: 1.28 GiB.
+NO_RING_WORK_BYTES = int(1.3 * GIB)
 # The engine's measurements ran with 16 threads on a PC with 16 cores (32 with hyper-threading). One
 # run with 32 generated at 6.6-6.7 tokens/s where runs with 16 gave 6.4-8.1: not compared properly yet.
 MAX_THREADS = 16
@@ -78,6 +92,7 @@ def engine_runtime_folders(exe: str, llama_cpp, platform: str | None = None) -> 
 
     * the zip's engine folder, when ``exe`` is one of its CPU builds (``engine/avx2/``): the shared libraries
       (ggml, its CUDA library, llama) are one level up;
+    * ``bin/`` beside ``exe``, when a build straight from ``engine/`` left its libraries there;
     * the folder of the llama.cpp ``up`` installs (``llama_cpp()`` gives that install, setting it up if
       needed), when no CUDA runtime is beside the engine: the zip's build is made against CUDA 12.4 like that
       llama.cpp and leaves cudart and cuBLAS out (they are hundreds of MB).
@@ -94,6 +109,11 @@ def engine_runtime_folders(exe: str, llama_cpp, platform: str | None = None) -> 
     up = os.path.dirname(here)
     if os.path.basename(here).lower() in ("avx2", "avx") and glob.glob(os.path.join(up, "ggml*.dll")):
         folders.append(up)
+    # A build straight from engine/ keeps its libraries in bin/ beside the program. They must come before
+    # llama.cpp's folder: that one has a ggml of its own, which finds no card from here (development PC,
+    # experiment 67: "no device named CUDA0").
+    if glob.glob(os.path.join(here, "bin", "ggml*.dll")):
+        folders.append(os.path.join(here, "bin"))
     if not any(glob.glob(os.path.join(f, "cudart64_*.dll")) for f in [here, *folders]):
         folders.append(llama_cpp().folder)
     return folders
@@ -170,25 +190,40 @@ class Placement:
     gather: int | None  # index in ``cards`` of the card that computes the attention of generated tokens
     notes: list[str] = field(default_factory=list)
     n_remote: int = 0  # the first cards of ``cards`` are on other PCs and hold runs of whole layers
+    ring_slots: int = RING_SLOTS  # slots a card keeps for experts streamed from RAM while a prompt runs
 
 
 def engine_placement(model: ModelProfile, devices: list[Device], context: int,
-                     ram_bytes: int | None = None, make_room: bool | None = None) -> Placement:
+                     ram_bytes: int | None = None, make_room: bool | None = None,
+                     ring_slots: int | None = None) -> Placement:
     """The own engine's placement of ``model`` on the local NVIDIA cards among ``devices``.
 
     ``ram_bytes`` is the RAM that weights may fill (``Host.ram_bytes``); without it RAM is not checked.
     ``make_room``: when the last card has no room for the copies that let generated tokens compute their
     attention on it alone, it gives experts back to RAM until they fit. Left out, that is done when the
-    RAM allows it. Raises ``PlanError`` when the engine cannot run it.
+    RAM allows it. ``ring_slots``: the slots each card keeps for experts streamed from RAM while a prompt
+    runs. Left out, the cards keep ``RING_SLOTS``, and none when the PC's RAM is too small for the experts
+    that then stay in it. Raises ``PlanError`` when the engine cannot run it.
     """
+    if ring_slots is None:
+        # Without the slot a card holds one more layer of experts, so fewer stay in RAM. Measured on the
+        # development PC alone (two 8 GB cards, 64 GB of RAM, experiment 72): with the slot 33 layers of
+        # experts would stay in RAM, which the PC cannot hold; without it 31, and gpt-oss-120b generated at
+        # 16.3 tokens/s where llama.cpp gave 11.1. A prompt chunk then computes the experts in RAM as
+        # llama.cpp does, each operation sent to the card (--op-offload): 4000 tokens in 40 s against 48 s
+        # with llama.cpp (124 s on the CPU), and 12 s with the ring on a PC that has the RAM for it.
+        try:
+            return engine_placement(model, devices, context, ram_bytes, make_room, RING_SLOTS)
+        except PlanError:
+            return engine_placement(model, devices, context, ram_bytes, make_room, 0)
     if make_room is None:
         # Measured on the development PC (two 8 GB cards and a 24 GB card of another PC, experiment 64):
         # 14.3-14.9 tokens/s as placed, 16.6-17.1 with one more layer of experts in RAM and the attention
         # gathered.
         try:
-            return engine_placement(model, devices, context, ram_bytes, make_room=True)
+            return engine_placement(model, devices, context, ram_bytes, True, ring_slots)
         except PlanError:
-            return engine_placement(model, devices, context, ram_bytes, make_room=False)
+            return engine_placement(model, devices, context, ram_bytes, False, ring_slots)
     if model.architecture != "gpt-oss" or not model.is_moe:
         raise PlanError(f"the own engine runs gpt-oss models only (this one is {model.architecture})")
     local = [d for d in devices if not d.is_remote and (d.llama_device or "").startswith("CUDA")]
@@ -241,7 +276,7 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
     for i, dev in enumerate(local):
         weights = sum(model.layers[il].dense_bytes for il in on_card[i]) + (model.head_bytes if i == last else 0)
         kv = sum(_kv_bytes(model, il, context) for il in on_card[i])
-        work = GRAPH_BYTES + RING_SLOTS * slot
+        work = GRAPH_BYTES + ring_slots * slot if ring_slots else NO_RING_WORK_BYTES
         room = dev.usable_bytes - (weights + kv + work)
         if room < 0:
             raise PlanError(f"{dev.name} is too small for the own engine with this model "
@@ -287,19 +322,62 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
             gather = n_remote + last
             shares[gather].copy_bytes = twins
 
-    # The experts that stay off the cards are read into RAM whole (--ram). On the development PC 49.0 GiB
-    # of them left about 1 GiB of 64 free while a long prompt ran, so no more than the planner's own
-    # share of RAM is accepted.
+    # The experts that stay off the cards are read into RAM whole (--ram), and the engine takes HOST_BYTES
+    # beside them. Without counting those, a placement passed here and then ran with the PC's RAM nearly
+    # full: 49.0 GiB of experts left 0.4-2.3 GiB of 64 free, and 50.6 GiB left 0.9 (experiment 72, stopped
+    # before the PC swapped). With them, the placement leaves about as much free as the planner's own
+    # margin (``devices.FREE_RAM_MARGIN``).
     in_ram = sum(model.layers[il].expert_bytes for il in host_experts)
-    if ram_bytes is not None and in_ram > ram_bytes:
-        raise PlanError(f"the own engine would keep {in_ram / GIB:.1f} GiB of experts in RAM with these cards, "
-                        f"and this PC has {ram_bytes / GIB:.1f} GiB for weights")
+    beside = HOST_BYTES if ring_slots else HOST_BYTES_NO_RING
+    if ram_bytes is not None and in_ram + beside > ram_bytes:
+        raise PlanError(f"the own engine would keep {in_ram / GIB:.1f} GiB of experts in RAM with these cards and "
+                        f"needs {beside / GIB:.1f} GiB beside them, and this PC has {ram_bytes / GIB:.1f} GiB "
+                        f"for weights")
 
     notes = []
     if gather is not None:
         notes.append(f"generated tokens compute their attention on {shares[gather].device}")
+    if not ring_slots:
+        notes.append("RAM is too small for the usual placement: the cards hold more experts and long prompts "
+                     "take longer")
     notes.append("the model is read into RAM; loading takes several minutes")
-    return Placement(model.name, context, shares, sorted(host_experts), in_ram, gather, notes, n_remote)
+    return Placement(model.name, context, shares, sorted(host_experts), in_ram, gather, notes, n_remote, ring_slots)
+
+
+def auto_context(model: ModelProfile, devices: list[Device], ram_bytes: int | None = None,
+                 base: int = AUTO_CONTEXT_BASE) -> Placement:
+    """The own engine's placement with the longest context that keeps the placement of ``base`` tokens.
+
+    As for llama.cpp (``plan.auto_context``), a longer context only takes memory, its keys and values:
+    the context grows through ``AUTO_CONTEXTS`` (up to the model's own ``max_context``) while every card
+    keeps the same layers and experts, the attention stays gathered on the same card and no more experts
+    stay in RAM, so generation is as fast. On the development PC alone (two 8 GB cards, 64 GB of RAM) that
+    is ``base``: one more layer of experts in RAM would not fit in its RAM (experiment 72). Raises
+    ``PlanError`` when the engine cannot run the model at ``base`` either.
+    """
+    cap = model.max_context or AUTO_CONTEXT_UNKNOWN_MAX
+    base = min(base, cap) if model.max_context else base
+    first = engine_placement(model, devices, base, ram_bytes=ram_bytes)
+    best = first
+    for context in AUTO_CONTEXTS:
+        if context <= base or context > cap:
+            continue
+        try:
+            placement = engine_placement(model, devices, context, ram_bytes=ram_bytes)
+        except PlanError:
+            break
+        if not _same_shape(placement, first):
+            break
+        best = placement
+    return best
+
+
+def _same_shape(a: Placement, b: Placement) -> bool:
+    """Whether two placements put every layer and expert in the same place (and so run as fast)."""
+    return (a.ring_slots == b.ring_slots and a.gather == b.gather and a.n_remote == b.n_remote
+            and a.host_expert_layers == b.host_expert_layers
+            and [(c.llama_device, c.layers, c.expert_layers) for c in a.cards]
+            == [(c.llama_device, c.layers, c.expert_layers) for c in b.cards])
 
 
 def engine_command(model: ModelProfile, devices: list[Device], context: int, threads: int | None = None,
@@ -318,8 +396,10 @@ def engine_command(model: ModelProfile, devices: list[Device], context: int, thr
     counts[p.n_remote + (n_placed - 1) % n_local] += 1
     args = ["--devices", ",".join(share.llama_device for share in p.cards), "--layers", ",".join(str(c) for c in counts),
             "--alternate"] + (["--block-first", str(p.n_remote)] if p.n_remote else []) + [
-            "--ring", str(RING_SLOTS), "--ram", "--flash",
+            "--ring", str(p.ring_slots), "--ram", "--flash",
             "--min-batch", str(MIN_BATCH), "--chunk", str(CHUNK), "-c", str(context)]
+    if not p.ring_slots:
+        args.append("--op-offload")
     if p.host_expert_layers:
         args += ["--host-experts", _ranges(p.host_expert_layers)]
     if p.gather is not None:
@@ -342,11 +422,12 @@ def engine_command(model: ModelProfile, devices: list[Device], context: int, thr
         # on the other card, and the gathering card sat at its low clock: 8.1-8.3 tokens/s, experiment 47.)
         "GPUE_AWAKE": f"0,512,{p.gather if p.gather is not None else len(p.cards) - 1}"
                       + (",0,1" if len(p.cards) > 1 else ""),
+    }
+    if p.ring_slots:
         # While tokens are generated, each local card computes the experts of the layer its ring slot
         # still holds from the prompt (measured with a third card on another PC: 12.3-12.7 -> 13.2-13.5
         # tokens/s).
-        "GPUE_PARK": "1",
-    }
+        env["GPUE_PARK"] = "1"
     if p.gather is not None:
         # With the attention gathered, the card still dropped its clocks some seconds into an answer;
         # the kernel works again for 300 ms every 3 s (measured with a third card on another PC: 13.1-13.4

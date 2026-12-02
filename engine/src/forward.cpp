@@ -1849,11 +1849,19 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
                 } else if (gen_threads_ > 0 && gen_threads_ < n_threads_) {
                     ggml_backend_cpu_set_n_threads(small_->cpu, n == 1 ? gen_threads_ : n_threads_);
                 }
+                const int64_t t_before = share::now_ns();
                 park();
                 if (gen_) {
                     sync_kv(true);
                 }
+                const int64_t t_graph = share::now_ns(), experts_before = split_ns();
                 std::vector<float> out = small_->decode(tokens, n_past_, !all_logits, flash_);
+                if (n == 1) {
+                    token_times_.tokens++;
+                    token_times_.before_ns += t_graph - t_before;
+                    token_times_.graph_ns  += share::now_ns() - t_graph;
+                    token_times_.expert_ns += split_ns() - experts_before;
+                }
                 n_past_ += n;
                 if (gen_) {
                     gen_->twin_rows = n_past_;

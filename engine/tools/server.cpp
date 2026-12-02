@@ -176,6 +176,10 @@ struct outcome {
     int             n_prompt = 0, n_cached = 0, n_made = 0;
     double          prompt_s = 0, made_s = 0;
     double          sample_s = 0, parse_s = 0;  // of made_s: choosing the tokens, reading the text made so far
+    // of made_s, for the tokens the engine computed one at a time: the whole graph of a token, of that the
+    // experts in RAM (0 unless groups of processors compute them), and what is done before the graph
+    int             n_single = 0;
+    double          graph_s = 0, expert_s = 0, before_s = 0;
 };
 
 llama_sampler * make_sampler(const sampling & s) {
@@ -454,6 +458,7 @@ outcome run_tokens(engine & e, const std::vector<int32_t> & prompt, chooser & ch
         e.prompt_us     += (int64_t) (out.prompt_s * 1e6);
 
         const auto t1 = std::chrono::steady_clock::now();
+        const gpue::pipeline::token_times tt0 = e.pipe->token_time();
         for (int i = 0; i < max_tokens; i++) {
             const auto ts = std::chrono::steady_clock::now();
             const int32_t tok = choose.pick(logits);
@@ -499,6 +504,11 @@ outcome run_tokens(engine & e, const std::vector<int32_t> & prompt, chooser & ch
             e.read.push_back(tok);
         }
         out.made_s = seconds_since(t1);
+        const gpue::pipeline::token_times tt1 = e.pipe->token_time();
+        out.n_single = (int) (tt1.tokens - tt0.tokens);
+        out.graph_s  = (double) (tt1.graph_ns - tt0.graph_ns) / 1e9;
+        out.expert_s = (double) (tt1.expert_ns - tt0.expert_ns) / 1e9;
+        out.before_s = (double) (tt1.before_ns - tt0.before_ns) / 1e9;
         e.made_tokens += out.n_made;
         e.made_us     += (int64_t) (out.made_s * 1e6);
     } catch (...) {
@@ -730,6 +740,12 @@ json timings_json(const outcome & o) {
         {"predicted_per_second", o.made_s > 0 ? o.n_made / o.made_s : 0.0},
         {"sample_ms", o.sample_s * 1e3},
         {"parse_ms", o.parse_s * 1e3},
+        // per generated token, in milliseconds: the token's whole graph, of that the experts in RAM (0 unless
+        // GPUE_SPLIT has groups of processors compute them), and the work before the graph
+        {"gpue_token_n", o.n_single},
+        {"gpue_token_graph_ms", o.n_single > 0 ? o.graph_s * 1e3 / o.n_single : 0.0},
+        {"gpue_token_experts_ms", o.n_single > 0 ? o.expert_s * 1e3 / o.n_single : 0.0},
+        {"gpue_token_before_ms", o.n_single > 0 ? o.before_s * 1e3 / o.n_single : 0.0},
     };
 }
 

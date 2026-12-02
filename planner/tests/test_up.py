@@ -15,6 +15,15 @@ RIG = os.path.join(EXAMPLES, "rig-e5-turing.json")
 QWEN = ModelProfile.from_json_file(os.path.join(EXAMPLES, "qwen3-32b-q4_k_m.json"))
 
 
+class FakeFront:
+    def __init__(self, listen, backend_port, context, home) -> None:
+        self.listen, self.backend_port, self.context, self.home = listen, backend_port, context, home
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class UpCase(unittest.TestCase):
     """`up` with stand-ins for the download, the llama.cpp build and llama-server."""
 
@@ -31,11 +40,20 @@ class UpCase(unittest.TestCase):
             mock.patch.object(cli, "run", return_value=0),
             # which card has a display is the test PC's own business
             mock.patch.object(cli.cardkick, "display_cards", return_value=[]),
+            # the handoff proxy takes the user's port; llama-server listens behind it
+            mock.patch.object(cli.handoff, "start_front", side_effect=self.fake_front),
+            mock.patch.object(cli.handoff, "free_port", return_value=18080),
         ]
+        self.fronts: list[FakeFront] = []
         self.mocks = [p.start() for p in patches]
         for p in patches:
             self.addCleanup(p.stop)
         self.pulled: list[str] = []
+
+    def fake_front(self, listen, backend_port, context, home, log=None):
+        front = FakeFront(listen, backend_port, context, home)
+        self.fronts.append(front)
+        return front
 
     def fake_pull(self, entry, base=None):
         self.pulled.append(entry["id"])
@@ -60,12 +78,18 @@ class UpTest(UpCase):
         self.assertEqual(exe, os.path.join("/opt/llama", "llama-server"))  # no .exe there: the build decides
         self.assertTrue(path.endswith("gpt-oss-120b.gguf"))
         self.assertIn("-c", command.args)
-        self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "8080", "-a", "gpt-oss-120b", "--metrics"])
+        self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "18080", "-a", "gpt-oss-120b", "--metrics"])
         self.assertIn("chat at http://127.0.0.1:8080/", err)
+        # The user's port is the handoff proxy's, in front of llama-server, and it is closed at the end.
+        [front] = self.fronts
+        self.assertEqual((front.listen, front.backend_port, front.context), (("127.0.0.1", 8080), 18080, 4096))
+        self.assertTrue(front.closed)
+        self.assertIn("note: long chats are carried on: past 3072 tokens", err)
+        self.assertEqual(cli.run.call_args.kwargs["public"], ("127.0.0.1", 8080))  # the ready line the app reads
         # The printed command is the one started, with the model and llama-server's own options.
         started = next(line for line in err.splitlines() if line.startswith("starting: "))
         self.assertIn(" -m ", started)
-        self.assertTrue(started.endswith("--host 127.0.0.1 --port 8080 -a gpt-oss-120b --metrics"), started)
+        self.assertTrue(started.endswith("--host 127.0.0.1 --port 18080 -a gpt-oss-120b --metrics"), started)
 
     def test_the_plan_leaves_room_for_the_process_that_keeps_the_display_card_awake(self) -> None:
         real_cards, real_plan, seen = cli.cardkick.cards_for, cli.make_plan, []
@@ -97,9 +121,19 @@ class UpTest(UpCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.pulled, ["qwen3-32b"])
         extra = cli.run.call_args.args[3]
-        self.assertEqual(extra, ["--host", "0.0.0.0", "--port", "9000", "-a", "qwen3-32b", "--metrics", "--jinja"])
+        # llama-server stays on this PC's own address; the proxy takes the address and port asked for
+        self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "18080", "-a", "qwen3-32b", "--metrics", "--jinja"])
+        self.assertEqual(self.fronts[0].listen, ("0.0.0.0", 9000))
         self.assertIn("-a qwen3-32b --metrics --jinja\n", err)
         self.assertIn("http://127.0.0.1:9000/", err)
+
+    def test_no_handoff_is_llama_server_on_the_port_as_before(self) -> None:
+        code, err = self.up("--model", "qwen3-32b", "--port", "9000", "--host", "0.0.0.0", "--no-handoff")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(cli.run.call_args.args[3], ["--host", "0.0.0.0", "--port", "9000", "-a", "qwen3-32b", "--metrics"])
+        self.assertEqual(self.fronts, [])
+        self.assertNotIn("long chats", err)
+        self.assertNotIn("public", cli.run.call_args.kwargs)
 
     def test_tells_monitor_what_runs_while_it_runs(self) -> None:
         seen = []
@@ -118,6 +152,31 @@ class UpTest(UpCase):
         self.assertTrue(info["stages"])
         self.assertGreater(info["seconds_per_token"], 0)
         self.assertFalse(os.path.exists(os.path.join(self.home, "run", "up.json")))
+
+    def test_no_ctx_gives_the_longest_context_at_the_same_speed(self) -> None:
+        twenty = ModelProfile.from_json_file(os.path.join(EXAMPLES, "gpt-oss-20b.json"))
+        twenty.max_context = 131072
+        cli._load_model.return_value = twenty
+        code, err = self.up("--model", "qwen3-32b")
+        self.assertEqual(code, 0, err)
+        args = cli.run.call_args.args[1].args
+        self.assertEqual(args[args.index("-c") + 1], "65536")
+        self.assertIn("context: 65536 tokens, the longest this PC holds at about the same speed as 8192", err)
+        # asked for: as given
+        code, err = self.up("--model", "qwen3-32b", "--ctx", "4096")
+        args = cli.run.call_args.args[1].args
+        self.assertEqual(args[args.index("-c") + 1], "4096")
+        self.assertNotIn("the longest this PC holds", err)
+        # not past the model's own limit
+        code, err = self.up("--model", "qwen3-32b", "--ctx", "262144")
+        args = cli.run.call_args.args[1].args
+        self.assertEqual(args[args.index("-c") + 1], "131072")
+        self.assertIn("note: context 262144 is longer than 131072, the longest this model was trained for", err)
+        # a model with layers on the CPU keeps 8192
+        cli._load_model.return_value = QWEN
+        code, err = self.up("--model", "qwen3-32b")
+        args = cli.run.call_args.args[1].args
+        self.assertEqual(args[args.index("-c") + 1], "8192")
 
     def test_metrics_asked_for_by_hand_are_not_doubled(self) -> None:
         self.up("--model", "qwen3-32b", "--", "--metrics")
@@ -142,8 +201,8 @@ class UpTest(UpCase):
         def fake_run(*args, **kwargs):
             with mock.patch.object(cli.monitor, "read_metrics",
                                    return_value={cli.monitor.TOKENS: 14.0, cli.monitor.TOKEN_SECONDS: 2.0}) as read:
-                kwargs["on_ready"]("0.0.0.0", 9000)
-            read.assert_called_once_with("127.0.0.1", 9000)
+                kwargs["on_ready"]("127.0.0.1", 18080)  # llama-server behind the proxy
+            read.assert_called_once_with("127.0.0.1", 18080)
             with open(os.path.join(self.home, "run", "up.json"), encoding="utf-8") as f:
                 seen.append(json.load(f))
             return 0
@@ -179,7 +238,7 @@ class UpTest(UpCase):
             self.assertEqual(code, 0, err)
             command, _, extra = cli.run.call_args.args[1:]
             self.assertEqual(command.rpc_servers, ["100.64.0.2:50052"])
-            self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "8080", "-a", "qwen3-32b", "--cache-ram", "0", "--metrics"])
+            self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "18080", "-a", "qwen3-32b", "--cache-ram", "0", "--metrics"])
             self.assertIn("note: finished chats are not kept in RAM (--cache-ram 0)", err)
             # The user's own choice stands.
             code, err = self.up("--model", "qwen3-32b", "--remote", remote, "--", "--cache-ram", "4096")
@@ -312,10 +371,14 @@ class ThereTest(UpCase):
         self.assertEqual(self.pulled, [])
         cli.setup.assert_not_called()
         cli.run.assert_not_called()
-        # The API is where the user expects it, passed on to the other PC's gate.
+        # The API is where the user expects it: the handoff proxy, in front of the relay to the other PC's gate.
         [relay] = self.relays
-        self.assertEqual((relay.listen, relay.target), (("127.0.0.1", 8080), ("100.64.0.2", 50054)))
+        self.assertEqual((relay.listen, relay.target), (("127.0.0.1", 18080), ("100.64.0.2", 50054)))
         self.assertTrue(relay.started and relay.closed and self.session.closed)
+        [front] = self.fronts
+        self.assertEqual((front.listen, front.backend_port, front.context), (("127.0.0.1", 8080), 18080, 8192))
+        self.assertTrue(front.closed)
+        self.assertIn("note: long chats are carried on", err)
         self.assertIn("starting it there", err)
         self.assertIn("[100.64.0.2] loaded in 14 s", err)
         self.assertIn("[100.64.0.2] srv  update_slots", err)
@@ -345,8 +408,43 @@ class ThereTest(UpCase):
         self.assertEqual(code, 3)  # llama-server's exit code on the other PC
         self.assertEqual(self.asked, [("100.64.0.2", 50053, "qwen3-32b", 16384)])
         [relay] = self.relays
-        self.assertEqual((relay.listen, relay.target), (("0.0.0.0", 9000), ("100.64.0.2", 50064)))
+        self.assertEqual((relay.listen, relay.target), (("127.0.0.1", 18080), ("100.64.0.2", 50064)))
+        self.assertEqual((self.fronts[0].listen, self.fronts[0].context), (("0.0.0.0", 9000), 16384))
         browser.assert_called_once_with("http://127.0.0.1:9000/")
+        self.assertNotIn("context: ", err)  # asked for: not chosen here
+
+    def test_no_handoff_is_the_relay_on_the_port_as_before(self) -> None:
+        code, err = self.up("--model", "qwen3-32b", "--remote", self.serves, "--port", "9000", "--no-handoff")
+        self.assertEqual(code, 0, err)
+        [relay] = self.relays
+        self.assertEqual(relay.listen, ("127.0.0.1", 9000))
+        self.assertEqual(self.fronts, [])
+        self.assertNotIn("long chats are carried on", err)
+
+    def test_the_context_is_the_longest_the_other_pcs_cards_hold(self) -> None:
+        code, err = self.up("--model", "qwen3.8-27b", "--remote", self.serves)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.asked, [("100.64.0.2", 50053, "qwen3.8-27b", 32768)])
+        self.assertEqual(self.fronts[0].context, 32768)
+        self.assertIn("context: 32768 tokens, the longest the other PC's cards hold", err)
+
+    def test_a_longer_context_the_other_pc_cannot_hold_is_asked_again_as_usual(self) -> None:
+        answers = [OSError("Qwen3.8-27B does not fit on this PC's GPUs alone right now (2 layers would run on "
+                           "its CPU)"), None]
+
+        def ask(address, port, model_id, ctx, on_log):
+            self.asked.append((address, port, model_id, ctx))
+            refusal = answers.pop(0)
+            if refusal is not None:
+                raise refusal
+            return self.session
+
+        with mock.patch.object(cli.serving, "ask", side_effect=ask):
+            code, err = self.up("--model", "qwen3.8-27b", "--remote", self.serves)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([a[3] for a in self.asked], [32768, 8192])
+        self.assertIn("cannot hold 32768 tokens of context on its cards alone; asking for 8192", err)
+        cli.run.assert_not_called()  # still started there
 
     def test_a_pc_that_only_lends_its_cards_is_used_as_before(self) -> None:
         code, err = self.up("--model", "qwen3-32b", "--remote", self.lends)
@@ -368,6 +466,7 @@ class ThereTest(UpCase):
         self.assertIn("note: the other PC did not start it (this PC is already running qwen3-14b", err)
         [relay] = self.relays
         self.assertTrue(relay.closed and not relay.started)  # the port is free again for llama-server
+        self.assertTrue(self.fronts[0].closed)
         self.assertEqual(self.pulled, ["qwen3-32b"])
         self.assertEqual(cli.run.call_args.args[1].rpc_servers, ["100.64.0.2:50052"])
 
@@ -404,8 +503,13 @@ class ThereTest(UpCase):
         self.assertEqual(self.pulled, [])
 
     def test_a_port_in_use_is_said_before_the_other_pc_is_asked(self) -> None:
-        with mock.patch.object(cli.serving, "Relay", side_effect=OSError("address already in use")):
+        with mock.patch.object(cli.handoff, "start_front", side_effect=OSError("address already in use")):
             code, err = self.up("--model", "qwen3-32b", "--remote", self.serves)
+        self.assertEqual(code, 1)
+        self.assertIn("cannot listen on 127.0.0.1:8080", err)
+        self.assertEqual(self.asked, [])
+        with mock.patch.object(cli.serving, "Relay", side_effect=OSError("address already in use")):
+            code, err = self.up("--model", "qwen3-32b", "--remote", self.serves, "--no-handoff")
         self.assertEqual(code, 1)
         self.assertIn("cannot listen on 127.0.0.1:8080", err)
         self.assertEqual(self.asked, [])
@@ -426,7 +530,8 @@ class ThereTest(UpCase):
     def test_the_recommended_model_may_be_one_that_runs_there(self) -> None:
         code, err = self.up("--remote", self.serves, "--min-speed", "25")
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.asked, [("100.64.0.2", 50053, "qwen3.8-27b", 8192)])
+        # recommended for 8192 tokens, then started with the longest context the other PC's cards hold
+        self.assertEqual(self.asked, [("100.64.0.2", 50053, "qwen3.8-27b", 32768)])
         self.assertIn("recommended: Qwen3.8-27B", err)
         [row] = [line for line in err.splitlines() if line.lstrip().startswith("* ")]
         self.assertIn("runs on the other PC", row)

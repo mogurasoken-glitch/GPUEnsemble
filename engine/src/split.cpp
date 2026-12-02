@@ -296,8 +296,15 @@ struct counter {
 const int64_t ROWS = 16;
 }
 
+static std::atomic<int64_t> split_spent_ns{0};
+
+int64_t split_ns() {
+    return split_spent_ns.load(std::memory_order_relaxed);
+}
+
 static void split_mul_mat_id_op(ggml_tensor * dst, int ith, int, void *) {
     if (ith != 0) return;
+    const auto started = std::chrono::steady_clock::now();
     const ggml_tensor * as = dst->src[0], * b = dst->src[1], * ids = dst->src[2];
     const int64_t cols = as->ne[0], rows = as->ne[1], n_used = ids->ne[0];
     const ggml_type_traits_cpu * traits = ggml_get_type_traits_cpu(as->type);
@@ -338,6 +345,8 @@ static void split_mul_mat_id_op(ggml_tensor * dst, int ith, int, void *) {
         }
     };
     pool.run(job);
+    split_spent_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count(),
+                             std::memory_order_relaxed);
 }
 
 ggml_tensor * split_mul_mat_id(ggml_context * ctx, ggml_tensor * as, ggml_tensor * b, ggml_tensor * ids) {

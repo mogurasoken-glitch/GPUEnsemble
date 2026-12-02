@@ -10,7 +10,7 @@ from gpuensemble_planner import cli, monitor
 from gpuensemble_planner.devices import GIB, Device, load_rig
 from gpuensemble_planner.llamabin import Install
 from gpuensemble_planner.model import LayerProfile, ModelProfile
-from gpuensemble_planner.ownengine import _ranges, engine_command, engine_placement, engine_runtime_folders, find_engine
+from gpuensemble_planner.ownengine import HOST_BYTES, _ranges, auto_context, engine_command, engine_placement, engine_runtime_folders, find_engine
 from gpuensemble_planner.plan import PlanError
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
@@ -66,7 +66,7 @@ class EngineCommandTest(unittest.TestCase):
         devs, host = load_rig(RIG)
         kept = engine_placement(GPT_OSS, devs, 16384, make_room=False)
         # RAM for exactly the experts that are in it already: nothing more can come back from the card
-        p = engine_placement(GPT_OSS, devs, 16384, ram_bytes=kept.host_expert_bytes)
+        p = engine_placement(GPT_OSS, devs, 16384, ram_bytes=kept.host_expert_bytes + HOST_BYTES)
         self.assertEqual(p.host_expert_layers, kept.host_expert_layers)
         self.assertIsNone(p.gather)
 
@@ -83,9 +83,56 @@ class EngineCommandTest(unittest.TestCase):
         self.assertGreater(p.host_expert_bytes, host.ram_bytes)
         # with the PC's RAM given, the plan is refused instead of starting a server that would swap
         with self.assertRaisesRegex(PlanError, "GiB of experts in RAM"):
-            engine_placement(GPT_OSS, two, 12288, ram_bytes=host.ram_bytes)
-        # the development PC as it is passes the same check
-        engine_placement(GPT_OSS, devs, 12288, ram_bytes=host.ram_bytes)
+            engine_placement(GPT_OSS, two, 12288, ram_bytes=host.ram_bytes, ring_slots=1)
+
+    def test_two_8_gb_cards_alone_give_up_the_ring_to_fit_a_64_gb_pc(self) -> None:
+        devs, host = load_rig(RIG)
+        small = next(d for d in devs if "SUPER" in d.name)
+        two = [dataclasses.replace(small, llama_device="CUDA0"), dataclasses.replace(small, llama_device="CUDA1")]
+        ram = int(51.1 * GIB)  # what a PC with 64 GB keeps for weights
+        p = engine_placement(GPT_OSS, two, 8192, ram_bytes=ram)
+        # as measured on the development PC (experiment 72): without the slot for streamed experts each card
+        # holds one more layer of them, 31 stay in RAM, and the attention is still gathered
+        self.assertEqual(p.ring_slots, 0)
+        self.assertEqual(p.host_expert_layers, list(range(30)) + [31])
+        self.assertEqual([share.expert_layers for share in p.cards], [[30, 32, 34], [33, 35]])
+        self.assertEqual(p.gather, 1)
+        for share in p.cards:
+            self.assertLessEqual(share.used_bytes, share.capacity_bytes)
+        self.assertTrue(any("long prompts take longer" in note for note in p.notes))
+        cmd = engine_command(GPT_OSS, two, 8192, threads=16, placement=p)
+        self.assertEqual(arg(cmd, "--ring"), "0")
+        self.assertEqual(arg(cmd, "--host-experts"), "0-29,31")
+        self.assertEqual(arg(cmd, "--gen-device"), "1")
+        # a prompt chunk sends the operations on experts in RAM to the card, as llama.cpp does
+        self.assertIn("--op-offload", cmd.args)
+        self.assertNotIn("GPUE_PARK", cmd.env)  # (nothing is parked in a slot)
+        self.assertEqual(cmd.env["GPUE_SPLIT"], "auto")
+        # a longer context leaves a card no room for its third layer of experts: refused
+        with self.assertRaisesRegex(PlanError, "GiB beside them"):
+            engine_placement(GPT_OSS, two, 16384, ram_bytes=ram)
+        # with RAM for the usual placement, the cards keep the ring
+        q = engine_placement(GPT_OSS, two, 8192, ram_bytes=64 * GIB)
+        self.assertEqual(q.ring_slots, 1)
+        cmd = engine_command(GPT_OSS, two, 8192, threads=16, placement=q)
+        self.assertEqual(arg(cmd, "--ring"), "1")
+        self.assertNotIn("--op-offload", cmd.args)
+        self.assertEqual(cmd.env["GPUE_PARK"], "1")
+
+    def test_the_ram_check_counts_what_the_engine_takes_beside_the_experts(self) -> None:
+        devs, host = load_rig(RIG)
+        p = engine_placement(GPT_OSS, devs, 12288)
+        # 49.0 GiB of experts pass a count of the experts alone on a 64 GB PC, and ran there with 0.4-2.3 GiB
+        # of RAM free; 50.6 GiB were stopped at 0.9 GiB free (experiment 72)
+        self.assertLess(p.host_expert_bytes, host.ram_bytes)
+        with self.assertRaisesRegex(PlanError, "GiB beside them"):
+            engine_placement(GPT_OSS, devs, 12288, ram_bytes=host.ram_bytes, ring_slots=1)
+        # with room for both, the placement is the same as without the check
+        q = engine_placement(GPT_OSS, devs, 12288, ram_bytes=p.host_expert_bytes + HOST_BYTES)
+        self.assertEqual(q.host_expert_layers, p.host_expert_layers)
+        with self.assertRaises(PlanError):
+            engine_placement(GPT_OSS, devs, 12288, ram_bytes=p.host_expert_bytes + HOST_BYTES - 1, make_room=False,
+                             ring_slots=1)
 
     def test_a_card_on_another_pc_takes_a_run_of_whole_layers_from_the_start(self) -> None:
         devs, host = load_rig(RIG)
@@ -244,6 +291,52 @@ class PlacementTest(unittest.TestCase):
         self.assertNotIn("compute their attention", text)
 
 
+class AutoContextTest(unittest.TestCase):
+    """The own engine's longest context with the placement of 8192 tokens (``up`` without --ctx)."""
+
+    def setUp(self) -> None:
+        devs, host = load_rig(RIG)
+        small = next(d for d in devs if "SUPER" in d.name)
+        self.two = [dataclasses.replace(small, llama_device="CUDA0"), dataclasses.replace(small, llama_device="CUDA1")]
+        self.far = Device("RTX 4090 24GB", 24 * GIB, 820e9, reserve_bytes=2 * GIB, rpc="192.0.2.7:50052")
+        self.ram = int(51.1 * GIB)  # what a PC with 64 GB keeps for weights
+
+    def test_two_8_gb_cards_alone_stay_at_8192(self) -> None:
+        # 16384 would leave a card no room for one of its layers of experts, and the PC's RAM none for it
+        p = auto_context(GPT_OSS, self.two, ram_bytes=self.ram)
+        self.assertEqual(p.context, 8192)
+        self.assertEqual(p.ring_slots, 0)
+
+    def test_with_the_card_on_another_pc_the_context_grows_with_the_same_placement(self) -> None:
+        rig = self.two + [self.far]
+        p = auto_context(GPT_OSS, rig, ram_bytes=self.ram)
+        base = engine_placement(GPT_OSS, rig, 8192, ram_bytes=self.ram)
+        self.assertEqual(p.context, 32768)  # the profile does not say the model's own limit: 32768 at most
+        self.assertEqual(p.host_expert_layers, base.host_expert_layers)
+        self.assertEqual([c.expert_layers for c in p.cards], [c.expert_layers for c in base.cards])
+        self.assertEqual(p.gather, base.gather)
+        for share in p.cards:
+            self.assertLessEqual(share.used_bytes, share.capacity_bytes)
+
+    def test_it_stops_before_an_expert_goes_back_to_ram(self) -> None:
+        big = [Device("RTX 4090 24GB", 24 * GIB, 820e9, llama_device="CUDA0")]
+        p = auto_context(GPT_OSS, big, ram_bytes=100 * GIB)
+        self.assertEqual(p.context, 16384)  # 32768 would keep one more layer of experts in RAM
+        self.assertEqual(len(p.host_expert_layers), len(engine_placement(GPT_OSS, big, 8192).host_expert_layers))
+
+    def test_the_models_own_limit(self) -> None:
+        rig = self.two + [self.far]
+        short = dataclasses.replace(GPT_OSS, max_context=4096)
+        self.assertEqual(auto_context(short, rig, ram_bytes=self.ram).context, 4096)
+        # a model trained for more: 65536 would move experts, so 32768 again
+        longer = dataclasses.replace(GPT_OSS, max_context=131072)
+        self.assertEqual(auto_context(longer, rig, ram_bytes=self.ram).context, 32768)
+
+    def test_refused_as_at_8192(self) -> None:
+        with self.assertRaises(PlanError):
+            auto_context(QWEN, self.two)
+
+
 class UpWithOwnEngineTest(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -267,7 +360,8 @@ class UpWithOwnEngineTest(unittest.TestCase):
     def up(self, *args: str) -> tuple[int, str]:
         err = io.StringIO()
         with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-            code = cli.main(["up", "--rig", RIG, "--yes", *args])
+            # (the rig file's PC with more RAM: as it is, the engine's placement leaves it too little free)
+            code = cli.main(["up", "--rig", RIG, "--ram-gib", "56", "--yes", *args])
         return code, err.getvalue()
 
     def test_starts_gpue_server_with_its_own_placement(self) -> None:
@@ -293,6 +387,21 @@ class UpWithOwnEngineTest(unittest.TestCase):
         self.assertNotIn("estimated generation speed", err)
         self.assertNotIn("experts on GPU", err)
 
+    def test_without_ctx_the_engines_own_longest_context(self) -> None:
+        with mock.patch.object(cli, "engine_auto_context", wraps=cli.engine_auto_context) as chosen:
+            code, err = self.up("--model", "gpt-oss-120b", "--engine", "own", "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(code, 0, err)
+        chosen.assert_called_once()
+        _, command, _, _ = cli.run.call_args.args
+        context = int(arg(command, "-c"))
+        self.assertGreaterEqual(context, 8192)
+        self.assertIn(f"context: {context} tokens, the longest this PC holds", err)
+        # given, it is used as before
+        code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "own",
+                            "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(arg(cli.run.call_args.args[1], "-c"), "12288")
+        self.assertNotIn("the longest this PC holds", err)
+
     def test_on_windows_the_cuda_runtime_of_llama_cpp(self) -> None:
         with mock.patch.object(cli, "engine_runtime_folders",
                                side_effect=lambda exe, ask: engine_runtime_folders(exe, ask, platform="win32")):
@@ -301,6 +410,17 @@ class UpWithOwnEngineTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         cli.setup.assert_called_once()  # the zip's engine carries no cudart: llama.cpp's is used
         self.assertEqual(cli.run.call_args.args[1].path_first, ["/opt/llama"])
+
+    def test_a_build_from_the_source_keeps_its_own_libraries_first(self) -> None:
+        import tempfile
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as build:
+            os.mkdir(os.path.join(build, "bin"))
+            for name in ("ggml.dll", "ggml-base.dll"):
+                open(os.path.join(build, "bin", name), "wb").close()
+            exe = os.path.join(build, "gpue-server.exe")
+            folders = engine_runtime_folders(exe, lambda: SimpleNamespace(folder="/opt/llama"), platform="win32")
+            self.assertEqual(folders, [os.path.join(build, "bin"), "/opt/llama"])
 
     def test_generation_takes_the_cores_of_one_processor(self) -> None:
         devs, host = load_rig(RIG)
@@ -367,6 +487,7 @@ class UpWithOwnEngineTest(unittest.TestCase):
 
     def test_a_card_on_another_pc_needs_a_gpue_server_with_rpc(self) -> None:
         devs, host = load_rig(RIG)
+        host = dataclasses.replace(host, ram_bytes=56 * GIB)  # (room for the placement without the far card)
         devs = devs + [Device("RTX 4090 24GB", 24 * GIB, 820e9, reserve_bytes=2 * GIB, rpc="192.0.2.7:50052")]
         for features, first, why in (({"rpc"}, "rpc:192.0.2.7:50052", None), ({"park"}, "CUDA1", "built without GGML_RPC"),
                                      (None, "CUDA1", "did not say what it can do")):

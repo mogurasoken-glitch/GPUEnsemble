@@ -7,6 +7,7 @@ from unittest import mock
 
 from gpuensemble_planner.cli import main
 from gpuensemble_planner.devices import GIB, Device, load_rig
+from gpuensemble_planner.catalogs import tags_of
 from gpuensemble_planner.recommend import evaluate, format_table, load_catalog, pick
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
@@ -35,6 +36,31 @@ class CatalogTest(unittest.TestCase):
             self.assertAlmostEqual(size, c.entry["file_gib"], delta=0.03 * size, msg=c.entry["id"])
             # The size of the vocabulary: what a head on another PC sends back with every token.
             self.assertGreater(c.model.n_vocab, 30000, c.entry["id"])
+
+
+class UncensoredTest(unittest.TestCase):
+    def test_the_list_has_qwen38_uncensored_tagged(self) -> None:
+        entries = {e["id"]: e for e in load_catalog()}
+        for model_id in ("qwen3.8-27b-uncensored", "qwen3.8-27b-uncensored-orcarouter"):
+            self.assertEqual(tags_of(entries[model_id]), ["uncensored"])
+        self.assertEqual(tags_of(entries["qwen3.8-27b"]), [])
+
+    def test_the_tag_comes_from_the_name_too(self) -> None:
+        self.assertEqual(tags_of({"id": "x", "hf_repo": "someone/Chat-9B-abliterated-GGUF"}), ["uncensored"])
+        self.assertEqual(tags_of({"id": "x", "name": "Model (Heretic)"}), ["uncensored"])
+        self.assertEqual(tags_of({"id": "x", "name": "X", "tags": ["Uncensored", "uncensored"]}), ["uncensored"])
+        self.assertEqual(tags_of({"id": "x", "name": "Qwen3"}), [])
+
+    def test_never_recommended_but_planned(self) -> None:
+        devices, host = e5()
+        entries = [e for e in load_catalog() if e["id"].startswith("qwen3.8-27b")]
+        candidates = evaluate(entries, devices, host, 8192)
+        self.assertEqual(len(candidates), 3)
+        self.assertTrue(all(c.plan is not None for c in candidates))
+        self.assertEqual(pick(candidates).entry["id"], "qwen3.8-27b")
+        only = [c for c in candidates if "uncensored" in c.entry["id"]]
+        self.assertIsNone(pick(only))
+        self.assertIn("[uncensored]", format_table(candidates, None, 8192, 5))
 
 
 class RecommendTest(unittest.TestCase):

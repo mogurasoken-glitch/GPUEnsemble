@@ -907,6 +907,8 @@ namespace GPUEnsembleApp
                         card.Controls.Add(Label(T("ブースト: オン（GPU のクロックを固定しています）", "Boost: on (the GPUs' clocks are locked)"), Small, Gold));
                     else if (server.BoostNote.Length > 0)
                         card.Controls.Add(Wrap(T("ブーストはかかっていません: ", "Boost is not on: ") + server.BoostNote, inner, Small, Muted));
+                    if (server.Context != null)
+                        card.Controls.Add(Label(T($"コンテキスト: {server.Context:N0} トークン", $"Context: {server.Context:N0} tokens"), Small, Muted));
                     var chatAt = server.Conductor ? server.ChatUrl + "chat" : server.ChatUrl;
                     card.Controls.Add(Label(T($"チャット: {chatAt}　API: {server.ChatUrl}v1", $"Chat: {chatAt}   API: {server.ChatUrl}v1"), Small, Muted));
                     card.Controls.Add(Row(
@@ -969,8 +971,11 @@ namespace GPUEnsembleApp
                         if (worker.Running)
                             card.Controls.Add(Wrap(T("使っていない間は、この PC の GPU をほかの PC に貸しています。起動を押すと、貸すのをやめてここで動かします。",
                                                      "While no model runs here, this PC lends its GPUs to other PCs. Start stops the lending and runs the model here."), inner, Small, Muted));
-                        BoostChoice(card, inner);
-                        ModeChoice(card, inner);
+                        // (with the room each needs: the context length has four buttons, the others two)
+                        var choices = new List<(Action<Control, int>, int)> { (BoostChoice, 2) };
+                        if (!ConductorMode) choices.Add((ContextChoice, 3));
+                        if (Settings.ConcertoOffered) choices.Add((ModeChoice, 2));
+                        Choices(card, inner, choices);
                     }
                     else if (state != null)
                         card.Controls.Add(Label(T("この PC で動かせるモデルが見つかりませんでした。", "No model in the catalog fits on this PC."), Body, Muted));
@@ -1377,6 +1382,16 @@ namespace GPUEnsembleApp
             var update = Row(Button(T("リストを新しくする", "Update the list"), false, (s, e) => UpdateCatalog()),
                              Button(T("モデルを追加…", "Add a model..."), false, (s, e) => AddModel()));
             update.Controls[1].Enabled = !addingModel;
+            // Uncensored versions stay off the list until asked for; the one running now is listed anyway.
+            var showUncensored = Settings.ShowUncensored;
+            var running = server.Running ? CurrentId() : null;
+            bool Hidden(Dictionary<string, object> m) =>
+                !showUncensored && State.Tags(m).Contains("uncensored") && State.Str(m, "id") != running;
+            var hiddenCount = state.Models.Count(Hidden);
+            if (showUncensored || hiddenCount > 0)
+                update.Controls.Add(Button(showUncensored ? T("Uncensored を隠す", "Hide uncensored")
+                                                          : T($"Uncensored も表示（{hiddenCount}）", $"Show uncensored ({hiddenCount})"),
+                                           false, (s, e) => SetShowUncensored(!showUncensored)));
             if (updatingCatalog)
             {
                 update.Controls[0].Enabled = false;
@@ -1418,7 +1433,7 @@ namespace GPUEnsembleApp
             Head(T("モデル", "Model")); Head(T("速さ（見込み）", "Speed (est.)")); Head(T("大きさ", "Size")); Head("");
             var busy = server.Running || Held || afterLending != null;
             // "The higher, the better": the models that run here first, each part in the list's order.
-            foreach (var m in state.Models.OrderBy(x => State.Flag(x, "fits") ? 0 : 1))
+            foreach (var m in state.Models.Where(x => !Hidden(x)).OrderBy(x => State.Flag(x, "fits") ? 0 : 1))
             {
                 var id = State.Str(m, "id");
                 var fits = State.Flag(m, "fits");
@@ -1428,6 +1443,9 @@ namespace GPUEnsembleApp
                 if (id == state.Best) name.Controls.Add(Label(T("おすすめ", "Recommended"), Small, Purple));
                 if (State.Flag(m, "new"))
                     name.Controls.Add(Label(T("新着・未検証（Hugging Face で人気の新しいモデル）", "New, not checked (popular on Hugging Face)"), Small, Gold));
+                if (State.Tags(m).Contains("uncensored"))
+                    name.Controls.Add(Label(T("Uncensored（拒否しないように変えた版。おすすめには選ばれません）",
+                                              "Uncensored (changed not to refuse; never recommended)"), Small, Rose));
                 if (State.Flag(m, "mine"))
                 {
                     var repo = State.Str(m, "hf_repo");
@@ -1778,6 +1796,46 @@ namespace GPUEnsembleApp
         }
 
         /// <summary>Ensemble or conductor mode for the next start, kept for the next starts.</summary>
+        /// <summary>The choices under the Start button side by side, as columns, when the card is wide enough: one under
+        /// the other they ran below the bottom of the window in its usual size (the context length's buttons were cut
+        /// off). Each column is as wide as its share (its buttons on one line in the usual window, with the scroll bar
+        /// shown). In a narrow window they stay one under the other.</summary>
+        void Choices(Control card, int inner, List<(Action<Control, int> Add, int Share)> choices)
+        {
+            var gap = Px(28);
+            var shares = Math.Max(1, choices.Sum(c => c.Share));
+            var room = inner - gap * Math.Max(0, choices.Count - 1);
+            var widths = choices.Select(c => room * c.Share / shares).ToList();
+            if (choices.Count < 2 || widths.Min() < Px(220))
+            {
+                foreach (var choice in choices) choice.Add(card, inner);
+                return;
+            }
+            var row = Row();
+            row.WrapContents = false;
+            row.Margin = new Padding(0);
+            for (var i = 0; i < choices.Count; i++)
+            {
+                var colW = widths[i];
+                var col = new FlowLayoutPanel
+                {
+                    FlowDirection = FlowDirection.TopDown,
+                    WrapContents = false,
+                    AutoSize = true,
+                    AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                    MinimumSize = new Size(colW, 0),
+                    MaximumSize = new Size(colW, 0),
+                    Margin = new Padding(0, 0, i < choices.Count - 1 ? gap : 0, 0),
+                    BackColor = Color.Transparent,
+                };
+                choices[i].Add(col, colW);
+                foreach (Control c in col.Controls)
+                    if (c is FlowLayoutPanel buttons) buttons.MaximumSize = new Size(colW, 0);  // the buttons wrap in the column
+                row.Controls.Add(col);
+            }
+            card.Controls.Add(row);
+        }
+
         void ModeChoice(Control card, int inner)
         {
             if (!Settings.ConcertoOffered) return;  // this version does not offer it (preview.py)
@@ -1814,6 +1872,35 @@ namespace GPUEnsembleApp
             card.Controls.Add(Row(
                 Button(T("オン", "On"), boost, (s, e) => SetBoost(true)),
                 Button(T("オフ", "Off"), !boost, (s, e) => SetBoost(false))));
+        }
+
+        void SetShowUncensored(bool on)
+        {
+            try { Settings.ShowUncensored = on; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            Render();
+        }
+
+        /// <summary>How much text the model takes in (its context): automatic unless the user picks a length, kept for the next starts.</summary>
+        void ContextChoice(Control card, int inner)
+        {
+            var now = Settings.Context;
+            var title = Label(T("コンテキストの長さ", "Context length"), Bold);
+            title.Margin = new Padding(0, Px(14), 0, 0);
+            card.Controls.Add(title);
+            card.Controls.Add(Wrap(T("一度に読ませられる文章の量です。自動は、速さを落とさずにこの PC に入る一番長いものにします。長く選ぶと、GPU に入りきらない分が CPU に回って遅くなることがあります。",
+                                     "How much text the model takes in at once. Auto picks the longest this PC holds without slowing down. A longer choice may move part of the model to the CPU, which is slower."),
+                                   inner, Small, Muted));
+            card.Controls.Add(Row(
+                Button(T("自動", "Auto"), now == null, (s, e) => SetContext(null)),
+                Button("32K", now == 32768, (s, e) => SetContext(32768)),
+                Button("64K", now == 65536, (s, e) => SetContext(65536)),
+                Button("128K", now == 131072, (s, e) => SetContext(131072))));
+        }
+
+        void SetContext(int? tokens)
+        {
+            try { Settings.Context = tokens; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            Render();
         }
 
         void SetBoost(bool on)

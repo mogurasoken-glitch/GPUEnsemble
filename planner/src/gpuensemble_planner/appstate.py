@@ -48,6 +48,7 @@ from typing import Callable
 from . import preview
 from .devices import GIB, Device, Host
 from .plan import faster_on_other_pc
+from .catalogs import tags_of
 from .recommend import Candidate, _placement
 
 VERSION = 1
@@ -116,6 +117,7 @@ def model_entry(c: Candidate, path: str | None) -> dict:
         "rank": c.entry.get("rank"),
         "new": bool(c.entry.get("new")),
         "mine": bool(c.entry.get("mine")),
+        "tags": tags_of(c.entry),
         "hf_repo": c.entry.get("hf_repo"),
         "file_gib": c.entry.get("file_gib"),
         "downloaded": path is not None,

@@ -142,7 +142,7 @@ class Member:
 
     @property
     def is_video(self) -> bool:
-        """A video member: sd-server with a video model (``imagegen.VIDEO_MODELS``)."""
+        """A video member: sd-server, or ComfyUI for MiniMax H3, with a video model (``imagegen.VIDEO_MODELS``)."""
         return self.role == "video" and not self.conductor
 
     @property
@@ -628,7 +628,7 @@ class Media:
 
 
 MEDIA_KEY = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$")
-MEDIA_TYPES = {"png": "image/png", "webm": "video/webm", "webp": "image/webp", "avi": "video/x-msvideo"}
+MEDIA_TYPES = {"png": "image/png", "mp4": "video/mp4", "webm": "video/webm", "webp": "image/webp", "avi": "video/x-msvideo"}
 
 
 def _default_picture(agent: Member, prompt: str, size: str, progress: Callable[[str], None]):
@@ -640,7 +640,12 @@ def _default_picture(agent: Member, prompt: str, size: str, progress: Callable[[
 def _default_video(agent: Member, prompt: str, shape: str, seconds: float | None, progress: Callable[[str], None]):
     from . import imagegen
 
-    return imagegen.make_video(agent.port, prompt, imagegen.find_model(agent.model, "video"), shape, seconds, progress)
+    model = imagegen.find_model(agent.model, "video")
+    if imagegen.engine_of(model) == "comfyui":
+        from . import comfyvideo
+
+        return comfyvideo.make_video(agent.port, prompt, model, shape, seconds, progress)
+    return imagegen.make_video(agent.port, prompt, model, shape, seconds, progress)
 
 
 class Orchestra:
@@ -932,7 +937,9 @@ def _event(base: dict, delta: dict, finish: str | None = None) -> bytes:
 
 
 def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[], bool] = lambda: True,
-                 log: Callable[[str], None] = lambda s: None) -> ThreadingHTTPServer:
+                 log: Callable[[str], None] = lambda s: None, handoff=None) -> ThreadingHTTPServer:
+    """``handoff`` (a ``handoff.Handoff`` on the conductor's llama-server) carries long chats on: the older
+    part of a chat that nears the end of the conductor's context is summarized into a memo first."""
     team = orchestra.team
 
     class Handler(BaseHTTPRequestHandler):
@@ -1037,6 +1044,8 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
             if request.get("stream"):
                 self._stream(request)
                 return
+            if handoff is not None:
+                request, _ = handoff.prepare_waiting(request, lambda: None, lambda: None)
             try:
                 completion = orchestra.answer(request)
             except (OSError, ValueError, urllib.error.URLError) as e:
@@ -1069,7 +1078,16 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
                     if text:
                         self.wfile.write(_event(base, {"content": text}))
                         self.wfile.flush()
+
+                def keepalive() -> None:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
                 end = dict(base)
+                if handoff is not None:
+                    from .handoff import done_note, working_note
+                    note = working_note(request)
+                    request, info = handoff.prepare_waiting(request, lambda: on_text(note), keepalive)
+                    on_text(done_note(info) or "")
                 try:
                     completion = orchestra.answer(request, on_text=on_text)
                     self._said(completion)
@@ -1123,7 +1141,10 @@ def format_team(seats: list[Seat]) -> str:
         who = "conductor" if m.conductor else f"agent {m.name}" + (f" ({m.role})" if m.role and m.role != m.name else "")
         if m.is_media:
             what = "pictures" if m.is_image else "videos"
-            lines.append(f"  {who:<28} {m.gpu:<8} {m.model}  {what} (stable-diffusion.cpp)  (port {m.port})")
+            from .imagegen import MEDIA_MODELS, engine_of
+            runner = "ComfyUI" if any(x["id"] == m.model.lower() and engine_of(x) == "comfyui"
+                                      for x in MEDIA_MODELS) else "stable-diffusion.cpp"
+            lines.append(f"  {who:<28} {m.gpu:<8} {m.model}  {what} ({runner})  (port {m.port})")
             continue
         if s.remote:
             lines.append(f"  {who:<28} {_rpc_host(s.device):<8} {m.model}  on the other PC ({s.device.name}; "

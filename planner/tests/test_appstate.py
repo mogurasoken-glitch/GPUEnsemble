@@ -37,7 +37,7 @@ class StateTest(unittest.TestCase):
         ids = [m["id"] for m in s["models"]]
         self.assertIn("gpt-oss-120b", ids)
         for m in s["models"]:
-            self.assertEqual(set(m), {"id", "name", "rank", "new", "mine", "hf_repo", "file_gib", "downloaded", "path", "fits", "speed",
+            self.assertEqual(set(m), {"id", "name", "rank", "new", "mine", "tags", "hf_repo", "file_gib", "downloaded", "path", "fits", "speed",
                                       "speed_empty", "there", "placement", "layout", "error", "cpu_layers", "stages"})
             self.assertFalse(m["downloaded"])
             if m["fits"]:

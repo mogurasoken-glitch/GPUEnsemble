@@ -14,6 +14,10 @@ Four sources, merged by ``load_catalog``:
    repository on Hugging Face (a fine-tune, say, that no list carries). Only that PC lists them;
    they come after the checked ones and before the found ones, marked ``"mine": true``.
 
+A model can carry ``"tags"``. ``uncensored``: a version changed so that it no longer refuses
+(abliterated, "Heretic", "Uncensored"); ``tags_of`` adds it by itself from the name or repository.
+Such a model is listed and can be chosen, but is never the one recommended.
+
 ``catalog --update`` also reads, for every model that has no profile written in the list,
 the header of its file on Hugging Face (``remote.profile_of``), so planning needs no network.
 """
@@ -52,6 +56,18 @@ TEXT_TASKS = (None, "", "text-generation", "image-text-to-text", "conversational
 _SKIP = re.compile(r"embed|rerank|draft|mtp|mmproj|abliterat|uncensor|heretic|lora|tts|whisper|ocr|"
                    r"guard|reward|base\b|-base-|-pt-|"
                    r"image|video|audio|speech|diffusion|flux|sdxl|music", re.IGNORECASE)  # not chat models
+UNCENSORED = "uncensored"
+_UNCENSORED = re.compile(r"uncensor|abliterat|heretic", re.IGNORECASE)
+
+
+def tags_of(entry: dict) -> list[str]:
+    """The model's tags: the ones written in its entry, plus ``uncensored`` for a version made not to
+    refuse (told by its name or repository, so a model added by hand gets it too)."""
+    tags = [str(t).lower() for t in entry.get("tags") or [] if str(t).strip()]
+    text = " ".join(str(entry.get(k) or "") for k in ("id", "name", "hf_repo"))
+    if UNCENSORED not in tags and _UNCENSORED.search(text):
+        tags.append(UNCENSORED)
+    return list(dict.fromkeys(tags))
 
 
 def fetched_path(home: str | None = None) -> str:

@@ -29,6 +29,7 @@ namespace GPUEnsembleApp
         public static Color DeepBlue => Theme.DeepBlue;
         public static Color Purple => Theme.Purple;
         public static Color Gold => Theme.Gold;
+        public static Color Rose => Theme.Rose;
         public static Color Good => Theme.Good;
         public static Color Bad => Theme.Bad;
         public static Color Idle => Theme.Idle;

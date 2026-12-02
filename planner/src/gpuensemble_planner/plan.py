@@ -629,8 +629,7 @@ def plan_on_other_pc(model: ModelProfile, devices: list[Device], host: Host, con
     """
     best: tuple[str, Plan] | None = None
     for rpc in dict.fromkeys(d.rpc for d in devices if d.rpc and not is_loopback(d.rpc)):
-        own = [dataclasses.replace(d, rpc=None, rpc_overhead=0.0, network_bandwidth=None, rpc_cache=False,
-                                   rpc_fetch=False, rpc_rtt=None) for d in devices if d.rpc == rpc]
+        own = other_pc_cards(devices, rpc)
         try:
             there = _plan_here(model, own, host, context, "whole", kv_type, depth)
         except PlanError:
@@ -640,6 +639,12 @@ def plan_on_other_pc(model: ModelProfile, devices: list[Device], host: Host, con
         if best is None or there.seconds_per_token < best[1].seconds_per_token:
             best = (rpc, there)
     return best
+
+
+def other_pc_cards(devices: list[Device], rpc: str) -> list[Device]:
+    """The cards of the other PC behind ``rpc`` as that PC sees them: its own, with no network between."""
+    return [dataclasses.replace(d, rpc=None, rpc_overhead=0.0, network_bandwidth=None, rpc_cache=False,
+                                rpc_fetch=False, rpc_rtt=None) for d in devices if d.rpc == rpc]
 
 
 def faster_on_other_pc(plan: Plan) -> bool:
@@ -700,6 +705,60 @@ def _orders(devices: list[Device]) -> list[list[Device]]:
         return [list(p) for p in itertools.permutations(devices)]
     # Too many to try them all: slowest first, fastest last (it holds the head).
     return [sorted(devices, key=lambda d: (d.bandwidth, d.vram_bytes))]
+
+
+# `up` with no --ctx: the longest of these contexts that costs no speed (``auto_context``).
+AUTO_CONTEXT_BASE = 8192
+AUTO_CONTEXTS = (16384, 32768, 65536, 131072, 262144)
+AUTO_CONTEXT_UNKNOWN_MAX = 32768  # the cap for a model whose file does not say how long it was trained for
+AUTO_CONTEXT_SLOWER = 1.03  # "no speed": at most 3 % slower per token at the same depth
+
+
+def auto_context(
+    model: ModelProfile,
+    devices: list[Device],
+    host: Host,
+    kv_type: str = "auto",
+    chunk: int | str = "auto",
+    base: int = AUTO_CONTEXT_BASE,
+    mode: str = "auto",
+    cards_only: bool = False,
+) -> Plan:
+    """The plan with the longest context that is about as fast as ``base`` tokens of context.
+
+    ``cards_only`` (with ``mode`` "whole": a model that another PC runs on its cards alone, which that
+    PC refuses once a layer would be on its CPU): the context also stops growing where it would.
+
+    A longer context only takes memory: its KV cache. That memory is taken from the cards first, and
+    once they are full the plan moves layers (or a MoE model's experts) to the CPU, which slows every
+    token. So the context grows (``AUTO_CONTEXTS``, up to the model's own ``max_context``) while the
+    time per token at the same depth stays within ``AUTO_CONTEXT_SLOWER`` of ``base``'s, with the same
+    KV cache type and prompt chunks. The plan returned is estimated at the depth of ``base``'s plan,
+    so its speed reads like the one at ``base``. On the development PC's two 2080 SUPER, estimated:
+    gpt-oss-120b 32768 (3 % slower), gpt-oss-20b 32768, Qwen3-32B 8192 (16384 would put two more
+    layers on the CPU: 8 % slower).
+    """
+    cap = model.max_context or AUTO_CONTEXT_UNKNOWN_MAX
+    base = min(base, cap) if model.max_context else base
+    first = make_plan(model, devices, host, context=base, mode=mode, kv_type=kv_type, chunk=chunk)
+    best = first
+    for context in AUTO_CONTEXTS:
+        if context <= base or context > cap:
+            continue
+        try:
+            plan = make_plan(model, devices, host, context=context, mode=mode, kv_type=kv_type, depth=first.depth,
+                             chunk=chunk)
+        except PlanError:
+            break
+        if cards_only and (plan.cpu_layers or plan.expert_ram_bytes):
+            break
+        # the same cache type (a smaller one would trade answers for length) and prompt chunks,
+        # and generation as fast within AUTO_CONTEXT_SLOWER
+        if (plan.kv_type != first.kv_type or plan.mode != first.mode or plan.ubatch < first.ubatch
+                or plan.seconds_per_token > first.seconds_per_token * AUTO_CONTEXT_SLOWER):
+            break
+        best = plan
+    return best
 
 
 def make_plan(

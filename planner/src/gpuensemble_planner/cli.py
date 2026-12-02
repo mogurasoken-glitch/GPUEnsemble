@@ -62,11 +62,13 @@ from .model import ModelProfile, profile_from_gguf
 from .llamacpp import READY_TIMEOUT, LineLog, llama_command, run
 from .ownengine import (CHUNK, Placement, engine_command, engine_features, engine_placement, engine_runtime_folders,
                         find_engine)
-from .plan import Plan, PlanError, make_plan, remote_load_seconds, serving_pc
+from .ownengine import auto_context as engine_auto_context
+from .plan import (AUTO_CONTEXT_BASE, Plan, PlanError, auto_context, make_plan, other_pc_cards, remote_load_seconds,
+                   serving_pc)
 from .recommend import MIN_SPEED, evaluate, format_table, load_catalog, pick
 from .remote import profile_of
 from . import __version__
-from . import appstate, boost, cardhold, cardkick, catalogs, conductor, homelan, hub, imagegen, monitor, preview, serving, tailscale, worker
+from . import appstate, boost, cardhold, cardkick, catalogs, comfyvideo, conductor, handoff, homelan, hub, imagegen, monitor, preview, serving, tailscale, worker
 
 # How the user starts this program, for the commands it suggests. The Windows
 # zip's launcher sets it to gpuensemble.cmd.
@@ -498,13 +500,17 @@ def _confirm(question: str, yes: bool) -> bool:
     return answer in ("", "y", "yes")
 
 
-def _start_there(args: argparse.Namespace, entry: dict, devices, host, log) -> int | None:
+def _start_there(args: argparse.Namespace, entry: dict, devices, host, log, auto_ctx: bool = False) -> int | None:
     """Start a catalog model on the other PC that holds all of it; None when it is to start on this PC.
 
     Decided from the catalog's description of the model, before anything is
     downloaded here: this PC needs no copy of a model that the other PC runs.
     The other PC's worker downloads, plans and starts it (``serving``); this
-    PC listens where the API was asked for and passes the connections on.
+    PC listens where the API was asked for and passes the connections on,
+    through the handoff proxy that carries long chats on (``handoff``).
+    With ``auto_ctx`` (no --ctx) the context is the longest the other PC's
+    cards hold at about the same speed (``auto_context``), as for a model
+    that starts on this PC.
     """
     if args.run == "here":
         return None
@@ -538,20 +544,59 @@ def _start_there(args: argparse.Namespace, entry: dict, devices, host, log) -> i
     log(f"{entry['name']} fits on the other PC ({address}) alone: starting it there and passing its API on to this "
         f"PC, about {plan.tokens_per_second_on_other_pc:.0f} tokens/s instead of {plan.tokens_per_second:.0f} "
         f"(`--run here` starts it on this PC with that PC's cards, as before)")
+    ctx = args.ctx
+    if auto_ctx:
+        # planned here from the catalog's description, as the other PC plans it from the file
+        try:
+            ctx = auto_context(model, other_pc_cards(devices, plan.other_pc_rpc), host, mode="whole",
+                               cards_only=True).context
+        except PlanError:
+            pass
+        log(f"context: {ctx} tokens, the longest the other PC's cards hold at about the same speed as "
+            f"{AUTO_CONTEXT_BASE} (the model's own limit: {model.max_context or 'not known'}; --ctx N chooses)")
+    # Long chats: the handoff proxy listens where the API was asked for, and the relay behind it on 127.0.0.1.
+    front = None
+    relay_at = (args.host, args.port)
+    if not getattr(args, "no_handoff", False):
+        relay_at = ("127.0.0.1", handoff.free_port())
+        try:
+            front = handoff.start_front((args.host, args.port), relay_at[1], ctx, home_dir(), log)
+        except OSError as e:
+            log(f"error: this PC cannot listen on {args.host}:{args.port} ({e}); choose another --port")
+            return 1
     try:
-        relay = serving.Relay((args.host, args.port), (address, serving.api_port(rpc_port)), log)
+        relay = serving.Relay(relay_at, (address, serving.api_port(rpc_port)), log)
     except OSError as e:
-        log(f"error: this PC cannot listen on {args.host}:{args.port} ({e}); choose another --port")
+        if front is not None:
+            front.close()
+        log(f"error: this PC cannot listen on {relay_at[0]}:{relay_at[1]} ({e}); choose another --port")
         return 1
+
+    def give_up() -> None:
+        relay.close()
+        if front is not None:
+            front.close()
+
     say = lambda line: log(f"[{address}] {line}")  # noqa: E731
     try:
-        session = serving.ask(address, discovery_port(rpc_port), entry["id"], args.ctx, say)
+        try:
+            session = serving.ask(address, discovery_port(rpc_port), entry["id"], ctx, say)
+        except OSError as e:
+            # planned here from the catalog's description: the other PC, planning from the file, may find
+            # that the longer context puts a layer on its CPU, and then runs it with the usual one
+            if ctx <= args.ctx or "does not fit" not in str(e):
+                raise
+            log(f"note: the other PC cannot hold {ctx} tokens of context on its cards alone; asking for {args.ctx}")
+            ctx = args.ctx
+            if getattr(front, "handoff", None) is not None:
+                front.handoff.fallback_context = ctx
+            session = serving.ask(address, discovery_port(rpc_port), entry["id"], ctx, say)
     except KeyboardInterrupt:
-        relay.close()
+        give_up()
         log("\nstopped")
         return 130
     except OSError as e:
-        relay.close()
+        give_up()
         if args.run == "there":
             log(f"error: the other PC did not start it ({e})")
             return 1
@@ -572,6 +617,9 @@ def _start_there(args: argparse.Namespace, entry: dict, devices, host, log) -> i
             monitor.mark_ready(monitor.read_metrics(shown, args.port), run_path)
         except OSError as e:
             log(f"note: monitor cannot see this model ({e})")
+        if front is not None:
+            log(f"note: long chats are carried on: past {handoff.Sizes.for_context(ctx).trigger_tokens} tokens "
+                "the older part is summarized into a handoff memo (--no-handoff turns it off)")
         log(f"ready: http://{shown}:{args.port}/v1 (the model runs on the PC at {address}; chat at "
             f"http://{shown}:{args.port}/, Ctrl+C stops it there)")
         if args.open:
@@ -586,13 +634,18 @@ def _start_there(args: argparse.Namespace, entry: dict, devices, host, log) -> i
     finally:
         if run_path is not None:
             monitor.clear_run(run_path)
-        relay.close()
+        give_up()
         session.close()
 
 
 def _up(args: argparse.Namespace) -> int:
     """detect -> recommend -> pull -> setup -> plan on the real file -> llama-server."""
     log = lambda s: print(s, file=sys.stderr, flush=True)  # noqa: E731
+    # No --ctx: the model is picked (and started on another PC) for AUTO_CONTEXT_BASE tokens, and then
+    # gets the longest context its plan here allows at about the same speed (auto_context).
+    auto_ctx = args.ctx is None
+    if auto_ctx:
+        args.ctx = AUTO_CONTEXT_BASE
     if getattr(args, "mode", "ensemble") == "conductor":
         return _up_conductor(args, log)
     # GPUEnsemble's own engine instead of llama-server: asked for (own), or used when it can run this
@@ -632,7 +685,7 @@ def _up(args: argparse.Namespace) -> int:
             # the own engine always runs on this PC (it may use a card on another PC as one of its devices)
             if auto and own and "gpt-oss" not in str(entry.get("id", "")).lower():
                 own = False  # (the engine runs gpt-oss only; said below when a file was named instead)
-            code = None if own else _start_there(args, entry, devices, host, log)
+            code = None if own else _start_there(args, entry, devices, host, log, auto_ctx)
             if code is not None:
                 return code
             path = find_local(entry, args.dir)
@@ -649,7 +702,16 @@ def _up(args: argparse.Namespace) -> int:
                              + os.path.join(home_dir(), "engine"))
         log(f"model: {path}")
         model = _load_model(path)
-        plan = make_plan(model, devices, host, context=args.ctx, kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
+        if auto_ctx:
+            # (llama.cpp's plan, also when the own engine is to run the model: llama.cpp takes over when it cannot)
+            plan = auto_context(model, devices, host, kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
+            args.ctx = plan.context
+        else:
+            if model.max_context and args.ctx > model.max_context:
+                log(f"note: context {args.ctx} is longer than {model.max_context}, the longest this model was trained "
+                    f"for; using {model.max_context}")
+                args.ctx = model.max_context
+            plan = make_plan(model, devices, host, context=args.ctx, kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
         # The card with the display is set to work now and then while tokens are generated, when the CPU
         # computes part of the model (cardkick). That takes some of the card's memory: plan again without it.
         kick_mode = ("off" if own or args.no_hold_clocks or getattr(args, "no_kick_clocks", False)
@@ -680,7 +742,12 @@ def _up(args: argparse.Namespace) -> int:
                     log("note: the own engine leaves the cards on other PCs unused: this gpue-server "
                         + ("did not say what it can do (--features)" if features is None
                            else "was built without GGML_RPC"))
-                placement = engine_placement(model, mine, args.ctx, ram_bytes=host.ram_bytes or None)
+                if auto_ctx:
+                    # the own engine's longest context with the same placement as AUTO_CONTEXT_BASE tokens
+                    placement = engine_auto_context(model, mine, ram_bytes=host.ram_bytes or None)
+                    args.ctx = placement.context
+                else:
+                    placement = engine_placement(model, mine, args.ctx, ram_bytes=host.ram_bytes or None)
                 command = engine_command(model, mine, args.ctx, threads=host.threads, placement=placement,
                                          gen_threads=None if getattr(args, "threads", None) else host.package_cores)
                 command.notes = []  # format_placement shows them
@@ -691,6 +758,10 @@ def _up(args: argparse.Namespace) -> int:
                     raise
                 log(f"note: llama.cpp runs this model, not GPUEnsemble's own engine: {e}")
                 own, placement = False, None
+                args.ctx = plan.context
+        if auto_ctx:
+            log(f"context: {args.ctx} tokens, the longest this PC holds at about the same speed as {AUTO_CONTEXT_BASE} "
+                f"(the model's own limit: {model.max_context or 'not known'}; --ctx N chooses)")
         if not own:
             if exe is None:
                 inst = installed() or setup(log=log)
@@ -719,7 +790,20 @@ def _up(args: argparse.Namespace) -> int:
         except (GGUFError, OSError, ValueError) as e:
             log(f"remote: could not ask the other PCs to download their weights ({e}); this PC sends them")
     name = entry["id"] if entry else os.path.splitext(os.path.basename(path))[0]
-    extra = ["--host", args.host, "--port", str(args.port), "-a", name]
+    # Long chats: a proxy on the user's port summarizes the older part of a chat that nears the end of the
+    # context (handoff), and llama-server listens on 127.0.0.1 behind it. gpue-server cannot count tokens for it.
+    front = None
+    server_host, server_port = args.host, args.port
+    if not own and not getattr(args, "no_handoff", False):
+        server_host, server_port = "127.0.0.1", handoff.free_port()
+        try:
+            front = handoff.start_front((args.host, args.port), server_port, args.ctx, home_dir(), log)
+        except OSError as e:
+            log(f"error: this PC cannot listen on {args.host}:{args.port} ({e}); choose another --port")
+            return 1
+        log(f"note: long chats are carried on: past {handoff.Sizes.for_context(args.ctx).trigger_tokens} tokens "
+            "the older part is summarized into a handoff memo (--no-handoff turns it off)")
+    extra = ["--host", server_host, "--port", str(server_port), "-a", name]
     if own:
         pass  # gpue-server keeps one conversation on the cards and nothing in RAM; its counters are always on
     elif any(not is_loopback(server) for server in command.rpc_servers) and not {"--cache-ram", "-cram"} & set(args.extra):
@@ -765,12 +849,15 @@ def _up(args: argparse.Namespace) -> int:
 
     def on_ready(host: str, port: int) -> None:
         was_ready.append(True)
+        server = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+        if front is not None:
+            host, port = args.host, args.port  # where the user's chat page and API are
         shown = "127.0.0.1" if host in ("0.0.0.0", "::") else host
         if run_path is not None:
             # The warm-up's requests are not answers: `monitor` counts the speed from here.
-            monitor.mark_ready(monitor.read_metrics(shown, port), run_path)
+            monitor.mark_ready(monitor.read_metrics(server, server_port if front is not None else port), run_path)
         if hold is not None and kick_cards:
-            kicks.extend(cardkick.start_for(hold.held, os.path.dirname(exe), f"http://{shown}:{port}", log,
+            kicks.extend(cardkick.start_for(hold.held, os.path.dirname(exe), f"http://{server}:{server_port}", log,
                                             displays=lambda: kick_cards))
         if args.open and not own:
             url = f"http://{shown}:{port}/"
@@ -778,8 +865,11 @@ def _up(args: argparse.Namespace) -> int:
             webbrowser.open(url)
     try:
         code = run(exe, command, path, extra, warmup=not args.no_warmup, on_ready=on_ready,
-                   ready_timeout=READY_TIMEOUT + remote_load_seconds(plan, devices))
+                   ready_timeout=READY_TIMEOUT + remote_load_seconds(plan, devices),
+                   **({"public": (args.host, args.port)} if front is not None else {}))
     finally:
+        if front is not None:
+            front.close()
         if run_path is not None:
             monitor.clear_run(run_path)
         cardkick.stop(kicks)
@@ -793,6 +883,8 @@ def _up(args: argparse.Namespace) -> int:
         # cannot read): the model still starts, with llama.cpp.
         log(f"note: GPUEnsemble's own engine did not start (exit code {code}); starting the model with llama.cpp")
         args.engine = "llama.cpp"
+        if auto_ctx:
+            args.ctx = None  # llama.cpp's plan picks the context again
         return _up(args)
     return code
 
@@ -903,29 +995,47 @@ def _has_profile(entry: dict) -> bool:
 
 def _picture_commands(seats, devices, args: argparse.Namespace, log) -> dict[str, list[str]]:
     """The sd-server command of each picture and video member: its files (downloaded after a yes),
-    sd-server (installed when missing) and the name sd-server gives its card. A model larger than its
-    card (or one that asks for it) keeps its weights in RAM and moves them in turns (--offload-to-cpu)."""
+    sd-server (installed when missing) and the name sd-server gives its card. Where the weights go is
+    sd-server's own --auto-fit (card, then RAM, then disk, by what is free)."""
     painters = [s for s in seats if s.member.is_media]
     if not painters:
         return {}
-    inst = imagegen.installed() or imagegen.setup(log=log)
+    inst = None
     out = {}
     for s in painters:
         model = imagegen.find_model(s.member.model, "video" if s.member.is_video else "image")
+        comfy = imagegen.engine_of(model) == comfyvideo.ENGINE
+        if comfy:  # refused before any download when this card or PC cannot run it
+            from .llamabin import _platform, nvidia_driver
+
+            comfyvideo.check(s.device.name, _platform(), nvidia_driver(), comfyvideo.gpus())
+            comfyvideo.cuda_index(s.device.llama_device)
         files = imagegen.find_files(model, args.dir)
         if files is None:
-            if not _confirm(f"download {model['name']} ({imagegen.download_gib(model):.1f} GiB) from Hugging Face?",
-                            args.yes):
+            extra = (f" and set up a ComfyUI of its own (about {comfyvideo.ENV_GIB:.0f} GiB)"
+                     if comfy and comfyvideo.installed() is None else "")
+            if not _confirm(f"download {model['name']} ({imagegen.download_gib(model):.1f} GiB) from Hugging Face"
+                            f"{extra}?", args.yes):
                 raise ValueError(f"{model['name']} is not downloaded; nothing was downloaded")
             files = imagegen.pull(model, base=args.dir)
+        elif comfy and comfyvideo.installed() is None:
+            if not _confirm(f"set up a ComfyUI of its own for {model['name']} (about {comfyvideo.ENV_GIB:.0f} GiB)?",
+                            args.yes):
+                raise ValueError(f"{model['name']} needs its ComfyUI; nothing was installed")
+        if comfy:
+            comfy_inst = comfyvideo.setup(files, s.device.name, log=log)
+            out[s.member.name] = comfyvideo.command(comfy_inst, s.member.port, comfyvideo.cuda_index(s.device.llama_device))
+            continue
+        inst = inst or imagegen.installed() or imagegen.setup(log=log)
         # two cards of the same name: the n-th of them here is taken as sd-server's n-th
         same = [d for d in devices if not d.is_remote and d.name == s.device.name]
         ordinal = same.index(s.device) if s.device in same else 0
         device = imagegen.device_for(s.device.name, ordinal, inst.devices) if inst.backend != "cpu" else None
-        offload = s.device.usable_bytes < model.get("vram_gib", 0) * 2**30
-        if offload:
-            log(f"{s.member.name}: {model['name']} is larger than {s.device.name}; its weights wait in RAM")
-        out[s.member.name] = imagegen.command(inst.server, files, s.member.port, device, offload)
+        need = model.get("vram_gib", 0) * 2**30
+        if s.device.usable_bytes < need:
+            log(f"{s.member.name}: {model['name']} wants about {model['vram_gib']:.0f} GiB and {s.device.name} has "
+                f"{s.device.usable_bytes / 2**30:.1f}; sd-server keeps the rest in RAM or reads it from disk (slower)")
+        out[s.member.name] = imagegen.command(inst.server, files, s.member.port, device)
     return out
 
 
@@ -1073,7 +1183,7 @@ def _up_conductor(args: argparse.Namespace, log) -> int:
                 continue
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{m.port}"
-                                            + (imagegen.HEALTH if m.is_media else "/health"), timeout=2) as r:
+                                            + (imagegen.health(m.model) if m.is_media else "/health"), timeout=2) as r:
                     if r.status == 200:
                         up_now.add(m.name)
                         continue
@@ -1085,7 +1195,12 @@ def _up_conductor(args: argparse.Namespace, log) -> int:
     # pictures the team makes are also kept on disk
     orchestra = conductor.Orchestra(team, media=conductor.Media(os.path.join(home_dir(), "pictures")))
     try:
-        gateway = conductor.make_gateway(orchestra, args.host, args.port, ready, log=shared.say)
+        talk = None
+        if not getattr(args, "no_handoff", False):
+            # long chats are carried on with the conductor's own model writing the memo
+            talk = handoff.Handoff(handoff.Backend("127.0.0.1", team.conductor.port),
+                                   handoff.Store(handoff.memo_folder(home_dir())), args.ctx, shared.say)
+        gateway = conductor.make_gateway(orchestra, args.host, args.port, ready, log=shared.say, handoff=talk)
     except OSError as e:
         stop.set()
         log(f"error: port {args.port}: {e}")
@@ -1397,7 +1512,9 @@ def main(argv: list[str] | None = None) -> int:
     p_up = sub.add_parser("up", help="pick, download and start the best model for this PC")
     p_up.add_argument("--model", help="catalog id or a .gguf file (default: the recommended model)")
     p_up.add_argument("--rig", help="rig description JSON (default: detect this PC)")
-    p_up.add_argument("--ctx", type=int, default=8192, help="context length in tokens (default 8192)")
+    p_up.add_argument("--ctx", type=int, default=None,
+                      help="context length in tokens (default auto: the longest this PC holds at about the speed of "
+                           f"{AUTO_CONTEXT_BASE}, up to the model's own limit)")
     p_up.add_argument("--min-speed", type=float, default=MIN_SPEED,
                       help=f"tokens/s the recommended model must reach (default {MIN_SPEED:g})")
     p_up.add_argument("--kv", choices=["auto", "f16", "q8_0", "q4_0"], default="auto")
@@ -1423,6 +1540,9 @@ def main(argv: list[str] | None = None) -> int:
     p_up.add_argument("--port", type=int, default=8080)
     p_up.add_argument("--yes", "-y", action="store_true", help="download without asking")
     p_up.add_argument("--open", action="store_true", help="open the chat page in the browser when ready")
+    p_up.add_argument("--no-handoff", action="store_true",
+                      help="send long chats to the model as they are: by default, a chat that nears the end of the "
+                           "context has its older part summarized into a handoff memo, and goes on")
     p_up.add_argument("--weights", choices=["auto", "send", "fetch"], default="auto",
                       help="how a PC that lends GPUs gets its share of the weights the first time: send them from "
                            "this PC, or let it fetch them from Hugging Face itself (default auto: fetch when that "
@@ -1480,7 +1600,7 @@ def main(argv: list[str] | None = None) -> int:
                                 "card of its own, by default this PC's smallest; models: "
                                 + ", ".join(m["id"] for m in imagegen.IMAGE_MODELS))
             p.add_argument("--video", metavar="MODEL[@GPU]", default=None,
-                           help="with conductor mode and no --team: add a video member (stable-diffusion.cpp) on a "
+                           help="with conductor mode and no --team: add a video member (stable-diffusion.cpp; ComfyUI for minimax-h3) on a "
                                 "card of its own, by default this PC's largest; models: "
                                 + ", ".join(m["id"] for m in imagegen.VIDEO_MODELS if m.get("available", True)))
         concerto = [p_team]

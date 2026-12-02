@@ -339,6 +339,12 @@ class ServerLifecycleTest(unittest.TestCase):
             self.assertIn("server starting on a line written in two pieces", out.getvalue())
             self.assertIn(f"ready: http://127.0.0.1:{port}/v1", out.getvalue())
             self.assertNotIn("server starting", err.getvalue())
+            # Behind the handoff proxy, the ready line names where users reach it (the app reads it).
+            out, stop = io.StringIO(), threading.Event()
+            with contextlib.redirect_stderr(io.StringIO()):
+                run(exe, LlamaCommand(args=[], env={}), "m.gguf", ["--port", str(port)], public=("0.0.0.0", 9000),
+                    on_ready=lambda h, p: threading.Timer(0.1, stop.set).start(), log=LineLog(out), stop=stop)
+            self.assertIn("ready: http://127.0.0.1:9000/v1", out.getvalue())
             self.assertNotIn("ready:", err.getvalue())
             with self.assertRaises(OSError):  # the server is gone
                 socket.create_connection(("127.0.0.1", port), timeout=2).close()

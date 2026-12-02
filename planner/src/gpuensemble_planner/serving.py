@@ -186,6 +186,7 @@ class Serving:
         self.out = out
         self.free_port = free_port or _free_port
         self.busy = threading.Lock()
+        self.wait_busy = 3.0  # seconds a request waits for the run before it to end
         self.running = ""  # "MODEL for the PC at ADDRESS", while one runs
         self.stop = threading.Event()  # the worker is closing
 
@@ -197,7 +198,9 @@ class Serving:
             say({"error": str(e)})
             return
         see = request.get("see") is True
-        if not self.busy.acquire(blocking=False):
+        # A run that was just closed takes a moment to take its gate away; a request in that moment
+        # waits for it rather than being refused (seen when one main PC restarts the same member).
+        if not self.busy.acquire(timeout=self.wait_busy):
             say({"error": f"this PC is already running {self.running}"})
             return
         try:

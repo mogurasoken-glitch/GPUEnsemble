@@ -130,7 +130,12 @@ namespace GPUEnsembleApp
             }
             if (!string.IsNullOrEmpty(ModelId)) { yield return "--model"; yield return ModelId!; }
             if (boostAsked) yield return "--boost";
+            if (contextAsked != null) { yield return "--ctx"; yield return contextAsked.Value.ToString(); }
         }
+
+        int? contextAsked;
+        /// <summary>The context length this run started with (from its command line), else null.</summary>
+        public int? Context { get; private set; }
 
         bool boostAsked;
         /// <summary>This run is conductor mode (<see cref="Settings.Conductor"/> when it started).</summary>
@@ -146,6 +151,8 @@ namespace GPUEnsembleApp
         {
             Conductor = Settings.Conductor;
             boostAsked = Settings.Boost && !Conductor;
+            contextAsked = Conductor ? null : Settings.Context;
+            Context = null;
             Boosted = false;
             BoostNote = "";
         }
@@ -154,6 +161,8 @@ namespace GPUEnsembleApp
         {
             if (line.StartsWith("boost: on", StringComparison.Ordinal)) { Boosted = true; Raise(); return; }
             if (line.StartsWith("note: --boost: ", StringComparison.Ordinal)) { BoostNote = line.Substring(15); Raise(); return; }
+            var ctx = Lines.Context(line);
+            if (ctx != null) { Context = ctx; Raise(); }
             var name = Lines.Starting(line);
             if (name != null) { RunningModel = name; State = RunState.Starting; Raise(); return; }
             var url = Lines.Ready(line);
