@@ -45,6 +45,18 @@ NO_RING_WORK_BYTES = int(1.3 * GIB)
 # The engine's measurements ran with 16 threads on a PC with 16 cores (32 with hyper-threading). One
 # run with 32 generated at 6.6-6.7 tokens/s where runs with 16 gave 6.4-8.1: not compared properly yet.
 MAX_THREADS = 16
+# The architectures (GGUF general.architecture) gpue-server reads, each with the word a build says among
+# its --features when it reads it (None: every build): gpt-oss, Qwen3 with experts or without, and
+# Qwen3.5's (Qwen3.5, 3.6 and 3.8, without experts or with; most of its layers keep a state instead of
+# keys and values). CHECKED are the ones measured on real cards against llama.cpp: ``up --engine auto`` and the
+# app take the own engine for these only; ``--engine own`` runs the others too. qwen35: the real Qwen3.5-9B
+# gave llama.cpp's answers and 110 % of its speed on the development PC (experiment 74).
+# Qwen3.8 27B with a card of another PC answered long before llama.cpp did (experiment 76). qwen3: the real
+# Qwen3-8B gave llama.cpp's answers at llama.cpp's speed there, so nothing is gained by taking it yet.
+ARCHITECTURES = {"gpt-oss": None, "qwen3moe": "qwen3", "qwen3": "qwen3", "qwen35": "qwen35", "qwen35moe": "qwen35"}
+CHECKED_ARCHITECTURES = frozenset({"gpt-oss", "qwen35"})
+# the types with recurrent layers (a state instead of keys and values)
+RECURRENT_ARCHITECTURES = frozenset({"qwen35", "qwen35moe"})
 
 
 def has_avx2(platform: str | None = None) -> bool:
@@ -61,6 +73,23 @@ def has_avx2(platform: str | None = None) -> bool:
             return " avx2" in f.read()
     except (OSError, AttributeError):
         return True
+
+
+def runs(architecture: str) -> bool:
+    """Whether ``up --engine auto`` and the app take the own engine for a model of this type (GGUF
+    general.architecture): the types checked on real cards."""
+    return architecture in CHECKED_ARCHITECTURES
+
+
+def fits(model: ModelProfile, devices: list[Device], context: int, ram_bytes: int | None = None) -> bool:
+    """Whether the own engine has a placement for this model on these cards (``up --engine auto`` leaves
+    the model to llama.cpp when it has none, for example when a model without experts does not fit on
+    the cards alone)."""
+    try:
+        engine_placement(model, devices, context, ram_bytes=ram_bytes)
+    except PlanError:
+        return False
+    return True
 
 
 def find_engine(home: str, executable: str | None = None, avx2: bool | None = None) -> str | None:
@@ -158,7 +187,7 @@ def _ranges(layers: list[int]) -> str:
 def _kv_bytes(model: ModelProfile, layer: int, context: int) -> int:
     lp = model.layers[layer]
     tokens = min(context, lp.kv_window) if lp.kv_window else context
-    return lp.kv_bytes_per_token * tokens
+    return lp.kv_bytes_per_token * tokens + lp.state_bytes  # (the state of a recurrent layer: of a fixed size)
 
 
 @dataclass
@@ -191,6 +220,7 @@ class Placement:
     notes: list[str] = field(default_factory=list)
     n_remote: int = 0  # the first cards of ``cards`` are on other PCs and hold runs of whole layers
     ring_slots: int = RING_SLOTS  # slots a card keeps for experts streamed from RAM while a prompt runs
+    alternate: bool = True  # this PC's cards take the layers in turn; else each a run of them (no experts, or states)
 
 
 def engine_placement(model: ModelProfile, devices: list[Device], context: int,
@@ -205,6 +235,8 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
     runs. Left out, the cards keep ``RING_SLOTS``, and none when the PC's RAM is too small for the experts
     that then stay in it. Raises ``PlanError`` when the engine cannot run it.
     """
+    if ring_slots is None and not model.is_moe:
+        ring_slots = 0  # nothing to stream: a model without experts is on the cards whole
     if ring_slots is None:
         # Without the slot a card holds one more layer of experts, so fewer stay in RAM. Measured on the
         # development PC alone (two 8 GB cards, 64 GB of RAM, experiment 72): with the slot 33 layers of
@@ -224,8 +256,8 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
             return engine_placement(model, devices, context, ram_bytes, True, ring_slots)
         except PlanError:
             return engine_placement(model, devices, context, ram_bytes, False, ring_slots)
-    if model.architecture != "gpt-oss" or not model.is_moe:
-        raise PlanError(f"the own engine runs gpt-oss models only (this one is {model.architecture})")
+    if model.architecture not in ARCHITECTURES:
+        raise PlanError(f"the own engine runs gpt-oss, Qwen3 and Qwen3.5 models only (this one is {model.architecture})")
     local = [d for d in devices if not d.is_remote and (d.llama_device or "").startswith("CUDA")]
     if not local:
         raise PlanError("the own engine needs an NVIDIA card in this PC")
@@ -236,12 +268,15 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
     # 10.9-11.2 tokens/s against 9.7, and 19.7 GiB of RAM free against 0.8.
     remote: list[Device] = []
     for d in devices:
-        if d.is_remote and all(d.rpc != r.rpc for r in remote):
+        # (that server's first card: the engine reaches no other, so none when the user left it out)
+        if d.is_remote and d.rpc_slot in (None, 0) and all(d.rpc != r.rpc for r in remote):
             remote.append(d)
     # the smallest local card first: the layers go to the cards in turn, and the last layer and the output
     # (the larger share) then land on the largest card
     local.sort(key=lambda d: d.usable_bytes)
     n = model.n_layers
+    while n > 1 and not (model.layers[n - 1].dense_bytes or model.layers[n - 1].expert_bytes):
+        n -= 1  # blocks at the end that only predict tokens further ahead: the engine does not load them either
     slot = max(lp.expert_bytes for lp in model.layers)
 
     host_experts = set(range(n))
@@ -269,9 +304,52 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
     n_remote = len(shares)
 
     on_card: list[list[int]] = [[] for _ in local]
-    for k, il in enumerate(range(at, n)):
-        on_card[k % len(local)].append(il)
-    last = (n - at - 1) % len(local)
+    # A model with experts whose layers keep a state (Qwen3.5's with experts) generates on every card, since
+    # the engine does not gather it, so the cards taking turns only costs it. Measured on the development
+    # PC with Qwen3.6-35B-A3B (40 layers, two 8 GB cards, the same number of expert layers on each card,
+    # experiment 80): in turn 24.7-24.8 tokens/s generated and 64-65 for a 512 token prompt, in two runs
+    # 29.0 and 86. So: a run for each card, of as many layers as it would take in turn.
+    stateful = any(lp.state_bytes for lp in model.layers)
+    alternate = model.is_moe and not stateful
+    if alternate:
+        for k, il in enumerate(range(at, n)):
+            on_card[k % len(local)].append(il)
+        last = (n - at - 1) % len(local)
+    elif model.is_moe:
+        il = at
+        for i in range(len(local)):
+            count = (n - at + len(local) - 1 - i) // len(local) if i < len(local) - 1 else n - il
+            on_card[i] = list(range(il, il + count))
+            il += count
+        local = [dev for i, dev in enumerate(local) if on_card[i]]
+        on_card = [layers for layers in on_card if layers]
+        last = len(local) - 1
+    else:
+        # A model without experts has nothing to stream, so nothing is gained by the cards taking turns,
+        # and every change of card costs a generated token a copy and a wait. Measured on the development
+        # PC with Qwen3.5-9B (32 layers on two 8 GB cards in turn, experiment 74): 26.3 tokens/s against
+        # llama.cpp's 58.9, which puts the layers on the cards in runs. So: all on the largest card when
+        # it holds them, else a run for each card, the smallest first.
+        def needs(first: int) -> int:
+            return (sum(model.layers[il].dense_bytes + _kv_bytes(model, il, context) for il in range(first, n))
+                    + model.head_bytes + NO_RING_WORK_BYTES)
+        if needs(at) <= local[-1].usable_bytes:
+            local = [local[-1]]
+            on_card = [list(range(at, n))]
+        else:
+            il = at
+            for i, dev in enumerate(local):
+                room = dev.usable_bytes - NO_RING_WORK_BYTES
+                while il < n:  # (the last card takes what is left; whether it holds it is checked below)
+                    need = model.layers[il].dense_bytes + _kv_bytes(model, il, context)
+                    if i < len(local) - 1 and need > room:
+                        break
+                    room -= need
+                    on_card[i].append(il)
+                    il += 1
+            local = [dev for i, dev in enumerate(local) if on_card[i]]
+            on_card = [layers for layers in on_card if layers]
+        last = len(local) - 1
     left: list[int] = []  # per local card: bytes free after everything below
     for i, dev in enumerate(local):
         weights = sum(model.layers[il].dense_bytes for il in on_card[i]) + (model.head_bytes if i == last else 0)
@@ -307,7 +385,9 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
     # The same small kernel therefore runs for the first two seconds of every answer (the engine sees
     # to that itself when GPUE_AWAKE asks for a backend of its own).
     gather = None
-    if len(cards) > 1:
+    # (without experts no layer waits on the RAM: nothing to gather; and the engine does not gather a model
+    # whose layers keep a state, Qwen3.5's)
+    if len(cards) > 1 and model.is_moe and not any(lp.state_bytes for lp in model.layers):
         twins = sum(model.layers[il].dense_bytes + _kv_bytes(model, il, context)
                     for il in sorted(host_experts) if il not in on_card[last])
         # (``make_room``: the last card gives its experts back to RAM, the first layer's first, until the
@@ -337,11 +417,12 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
     notes = []
     if gather is not None:
         notes.append(f"generated tokens compute their attention on {shares[gather].device}")
-    if not ring_slots:
+    if not ring_slots and model.is_moe:
         notes.append("RAM is too small for the usual placement: the cards hold more experts and long prompts "
                      "take longer")
     notes.append("the model is read into RAM; loading takes several minutes")
-    return Placement(model.name, context, shares, sorted(host_experts), in_ram, gather, notes, n_remote, ring_slots)
+    return Placement(model.name, context, shares, sorted(host_experts), in_ram, gather, notes, n_remote, ring_slots,
+                     alternate)
 
 
 def auto_context(model: ModelProfile, devices: list[Device], ram_bytes: int | None = None,
@@ -393,9 +474,9 @@ def engine_command(model: ModelProfile, devices: list[Device], context: int, thr
     counts = [len(share.layers) for share in p.cards]
     n_local = len(p.cards) - p.n_remote
     n_placed = sum(counts) - sum(counts[:p.n_remote])
-    counts[p.n_remote + (n_placed - 1) % n_local] += 1
-    args = ["--devices", ",".join(share.llama_device for share in p.cards), "--layers", ",".join(str(c) for c in counts),
-            "--alternate"] + (["--block-first", str(p.n_remote)] if p.n_remote else []) + [
+    counts[p.n_remote + (n_placed - 1) % n_local if p.alternate else len(counts) - 1] += 1
+    args = ["--devices", ",".join(share.llama_device for share in p.cards), "--layers", ",".join(str(c) for c in counts)] + (
+            ["--alternate"] + (["--block-first", str(p.n_remote)] if p.n_remote else []) if p.alternate else []) + [
             "--ring", str(p.ring_slots), "--ram", "--flash",
             "--min-batch", str(MIN_BATCH), "--chunk", str(CHUNK), "-c", str(context)]
     if not p.ring_slots:
@@ -423,6 +504,12 @@ def engine_command(model: ModelProfile, devices: list[Device], context: int, thr
         "GPUE_AWAKE": f"0,512,{p.gather if p.gather is not None else len(p.cards) - 1}"
                       + (",0,1" if len(p.cards) > 1 else ""),
     }
+    if model.architecture in RECURRENT_ARCHITECTURES and len(p.cards) == 1:
+        # With one card the kernel shares the stream the engine works on, and the copies of the recurrent
+        # states (a graph CUDA records) are made without holding the card: gpue-server with Qwen3.5-9B on one
+        # card ended in the warm-up on "operation not permitted when stream is capturing". Without the kernel
+        # it ran at 60.0 tokens/s, the E5, 2026-12-04 (the engine fix, holding the card for the copies, waits for a new build).
+        del env["GPUE_AWAKE"]
     if p.ring_slots:
         # While tokens are generated, each local card computes the experts of the layer its ring slot
         # still holds from the prompt (measured with a third card on another PC: 12.3-12.7 -> 13.2-13.5

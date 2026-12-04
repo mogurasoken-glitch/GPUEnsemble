@@ -36,13 +36,23 @@ struct graph_inputs {
     ggml_tensor * mask_full = nullptr;  // F32 [n_keys, n_tokens]: 0 where a token may look, -inf elsewhere
     ggml_tensor * mask_swa  = nullptr;  // the same for sliding-window layers
     ggml_tensor * act       = nullptr;  // F32 [n_embd, n_tokens]: what the stage before computed
+    ggml_tensor * ple_rows  = nullptr;  // I32 [ple_heads * n_tokens]: the rows of the n-gram table each token reads
+    // for the layers whose attention picks blocks (see qsa_mask): which blocks each token may pick from
+    // (F32 [n_blocks, n_tokens], 0 or -inf), the tokens after its last whole block (F32 [n_keys, n_tokens],
+    // 1 or 0) and the blocks' positions (I32 [n_blocks * n_pos])
+    ggml_tensor * qsa_blocks = nullptr, * qsa_tail = nullptr, * qsa_pos = nullptr;
+    std::vector<ggml_tensor *> zeros;   // states of recurrent layers when nothing is kept (the reference path): to be zeroed
 };
 
 // The keys and values of the tokens read so far (null for the reference path, which has none).
 struct kv_view {
     const std::vector<ggml_tensor *> * k = nullptr;  // per layer, [n_rot * n_head_kv, n_ctx rounded up]
     const std::vector<ggml_tensor *> * v = nullptr;
+    const std::vector<ggml_tensor *> * x = nullptr;  // the indexer's keys of the layers whose attention picks blocks
     int64_t n_past = 0;
+    // every token read so far and the run's own, from position 0 (null: the run's tokens start at 0);
+    // read by a model that hashes token n-grams
+    const std::vector<int32_t> * seen = nullptr;
     bool    flash  = false;  // flash attention (no n_keys x n_tokens matrix), as llama.cpp's -fa 1
     // masks for this chunk that already sit on the device (null: the run sends its own); 32-bit, or
     // 16-bit as flash attention reads them
@@ -75,17 +85,23 @@ int64_t pad_keys(int64_t n) {
 }
 
 // The keys a run of n_tokens attends over (without a cache: its own tokens).
-int64_t keys_of(const kv_view & kv, int64_t n_tokens) {
+// (A recurrent layer's entries of k and v are its states, not keys and values: see alloc_kv.)
+int64_t cache_rows_of(const hparams & hp, const std::vector<ggml_tensor *> & k) {
+    for (size_t il = 0; il < k.size(); il++) {
+        if (k[il] != nullptr && !hp.recr((int) il)) {
+            return k[il]->ne[1];
+        }
+    }
+    return 0;
+}
+
+int64_t keys_of(const hparams & hp, const kv_view & kv, int64_t n_tokens) {
     const int64_t used = kv.n_past + n_tokens;
     if (kv.k == nullptr) {
         return used;
     }
-    for (const ggml_tensor * t : *kv.k) {
-        if (t != nullptr) {
-            return std::max(used, std::min<int64_t>(t->ne[1], pad_keys(used)));
-        }
-    }
-    return used;
+    const int64_t rows = cache_rows_of(hp, *kv.k);
+    return rows > 0 ? std::max(used, std::min<int64_t>(rows, pad_keys(used))) : used;
 }
 
 // Writes the new tokens' rows after the n_past rows already there and returns the first n_keys rows
@@ -117,8 +133,137 @@ ggml_tensor * linear(ggml_context * ctx, ggml_tensor * w, ggml_tensor * b, ggml_
 }
 
 ggml_tensor * rope(ggml_context * ctx, const hparams & hp, ggml_tensor * cur, ggml_tensor * pos) {
-    return ggml_rope_ext(ctx, cur, pos, nullptr, hp.n_rot, GGML_ROPE_TYPE_NEOX, hp.n_ctx_orig_yarn,
+    if (hp.n_pos == 4) {
+        // Qwen3.5: interleaved sections, four position numbers per token (see positions)
+        int sections[GGML_MROPE_SECTIONS] = {hp.rope_sections[0], hp.rope_sections[1], hp.rope_sections[2], hp.rope_sections[3]};
+        return ggml_rope_multi(ctx, cur, pos, nullptr, hp.n_rope, sections, GGML_ROPE_TYPE_IMROPE, hp.n_ctx_orig_yarn,
+                hp.rope_freq_base, hp.rope_freq_scale, hp.yarn_ext_factor, hp.yarn_attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+    }
+    return ggml_rope_ext(ctx, cur, pos, nullptr, hp.n_rope, GGML_ROPE_TYPE_NEOX, hp.n_ctx_orig_yarn,
             hp.rope_freq_base, hp.rope_freq_scale, hp.yarn_ext_factor, hp.yarn_attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+}
+
+// The position numbers of n tokens from n_past on, as the graph's position tensor takes them: one per
+// token, or four (Qwen3.5: a text token's are p, p, p, 0, each kind together, as llama.cpp's batch gives them).
+std::vector<int32_t> positions(const hparams & hp, int64_t n_past, int64_t n) {
+    std::vector<int32_t> pos((size_t) (n * hp.n_pos), 0);
+    for (int64_t s = 0; s < std::min<int64_t>(hp.n_pos, 3); s++) {
+        for (int64_t i = 0; i < n; i++) {
+            pos[s * n + i] = (int32_t) (n_past + i);
+        }
+    }
+    return pos;
+}
+
+// What the layers whose attention picks blocks need from the host for a run of n tokens at n_past over
+// n_keys cache rows (see hparams::qsa_ratio): for each token which blocks are whole at it, its tail, and
+// where each block starts.
+struct qsa_host {
+    std::vector<float>   blocks, tail;
+    std::vector<int32_t> pos;
+};
+
+int64_t qsa_blocks_of(const hparams & hp, int64_t n_keys) {
+    return n_keys / hp.qsa_ratio;
+}
+
+qsa_host qsa_inputs(const hparams & hp, int64_t n_past, int64_t n, int64_t n_keys) {
+    const int64_t ratio = hp.qsa_ratio, n_blocks = qsa_blocks_of(hp, n_keys);
+    const float ninf = -std::numeric_limits<float>::infinity();
+    qsa_host out;
+    out.blocks.assign((size_t) (n_blocks * n), ninf);
+    out.tail.assign((size_t) (n_keys * n), 0.0f);
+    for (int64_t i = 0; i < n; i++) {
+        const int64_t rank = n_past + i;
+        const int64_t whole = std::min(n_blocks, (rank + 1) / ratio);
+        std::fill(out.blocks.begin() + i * n_blocks, out.blocks.begin() + i * n_blocks + whole, 0.0f);
+        for (int64_t k = 0; k < (rank + 1) % ratio; k++) {
+            out.tail[(size_t) (i * n_keys + rank - k)] = 1.0f;
+        }
+    }
+    out.pos.assign((size_t) (n_blocks * hp.n_pos), 0);
+    for (int64_t s = 0; s < hp.n_pos; s++) {
+        for (int64_t b = 0; b < n_blocks; b++) {
+            out.pos[(size_t) (s * n_blocks + b)] = (int32_t) (b * ratio);
+        }
+    }
+    return out;
+}
+
+// The mask of a layer whose attention picks blocks (qwen4exp's QSA), [n_keys, n_tokens] with 0 where a
+// token looks and -inf elsewhere, as llama.cpp's build_qsa_sel gives it for one sequence. `cur` is the
+// layer's input. The indexer's key of each token is written to `cache` (null: the run starts at
+// position 0 and has every token); a block's key is the mean of its tokens' keys, normed and rotated to
+// the block's first position. A block's score for a token is the sum over the indexer's query heads of
+// the positive part of query times key.
+ggml_tensor * qsa_mask(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, const layer & l, ggml_tensor * cur,
+        ggml_tensor * pos, graph_inputs & in, ggml_tensor * cache, int64_t n_past, int64_t n_keys, ggml_tensor * rows) {
+    const int64_t n = cur->ne[1], ratio = hp.qsa_ratio, dim = hp.idx_dim;
+    const int64_t n_blocks = qsa_blocks_of(hp, n_keys);
+    if (in.qsa_blocks == nullptr) {
+        in.qsa_blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, std::max<int64_t>(n_blocks, 1), n);
+        in.qsa_tail   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_keys, n);
+        in.qsa_pos    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, std::max<int64_t>(n_blocks, 1) * hp.n_pos);
+        ggml_set_input(in.qsa_blocks);
+        ggml_set_input(in.qsa_tail);
+        ggml_set_input(in.qsa_pos);
+    }
+    ggml_tensor * k_raw = ggml_mul_mat(ctx, l.idx_k, cur);  // [dim, n]
+    ggml_tensor * all = k_raw;                               // every token's key, [dim, at least n_blocks * ratio]
+    if (cache != nullptr) {
+        if (rows != nullptr) {
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, cache, k_raw, rows));
+        } else {
+            ggml_tensor * dst = ggml_view_1d(ctx, cache, n * dim, n_past * ggml_row_size(cache->type, dim));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, k_raw, dst));
+        }
+        all = cache;
+    } else {
+        ggml_build_forward_expand(gf, k_raw);
+    }
+    if (n_blocks == 0) {
+        return ggml_log(ctx, in.qsa_tail);
+    }
+    const size_t col = ggml_row_size(all->type, dim);
+    ggml_tensor * pooled = nullptr;
+    for (int64_t i = 0; i < ratio; i++) {
+        ggml_tensor * slice = ggml_view_2d(ctx, all, dim, n_blocks, col * ratio, i * col);
+        pooled = pooled ? ggml_add(ctx, pooled, slice) : ggml_cont(ctx, slice);
+    }
+    pooled = rms_norm(ctx, ggml_scale(ctx, pooled, 1.0f / (float) ratio), l.idx_k_norm, hp.norm_rms_eps);
+    pooled = ggml_reshape_2d(ctx, rope(ctx, hp, ggml_reshape_3d(ctx, pooled, dim, 1, n_blocks), in.qsa_pos), dim, n_blocks);
+
+    ggml_tensor * q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.idx_q, cur), dim, hp.idx_heads, n);
+    q = rope(ctx, hp, rms_norm(ctx, q, l.idx_q_norm, hp.norm_rms_eps), pos);
+    q = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));  // [dim, n, heads]
+    ggml_tensor * score = nullptr;
+    for (int64_t h = 0; h < hp.idx_heads; h++) {
+        ggml_tensor * qh = ggml_view_2d(ctx, q, dim, n, q->nb[1], h * q->nb[2]);
+        ggml_tensor * sh = ggml_relu(ctx, ggml_mul_mat(ctx, pooled, qh));  // [n_blocks, n]
+        score = score ? ggml_add(ctx, score, sh) : sh;
+    }
+    score = ggml_add(ctx, ggml_scale(ctx, score, 1.0f / sqrtf((float) dim)), in.qsa_blocks);
+
+    // 1 for the blocks a token may pick from; with more of them than it may pick, 1 for the best ones only
+    ggml_tensor * picked = ggml_step(ctx, ggml_scale_bias(ctx, in.qsa_blocks, 1.0f, 1.0f));
+    const int64_t n_top = hp.qsa_top_k / ratio;
+    if (n_blocks > n_top) {
+        ggml_tensor * top = ggml_top_k(ctx, score, (int) n_top);  // [n_top, n]
+        ggml_tensor * none = ggml_fill(ctx, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_blocks, 1, 1, 1), 0.0f);
+        none = ggml_reshape_3d(ctx, ggml_repeat_4d(ctx, none, n_blocks, n, 1, 1), 1, n_blocks, n);
+        ggml_tensor * ones = ggml_fill(ctx, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_top, 1, 1, 1), 1.0f);
+        ones = ggml_reshape_3d(ctx, ggml_repeat_4d(ctx, ones, n_top, n, 1, 1), 1, n_top, n);
+        ggml_tensor * best = ggml_set_rows(ctx, none, ones, ggml_reshape_3d(ctx, top, n_top, n, 1));
+        picked = ggml_mul(ctx, picked, ggml_reshape_2d(ctx, best, n_blocks, n));
+    }
+    // every token of a picked block, then the tail
+    ggml_tensor * cells = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, picked, 1, n_blocks, n), ratio, n_blocks, n, 1);
+    cells = ggml_reshape_2d(ctx, cells, ratio * n_blocks, n);
+    if (ratio * n_blocks < n_keys) {
+        ggml_tensor * rest = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_keys - ratio * n_blocks, n), 0.0f);
+        cells = ggml_concat(ctx, cells, rest, 0);
+    }
+    return ggml_log(ctx, ggml_add(ctx, cells, in.qsa_tail));
 }
 
 ggml_tensor * attention(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, const layer & l,
@@ -126,9 +271,23 @@ ggml_tensor * attention(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp
         int64_t n_keys, bool flash, ggml_tensor * rows = nullptr) {
     const int64_t n_tokens = cur->ne[1];
 
-    ggml_tensor * q = ggml_reshape_3d(ctx, linear(ctx, l.wq, l.wq_b, cur), hp.n_rot, hp.n_head,    n_tokens);
+    ggml_tensor * q = linear(ctx, l.wq, l.wq_b, cur);
+    ggml_tensor * out_gate = nullptr;
+    if (hp.gated_attn) {
+        // the query matrix gives, for each head, the query and then a gate for the head's output
+        const size_t e = ggml_element_size(q);
+        out_gate = ggml_view_3d(ctx, q, hp.n_rot, hp.n_head, n_tokens, e * hp.n_rot * 2, e * hp.n_rot * 2 * hp.n_head, e * hp.n_rot);
+        out_gate = ggml_cont_2d(ctx, out_gate, (int64_t) hp.n_rot * hp.n_head, n_tokens);
+        q = ggml_view_3d(ctx, q, hp.n_rot, hp.n_head, n_tokens, e * hp.n_rot * 2, e * hp.n_rot * 2 * hp.n_head, 0);
+    } else {
+        q = ggml_reshape_3d(ctx, q, hp.n_rot, hp.n_head, n_tokens);
+    }
     ggml_tensor * k = ggml_reshape_3d(ctx, linear(ctx, l.wk, l.wk_b, cur), hp.n_rot, hp.n_head_kv, n_tokens);
     ggml_tensor * v = ggml_reshape_3d(ctx, linear(ctx, l.wv, l.wv_b, cur), hp.n_rot, hp.n_head_kv, n_tokens);
+    if (l.attn_q_norm != nullptr) {
+        q = rms_norm(ctx, q, l.attn_q_norm, hp.norm_rms_eps);
+        k = rms_norm(ctx, k, l.attn_k_norm, hp.norm_rms_eps);
+    }
     q = rope(ctx, hp, q, pos);
     k = rope(ctx, hp, k, pos);
     ggml_build_forward_expand(gf, q);
@@ -151,10 +310,11 @@ ggml_tensor * attention(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp
         if (v->type != GGML_TYPE_F16) v = ggml_cast(ctx, v, GGML_TYPE_F16);
         cur = ggml_flash_attn_ext(ctx, q, k, v, mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx, mask, GGML_TYPE_F16),
                 1.0f / sqrtf((float) hp.n_rot), 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(cur, l.attn_sinks);
+        if (l.attn_sinks != nullptr) ggml_flash_attn_ext_add_sinks(cur, l.attn_sinks);
         ggml_prec_set_acc(cur, GGML_PREC_F32);
         cur = ggml_reshape_2d(ctx, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
         ggml_build_forward_expand(gf, cur);
+        if (out_gate != nullptr) cur = ggml_mul(ctx, cur, ggml_sigmoid(ctx, out_gate));
         return linear(ctx, l.wo, l.wo_b, cur);
     }
 
@@ -162,27 +322,126 @@ ggml_tensor * attention(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp
     if (v->type != GGML_TYPE_F32) v = ggml_cast(ctx, v, GGML_TYPE_F32);
     ggml_tensor * kq = ggml_mul_mat(ctx, k, q);  // [n_keys, n_tokens (queries), n_head]
     kq = ggml_soft_max_ext(ctx, kq, mask, 1.0f / sqrtf((float) hp.n_rot), 0.0f);
-    ggml_soft_max_add_sinks(kq, l.attn_sinks);
+    if (l.attn_sinks != nullptr) ggml_soft_max_add_sinks(kq, l.attn_sinks);
 
     v = ggml_cont(ctx, ggml_transpose(ctx, v));
     ggml_tensor * kqv = ggml_mul_mat(ctx, v, kq);  // [n_rot, n_tokens, n_head]
     cur = ggml_permute(ctx, kqv, 0, 2, 1, 3);
     cur = ggml_cont_2d(ctx, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
     ggml_build_forward_expand(gf, cur);
+    if (out_gate != nullptr) cur = ggml_mul(ctx, cur, ggml_sigmoid(ctx, out_gate));
 
     return linear(ctx, l.wo, l.wo_b, cur);
 }
 
-// The mixture of experts: the router picks n_expert_used experts for each token, their outputs are
-// weighted by the softmax of the picked router scores and summed.
+// Linear attention (Qwen3.5's gated delta net), as llama.cpp's build_layer_attn_linear builds it for one
+// sequence. In place of keys and values the layer has two states that each run reads and writes:
+// `conv_state`, the last ssm_d_conv - 1 inputs of a short convolution over the tokens, and `net_state`,
+// the delta net's memory. Both must hold what the tokens before this run left (zeros at position 0).
+ggml_tensor * linear_attention(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, const layer & l,
+        ggml_tensor * cur, ggml_tensor * conv_state, ggml_tensor * net_state, bool keep) {
+    const int64_t n = cur->ne[1];
+    const int64_t S = hp.ssm_d_state, Hk = hp.ssm_n_group, Hv = hp.ssm_dt_rank;
+    const int64_t key = S * Hk, value = S * Hv, qkv_dim = 2 * key + value;
+    const int64_t taps = hp.ssm_d_conv;
+
+    ggml_tensor * qkv = nullptr, * z = nullptr;
+    if (l.wqkv_z != nullptr) {
+        ggml_tensor * qkvz = ggml_mul_mat(ctx, l.wqkv_z, cur);  // [qkv_dim + value, n]
+        qkv = ggml_view_3d(ctx, qkvz, qkv_dim, n, 1, qkvz->nb[1], qkvz->nb[1] * n, 0);
+        z   = ggml_view_2d(ctx, qkvz, value, n, qkvz->nb[1], ggml_row_size(qkvz->type, qkv_dim));
+    } else {
+        qkv = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.wqkv, cur), qkv_dim, n, 1);
+        z   = ggml_mul_mat(ctx, l.wqkv_gate, cur);
+    }
+    ggml_tensor * beta = nullptr, * alpha = nullptr;
+    if (l.ssm_beta_alpha != nullptr) {
+        ggml_tensor * ba = ggml_mul_mat(ctx, l.ssm_beta_alpha, cur);  // [2 Hv, n]
+        beta  = ggml_view_4d(ctx, ba, 1, Hv, n, 1, ggml_element_size(ba), ba->nb[1], ba->nb[1] * n, 0);
+        alpha = ggml_view_3d(ctx, ba, Hv, n, 1, ba->nb[1], ba->nb[1] * n, ggml_row_size(ba->type, Hv));
+    } else {
+        beta  = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, l.ssm_beta, cur), 1, Hv, n, 1);
+        alpha = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, l.ssm_alpha, cur), Hv, n, 1);
+    }
+    beta = ggml_sigmoid(ctx, beta);
+    ggml_tensor * gate = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, l.ssm_dt)), l.ssm_a);
+    gate = ggml_reshape_4d(ctx, gate, 1, Hv, n, 1);
+
+    // the convolution reads the last taps - 1 inputs before this run, then this run's
+    ggml_tensor * before = ggml_reshape_3d(ctx, conv_state, taps - 1, qkv_dim, 1);
+    ggml_tensor * conv_in = ggml_concat(ctx, before, ggml_transpose(ctx, qkv), 0);  // [taps - 1 + n, qkv_dim, 1]
+    ggml_tensor * last = ggml_view_3d(ctx, conv_in, taps - 1, qkv_dim, 1, conv_in->nb[1], conv_in->nb[2],
+            ggml_row_size(conv_in->type, n));
+    if (keep) {
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, last, ggml_view_2d(ctx, conv_state, (taps - 1) * qkv_dim, 1, conv_state->nb[1], 0)));
+    }
+
+    ggml_tensor * conv = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_in, l.ssm_conv1d));  // [qkv_dim, n, 1]
+    const size_t row = ggml_row_size(conv->type, qkv_dim);
+    ggml_tensor * q = ggml_view_4d(ctx, conv, S, Hk, n, 1, ggml_row_size(conv->type, S), row, row * n, 0);
+    ggml_tensor * k = ggml_view_4d(ctx, conv, S, Hk, n, 1, ggml_row_size(conv->type, S), row, row * n,
+            key * ggml_element_size(conv));
+    ggml_tensor * v = ggml_view_4d(ctx, conv, S, Hv, n, 1, ggml_row_size(conv->type, S), row, row * n,
+            ggml_row_size(conv->type, 2 * key));
+    const auto l2 = [&](ggml_tensor * x) {  // llama.cpp's build_gdn_l2_norm
+        return ggml_scale(ctx, ggml_rms_norm(ctx, x, hp.norm_rms_eps / (float) S), 1.0f / sqrtf((float) S));
+    };
+    q = l2(q);
+    k = l2(k);
+
+    // The net reads a copy of the state, as in llama.cpp (which takes the state's row out of its cache):
+    // the CUDA backend writes the new state straight into `net_state` in place of the copy below, and
+    // would then read and write the same memory.
+    ggml_tensor * state = ggml_cont(ctx, ggml_reshape_4d(ctx, net_state, S, S, Hv, 1));
+    ggml_tensor * net = ggml_gated_delta_net(ctx, q, k, v, gate, beta, state, 1);  // the output, then the new state
+    ggml_tensor * out = ggml_view_4d(ctx, net, S, Hv, n, 1, ggml_row_size(net->type, S), ggml_row_size(net->type, S * Hv),
+            ggml_row_size(net->type, S * Hv * n), 0);
+    ggml_tensor * new_state = ggml_view_4d(ctx, net, S, S, Hv, 1, ggml_row_size(net->type, S), ggml_row_size(net->type, S * S),
+            ggml_row_size(net->type, S * S * Hv), ggml_row_size(net->type, S * Hv * n));
+    if (keep) {
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, ggml_view_2d(ctx, net_state, S * S * Hv, 1, net_state->nb[1], 0)));
+    }
+
+    ggml_tensor * z4 = ggml_view_4d(ctx, z, S, Hv, n, 1, ggml_row_size(z->type, S), z->nb[1], z->nb[1] * n, 0);
+    out = ggml_mul(ctx, rms_norm(ctx, out, l.ssm_norm, hp.norm_rms_eps), hp.gdn_sigmoid ? ggml_sigmoid(ctx, z4) : ggml_silu(ctx, z4));
+    out = ggml_reshape_2d(ctx, out, value, n);
+    return ggml_mul_mat(ctx, l.ssm_out, out);
+}
+
+// The feed-forward block of a model without experts: down(silu(gate x) * up x). Its three matrices are in
+// the experts' fields (see layer).
+ggml_tensor * ffn(ggml_context * ctx, const layer & l, ggml_tensor * cur) {
+    ggml_tensor * up   = ggml_mul_mat(ctx, l.ffn_up_exps, cur);
+    ggml_tensor * gate = ggml_mul_mat(ctx, l.ffn_gate_exps, cur);
+    return ggml_mul_mat(ctx, l.ffn_down_exps, ggml_swiglu_split(ctx, gate, up));
+}
+
+// The mixture of experts: the router picks n_expert_used experts for each token, and their outputs are
+// weighted and summed. The weights are the softmax of the picked router scores (gpt-oss), or the picked
+// ones of the softmax over all experts, scaled to sum 1 (Qwen3: hp.gate_all).
 ggml_tensor * moe(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, const layer & l, ggml_tensor * cur) {
+    if (hp.n_expert == 0) {
+        return ffn(ctx, l, cur);
+    }
     const int64_t n_embd = cur->ne[0], n_tokens = cur->ne[1];
     const int64_t n_used = hp.n_expert_used;
+    ggml_tensor * inp = cur;
 
-    ggml_tensor * logits = ggml_add(ctx, ggml_mul_mat(ctx, l.ffn_gate_inp, cur), l.ffn_gate_inp_b);  // [n_expert, n_tokens]
-    ggml_tensor * selected = ggml_argsort_top_k(ctx, logits, (int) n_used);                          // [n_used, n_tokens]
-    ggml_tensor * weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, logits, 1, hp.n_expert, n_tokens), selected);
-    weights = ggml_soft_max(ctx, ggml_reshape_2d(ctx, weights, n_used, n_tokens));
+    ggml_tensor * logits = ggml_mul_mat(ctx, l.ffn_gate_inp, cur);  // [n_expert, n_tokens]
+    if (l.ffn_gate_inp_b != nullptr) {
+        logits = ggml_add(ctx, logits, l.ffn_gate_inp_b);
+    }
+    ggml_tensor * probs = hp.gate_all ? ggml_soft_max(ctx, logits) : logits;
+    ggml_tensor * selected = ggml_argsort_top_k(ctx, probs, (int) n_used);  // [n_used, n_tokens]
+    ggml_tensor * weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, hp.n_expert, n_tokens), selected);
+    weights = ggml_reshape_2d(ctx, weights, n_used, n_tokens);
+    if (hp.gate_all) {
+        // as llama.cpp's build_moe_ffn with norm_w: the sum is kept away from 0 at the smallest 16-bit number
+        ggml_tensor * sum = ggml_clamp(ctx, ggml_sum_rows(ctx, weights), 6.103515625e-5f, INFINITY);
+        weights = ggml_div(ctx, weights, sum);
+    } else {
+        weights = ggml_soft_max(ctx, weights);
+    }
     weights = ggml_reshape_3d(ctx, weights, 1, n_used, n_tokens);
     if (hp.expert_weights_scale != 0.0f && hp.expert_weights_scale != 1.0f) {
         weights = ggml_scale(ctx, weights, hp.expert_weights_scale);
@@ -198,11 +457,14 @@ ggml_tensor * moe(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, cons
     auto mul_mat_id = [&](ggml_tensor * as, ggml_tensor * b) {
         return split ? split_mul_mat_id(ctx, as, b, selected) : ggml_mul_mat_id(ctx, as, b, selected);
     };
-    ggml_tensor * up   = ggml_add_id(ctx, mul_mat_id(l.ffn_up_exps,   cur), l.ffn_up_exps_b,   selected);
-    ggml_tensor * gate = ggml_add_id(ctx, mul_mat_id(l.ffn_gate_exps, cur), l.ffn_gate_exps_b, selected);
-    cur = ggml_swiglu_oai(ctx, gate, up, 1.702f, 7.0f);
+    const auto add_id = [&](ggml_tensor * a, ggml_tensor * bias) {
+        return bias ? ggml_add_id(ctx, a, bias, selected) : a;
+    };
+    ggml_tensor * up   = add_id(mul_mat_id(l.ffn_up_exps,   cur), l.ffn_up_exps_b);
+    ggml_tensor * gate = add_id(mul_mat_id(l.ffn_gate_exps, cur), l.ffn_gate_exps_b);
+    cur = hp.swiglu_oai ? ggml_swiglu_oai(ctx, gate, up, 1.702f, 7.0f) : ggml_swiglu_split(ctx, gate, up);
     ggml_tensor * experts = mul_mat_id(l.ffn_down_exps, cur);  // [n_embd, n_used, n_tokens]
-    experts = ggml_add_id(ctx, experts, l.ffn_down_exps_b, selected);
+    experts = add_id(experts, l.ffn_down_exps_b);
     experts = ggml_mul(ctx, experts, weights);
     ggml_build_forward_expand(gf, experts);
 
@@ -215,7 +477,143 @@ ggml_tensor * moe(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, cons
             ggml_build_forward_expand(gf, out);
         }
     }
+    if (l.ffn_up_shexp != nullptr) {
+        // qwen35moe: the block every token passes, scaled by its own gate (one number for each token)
+        ggml_tensor * shared = ggml_mul_mat(ctx, l.ffn_down_shexp,
+                ggml_swiglu_split(ctx, ggml_mul_mat(ctx, l.ffn_gate_shexp, inp), ggml_mul_mat(ctx, l.ffn_up_shexp, inp)));
+        shared = ggml_mul(ctx, shared, ggml_sigmoid(ctx, ggml_mul_mat(ctx, l.ffn_gate_inp_shexp, inp)));
+        return ggml_add(ctx, out, shared);
+    }
     return n_used == 1 ? ggml_cont(ctx, out) : out;
+}
+
+// The rows of the n-gram table that tokens [first, first + n) of `all` read (qwen4exp's PLE), as llama.cpp
+// computes them: for each n-gram size from 2 on, the token and the n - 1 before it are multiplied by fixed
+// numbers and xor-ed, and each head of that size takes the remainder by its row count. A token at or
+// before an end-of-sequence token, or before the start, counts as that token.
+std::vector<int32_t> ple_rows(const hparams & hp, const int32_t * all, int64_t first, int64_t n) {
+    std::vector<int32_t> rows((size_t) (hp.ple_heads * n));
+    std::vector<int64_t> ctx((size_t) hp.ple_ngram);
+    for (int64_t i = 0; i < n; i++) {
+        const int64_t at = first + i;
+        ctx[0] = all[at];
+        bool cut = false;
+        for (int64_t s = 1; s < hp.ple_ngram; s++) {
+            const int64_t t = cut || at - s < 0 ? -1 : all[at - s];
+            cut = cut || t < 0 || t == hp.ple_eos;
+            ctx[s] = cut ? hp.ple_eos : t;
+        }
+        for (int64_t g = 2; g <= hp.ple_ngram; g++) {
+            uint64_t mixed = (uint64_t) ctx[0] * hp.ple_multipliers[0];
+            for (int64_t j = 1; j < g; j++) {
+                mixed ^= (uint64_t) ctx[j] * hp.ple_multipliers[j];
+            }
+            for (int64_t k = 0; k < hp.ple_per_ngram; k++) {
+                const int64_t h = (g - 2) * hp.ple_per_ngram + k;
+                rows[i * hp.ple_heads + h] = (int32_t) (mixed % hp.ple_vocab[h] + hp.ple_offsets[h]);
+            }
+        }
+    }
+    return rows;
+}
+
+// The n-gram embedding added to the residual streams `hidden` [n_embd, n_hc, n], as llama.cpp's build_ple.
+// `rows`: see ple_rows. `history` holds the convolution's last inputs before this run ([history tokens x
+// channels], zeros at position 0) and takes this run's when `keep`.
+ggml_tensor * ple(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, const layer & l, ggml_tensor * hidden,
+        ggml_tensor * rows, ggml_tensor * history, bool keep) {
+    const int64_t hc = hp.n_hc, n_embd = hp.n_embd, hc_dim = hp.n_act(), n = hidden->ne[2];
+    ggml_tensor * emb = ggml_get_rows(ctx, l.ple_table, rows);
+    emb = ggml_reshape_2d(ctx, emb, (int64_t) hp.ple_head_dim * hp.ple_heads, n);
+    ggml_tensor * key   = ggml_mul_mat(ctx, l.ple_key, emb);
+    ggml_tensor * value = ggml_mul_mat(ctx, l.ple_value, emb);
+    const auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
+        return ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_3d(ctx, x, n_embd, hc, n), hp.norm_rms_eps), w);
+    };
+    key = grouped_norm(key, l.ple_norm_key);
+    ggml_tensor * query = grouped_norm(hidden, l.ple_norm_query);
+
+    // for each stream the dot product, then a signed square root before the sigmoid
+    ggml_tensor * s = ggml_scale(ctx, ggml_sum_rows(ctx, ggml_mul(ctx, key, query)), 1.0f / sqrtf((float) n_embd));
+    ggml_tensor * mag  = ggml_sqrt(ctx, ggml_clamp(ctx, ggml_abs(ctx, s), 1e-6f, INFINITY));
+    ggml_tensor * gate = ggml_sigmoid(ctx, ggml_mul(ctx, ggml_sgn(ctx, s), mag));
+
+    ggml_tensor * v3 = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, value, n_embd, 1, n), n_embd, hc, n, 1);
+    ggml_tensor * gated = ggml_mul(ctx, v3, gate);
+    ggml_tensor * normalized = grouped_norm(ggml_reshape_2d(ctx, gated, hc_dim, n), l.ple_norm_conv);
+    normalized = ggml_reshape_3d(ctx, normalized, hc_dim, n, 1);
+
+    // a convolution over the last tokens, for each channel alone, dilated by the n-gram size: a sum of shifted copies
+    const int64_t kern = hp.ple_kernel, dil = hp.ple_ngram, hist = hp.ple_history();
+    ggml_tensor * before = ggml_reshape_3d(ctx, history, hist, hc_dim, 1);
+    ggml_tensor * padded = ggml_concat(ctx, before, ggml_transpose(ctx, normalized), 0);  // [hist + n, hc_dim, 1]
+    if (keep) {
+        ggml_tensor * last = ggml_view_3d(ctx, padded, hist, hc_dim, 1, padded->nb[1], padded->nb[2], ggml_row_size(padded->type, n));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, last, ggml_view_2d(ctx, history, hist * hc_dim, 1, history->nb[1], 0)));
+    }
+    ggml_tensor * conv = nullptr;
+    for (int64_t k = 0; k < kern; k++) {
+        const int64_t start = hist - (kern - 1 - k) * dil;
+        ggml_tensor * shifted = ggml_cont(ctx, ggml_transpose(ctx,
+                ggml_view_3d(ctx, padded, n, hc_dim, 1, padded->nb[1], padded->nb[2], ggml_row_size(padded->type, start))));
+        ggml_tensor * wk = ggml_cont(ctx, ggml_view_2d(ctx, l.ple_conv1d, 1, hc_dim, l.ple_conv1d->nb[1], k * l.ple_conv1d->nb[0]));
+        wk = ggml_reshape_1d(ctx, wk, hc_dim);
+        if (wk->type != GGML_TYPE_F32) {
+            wk = ggml_cast(ctx, wk, GGML_TYPE_F32);
+        }
+        ggml_tensor * term = ggml_mul(ctx, shifted, wk);
+        conv = conv ? ggml_add(ctx, conv, term) : term;
+    }
+    conv = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_silu(ctx, conv)), n_embd, hc, n);
+    return ggml_add(ctx, hidden, ggml_add(ctx, gated, conv));
+}
+
+// Hyper-connections (qwen4exp), as llama.cpp's build_hc_mix and build_hc_combine without the fused
+// operations. `x` is the residual streams [n_embd, n_hc, n_tokens]. The mixer norms each stream, a small
+// two-step network gives a gate for every number of every stream, and the gated streams' mean is the
+// block's input [n_embd, n_tokens]. `inject` ([n_hc, n_tokens], null for the mixer before the output
+// matrix) says how much of the block's output each stream then takes.
+struct hc_mixed {
+    ggml_tensor * cur    = nullptr;
+    ggml_tensor * inject = nullptr;
+};
+
+hc_mixed hc_mix(ggml_context * ctx, const hparams & hp, ggml_tensor * x, ggml_tensor * w_norm, ggml_tensor * w_down,
+        ggml_tensor * w_up, ggml_tensor * w_inject, ggml_tensor * w_down_inject) {
+    const int64_t hc = hp.n_hc, n_embd = hp.n_embd, nt = x->ne[2];
+    ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, hp.norm_rms_eps), w_norm);
+    xn = ggml_reshape_2d(ctx, xn, n_embd * hc, nt);
+
+    hc_mixed out;
+    ggml_tensor * lo = nullptr;
+    if (w_down_inject != nullptr) {
+        const int64_t n_lo = w_down_inject->ne[1] - hc;
+        ggml_tensor * both = ggml_scale(ctx, ggml_mul_mat(ctx, w_down_inject, xn), 1.0f / (float) hc);
+        lo         = ggml_view_2d(ctx, both, n_lo, nt, both->nb[1], 0);
+        out.inject = ggml_view_2d(ctx, both, hc, nt, both->nb[1], ggml_row_size(both->type, n_lo));
+    } else {
+        lo = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn), 1.0f / (float) hc);
+    }
+    ggml_tensor * gate = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
+    ggml_tensor * gated = ggml_reshape_3d(ctx, ggml_mul(ctx, xn, ggml_sigmoid(ctx, gate)), n_embd, hc, nt);
+    const size_t stream = ggml_row_size(gated->type, n_embd);
+    ggml_tensor * mixed = ggml_cont(ctx, ggml_view_2d(ctx, gated, n_embd, nt, stream * hc, 0));
+    for (int64_t c = 1; c < hc; c++) {
+        mixed = ggml_add(ctx, mixed, ggml_view_2d(ctx, gated, n_embd, nt, stream * hc, stream * c));
+    }
+    out.cur = ggml_scale(ctx, mixed, 1.0f / (float) hc);
+    if (w_down_inject == nullptr && w_inject != nullptr) {
+        out.inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_inject, xn), 1.0f / (float) hc);
+    }
+    return out;
+}
+
+// every stream adds the block's output, scaled by twice the sigmoid of its inject value (1 at zero)
+ggml_tensor * hc_combine(ggml_context * ctx, const hparams & hp, ggml_tensor * residual, ggml_tensor * block_out, ggml_tensor * inject) {
+    const int64_t hc = hp.n_hc, nt = residual->ne[2];
+    ggml_tensor * w = ggml_reshape_3d(ctx, ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f), 1, hc, nt);
+    ggml_tensor * b = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, block_out, hp.n_embd, 1, nt), hp.n_embd, hc, nt, 1);
+    return ggml_add(ctx, residual, ggml_mul(ctx, b, w));
 }
 
 // Builds layers [l0, l1) of the model. With `embd` the range starts from the token ids, otherwise from
@@ -226,7 +624,7 @@ ggml_tensor * moe(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, cons
 ggml_tensor * build_range(ggml_context * ctx, ggml_cgraph * gf, const model & m, int64_t n_tokens, graph_inputs & in,
         const kv_view & kv, bool last_only, int l0, int l1, bool embd, bool head, const layer * swapped = nullptr) {
     const hparams & hp = m.hp;
-    const int64_t n_keys = kv.kept ? kv.kept->n_keys : keys_of(kv, n_tokens);
+    const int64_t n_keys = kv.kept ? kv.kept->n_keys : keys_of(hp, kv, n_tokens);
 
     ggml_tensor * inpL = nullptr;
     if (embd) {
@@ -234,12 +632,12 @@ ggml_tensor * build_range(ggml_context * ctx, ggml_cgraph * gf, const model & m,
         ggml_set_input(in.tokens);
         inpL = ggml_get_rows(ctx, m.tok_embd, in.tokens);
     } else {
-        in.act = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_embd, n_tokens);
+        in.act = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_act(), n_tokens);
         ggml_set_input(in.act);
         inpL = in.act;
     }
     if (l1 > l0 && kv.kept == nullptr) {
-        in.pos       = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+        in.pos       = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens * hp.n_pos);
         ggml_set_input(in.pos);
         in.mask_full = kv.mask_full;
         in.mask_swa  = kv.mask_swa;
@@ -253,13 +651,70 @@ ggml_tensor * build_range(ggml_context * ctx, ggml_cgraph * gf, const model & m,
         }
     }
 
+    // qwen4exp: the residual is n_hc streams, at first n_hc copies of the embedding
+    const bool hyper = hp.n_hc > 0;
+    int64_t n_res = n_tokens;  // tokens the residual has (1 after the last layer's attention with last_only)
+    if (hyper) {
+        inpL = embd ? ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, inpL, hp.n_embd, 1, n_tokens), hp.n_embd, hp.n_hc, n_tokens, 1)
+                    : ggml_reshape_3d(ctx, inpL, hp.n_embd, hp.n_hc, n_tokens);
+        if (embd) {
+            ggml_build_forward_expand(gf, inpL);
+        }
+    }
+
     ggml_tensor * mask16_full = nullptr, * mask16_swa = nullptr;
     for (int il = l0; il < l1; il++) {
         // swapped: the layers from l0 on with some of their weights elsewhere (one layer, or the whole range)
         const layer & l = swapped ? swapped[il - l0] : m.layers[il];
 
-        ggml_tensor * cur = rms_norm(ctx, inpL, l.attn_norm, hp.norm_rms_eps);
-        if (kv.kept != nullptr) {
+        // a recurrent layer's states (the layer with the n-gram embedding keeps one more behind its first)
+        ggml_tensor * conv_state = nullptr, * net_state = nullptr, * ple_state = nullptr;
+        bool keep = false;
+        if (hp.recr(il)) {
+            conv_state = kv.k ? (*kv.k)[il] : nullptr;
+            net_state  = kv.v ? (*kv.v)[il] : nullptr;
+            keep = conv_state != nullptr;
+            if (!keep) {
+                conv_state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.conv_state_size(il), 1);
+                net_state  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.net_state_size(), 1);
+                ggml_set_input(conv_state);
+                ggml_set_input(net_state);
+                in.zeros.push_back(conv_state);
+                in.zeros.push_back(net_state);
+            }
+            if (il == hp.ple_layer) {
+                ple_state  = ggml_view_2d(ctx, conv_state, hp.ple_history() * hp.n_act(), 1, conv_state->nb[1],
+                        ggml_row_size(conv_state->type, hp.conv_state_size()));
+                conv_state = ggml_view_2d(ctx, conv_state, hp.conv_state_size(), 1, conv_state->nb[1], 0);
+            }
+        }
+        if (il == hp.ple_layer) {
+            in.ple_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) hp.ple_heads * n_tokens);
+            ggml_set_input(in.ple_rows);
+            inpL = ple(ctx, gf, hp, l, inpL, in.ple_rows, ple_state, keep);
+        }
+
+        hc_mixed mix;
+        if (hyper) {
+            mix = hc_mix(ctx, hp, inpL, l.hc_attn_norm, l.hc_attn_down, l.hc_attn_up, l.hc_attn_inject, l.hc_attn_down_inject);
+        }
+        ggml_tensor * cur = hyper ? mix.cur : rms_norm(ctx, inpL, l.attn_norm, hp.norm_rms_eps);
+        if (hp.recr(il)) {
+            ggml_build_forward_expand(gf, cur);
+            cur = linear_attention(ctx, gf, hp, l, cur, conv_state, net_state, keep);
+        } else if (hp.qsa_ratio > 0) {
+            // the attention over selected blocks: the mask comes from the indexer
+            ggml_build_forward_expand(gf, cur);
+            ggml_tensor * pos  = kv.kept ? kv.kept->pos[il] : in.pos;
+            ggml_tensor * rows = kv.kept ? kv.kept->rows[il] : nullptr;
+            ggml_tensor * mask = qsa_mask(ctx, gf, hp, l, cur, pos, in, kv.x ? (*kv.x)[il] : nullptr, kv.n_past, n_keys, rows);
+            if (kv.flash) {
+                mask = ggml_cast(ctx, mask, GGML_TYPE_F16);
+            }
+            ggml_build_forward_expand(gf, mask);
+            cur = attention(ctx, gf, hp, l, cur, pos, mask, kv.k ? (*kv.k)[il] : nullptr, kv.v ? (*kv.v)[il] : nullptr, kv.n_past,
+                    n_keys, kv.flash, rows);
+        } else if (kv.kept != nullptr) {
             cur = attention(ctx, gf, hp, l, cur, kv.kept->pos[il], kv.kept->mask[il], (*kv.k)[il], (*kv.v)[il], kv.n_past, n_keys,
                     kv.flash, kv.kept->rows[il]);
         } else {
@@ -274,7 +729,20 @@ ggml_tensor * build_range(ggml_context * ctx, ggml_cgraph * gf, const model & m,
         }
         if (last_only && il == hp.n_layer - 1 && n_tokens > 1) {
             cur  = ggml_view_2d(ctx, cur,  hp.n_embd, 1, cur->nb[1],  (n_tokens - 1) * cur->nb[1]);
-            inpL = ggml_view_2d(ctx, inpL, hp.n_embd, 1, inpL->nb[1], (n_tokens - 1) * inpL->nb[1]);
+            if (hyper) {
+                mix.inject = ggml_view_2d(ctx, mix.inject, hp.n_hc, 1, mix.inject->nb[1], (n_tokens - 1) * mix.inject->nb[1]);
+                inpL = ggml_view_3d(ctx, inpL, hp.n_embd, hp.n_hc, 1, inpL->nb[1], inpL->nb[2], (n_tokens - 1) * inpL->nb[2]);
+            } else {
+                inpL = ggml_view_2d(ctx, inpL, hp.n_embd, 1, inpL->nb[1], (n_tokens - 1) * inpL->nb[1]);
+            }
+            n_res = 1;
+        }
+        if (hyper) {
+            inpL = hc_combine(ctx, hp, inpL, cur, mix.inject);
+            mix = hc_mix(ctx, hp, inpL, l.hc_ffn_norm, l.hc_ffn_down, l.hc_ffn_up, l.hc_ffn_inject, l.hc_ffn_down_inject);
+            cur = moe(ctx, gf, hp, l, mix.cur);
+            inpL = hc_combine(ctx, hp, inpL, cur, mix.inject);
+            continue;
         }
         ggml_tensor * ffn_inp = ggml_add(ctx, cur, inpL);
 
@@ -284,7 +752,13 @@ ggml_tensor * build_range(ggml_context * ctx, ggml_cgraph * gf, const model & m,
     }
 
     ggml_tensor * cur = inpL;
-    if (head) {
+    if (head && hyper) {
+        // the mixer before the output matrix is the output norm: there is no other
+        cur = hc_mix(ctx, hp, cur, m.hc_head_norm, m.hc_head_down, m.hc_head_up, nullptr, nullptr).cur;
+        cur = ggml_mul_mat(ctx, m.output, cur);
+    } else if (hyper) {
+        cur = ggml_cont_2d(ctx, cur, hp.n_act(), n_res);
+    } else if (head) {
         cur = rms_norm(ctx, cur, m.output_norm, hp.norm_rms_eps);
         cur = ggml_mul_mat(ctx, m.output, cur);  // [n_vocab, n_tokens]
     } else if (l1 == l0) {
@@ -337,7 +811,7 @@ std::shared_ptr<const std::vector<float>> attention_mask(const hparams & hp, int
 }
 
 size_t graph_max_nodes(const hparams & hp) {
-    return 1024 + (size_t) hp.n_layer * (80 + 4 * (size_t) hp.n_expert_used);
+    return 1024 + (size_t) hp.n_layer * (96 + 4 * (size_t) hp.n_expert_used);
 }
 
 void check_tokens(const hparams & hp, const std::vector<int32_t> & tokens) {
@@ -477,7 +951,7 @@ std::vector<float> run(const model & m, ggml_backend_sched_t sched, const std::v
         io = &direct;
     }
     const hparams & hp = m.hp;
-    const int64_t n_tokens = r.embd ? (int64_t) tokens.size() : (int64_t) (act.size() / hp.n_embd);
+    const int64_t n_tokens = r.embd ? (int64_t) tokens.size() : (int64_t) (act.size() / hp.n_act());
     const size_t max_nodes = graph_max_nodes(hp);
     const size_t meta_size = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
     lap clock;
@@ -507,16 +981,28 @@ std::vector<float> run(const model & m, ggml_backend_sched_t sched, const std::v
         if (in.act) {
             io->set(in.act, act.data());
         }
+        if (in.ple_rows && in.ple_rows->buffer) {
+            const std::vector<int32_t> rows = kv.seen ? ple_rows(hp, kv.seen->data(), kv.n_past, n_tokens)
+                                                      : ple_rows(hp, tokens.data(), 0, n_tokens);
+            ggml_backend_tensor_set(in.ple_rows, rows.data(), 0, ggml_nbytes(in.ple_rows));
+        }
+        if (in.qsa_blocks) {
+            const qsa_host h = qsa_inputs(hp, kv.n_past, n_tokens, keys_of(hp, kv, n_tokens));
+            if (in.qsa_blocks->buffer) ggml_backend_tensor_set(in.qsa_blocks, h.blocks.data(), 0, h.blocks.size() * sizeof(float));
+            if (in.qsa_tail->buffer)   ggml_backend_tensor_set(in.qsa_tail, h.tail.data(), 0, ggml_nbytes(in.qsa_tail));
+            if (in.qsa_pos->buffer)    ggml_backend_tensor_set(in.qsa_pos, h.pos.data(), 0, h.pos.size() * sizeof(int32_t));
+        }
         clock.to(run_time_totals().input_ns);
+        for (ggml_tensor * t : in.zeros) {
+            if (t->buffer) ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        }
         if (in.pos) {
-            std::vector<int32_t> pos(n_tokens);
-            for (int64_t i = 0; i < n_tokens; i++) {
-                pos[i] = (int32_t) (kv.n_past + i);
-            }
-            ggml_backend_tensor_set(in.pos, pos.data(), 0, ggml_nbytes(in.pos));
+            // (a stage whose layers are all recurrent uses neither the positions nor a mask: no memory then)
+            const std::vector<int32_t> pos = positions(hp, kv.n_past, n_tokens);
+            if (in.pos->buffer) ggml_backend_tensor_set(in.pos, pos.data(), 0, ggml_nbytes(in.pos));
             clock.to(run_time_totals().pos_ns);
             // a stage whose layers are all of one kind uses one of the masks only; the other has no memory
-            const int64_t n_keys = keys_of(kv, n_tokens);
+            const int64_t n_keys = keys_of(hp, kv, n_tokens);
             if (kv.mask_full == nullptr && in.mask_full->buffer) {
                 io->set(in.mask_full, attention_mask(hp, kv.n_past, n_tokens, n_keys, false)->data());
             }
@@ -551,13 +1037,24 @@ std::vector<float> run(const model & m, ggml_backend_sched_t sched, const std::v
 // alone). The rows are rounded up so that the keys of a run can be (pad_keys), and start as zeros: a row
 // no token was written to is masked out, but must not hold something that is not a number.
 ggml_backend_buffer_t alloc_kv(const hparams & hp, int n_ctx, const std::vector<int> & layers, ggml_backend_t backend,
-        std::vector<ggml_tensor *> & k, std::vector<ggml_tensor *> & v, ggml_context ** ctx_out, bool f16 = false) {
+        std::vector<ggml_tensor *> & k, std::vector<ggml_tensor *> & v, ggml_context ** ctx_out, bool f16 = false,
+        std::vector<ggml_tensor *> * x = nullptr) {
     const ggml_type type = f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
-    ggml_init_params ip = { ggml_tensor_overhead() * 2 * layers.size(), nullptr, /*.no_alloc =*/ true };
+    ggml_init_params ip = { ggml_tensor_overhead() * 3 * layers.size(), nullptr, /*.no_alloc =*/ true };
     ggml_context * ctx = ggml_init(ip);
     for (int il : layers) {
+        if (hp.recr(il)) {
+            // a recurrent layer has two states in place of keys and values (see linear_attention), small
+            // and of a size that does not grow with the context
+            k[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.conv_state_size(il), 1);
+            v[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.net_state_size(), 1);
+            continue;
+        }
         k[il] = ggml_new_tensor_2d(ctx, type, (int64_t) hp.n_rot * hp.n_head_kv, pad_keys(n_ctx));
         v[il] = ggml_new_tensor_2d(ctx, type, (int64_t) hp.n_rot * hp.n_head_kv, pad_keys(n_ctx));
+        if (hp.qsa_ratio > 0 && x != nullptr) {
+            (*x)[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.idx_dim, pad_keys(n_ctx));  // the indexer's keys
+        }
     }
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
     if (buf == nullptr) {
@@ -567,6 +1064,116 @@ ggml_backend_buffer_t alloc_kv(const hparams & hp, int n_ctx, const std::vector<
     ggml_backend_buffer_clear(buf, 0);
     *ctx_out = ctx;
     return buf;
+}
+
+} // namespace
+
+// The recurrent layers' states (see alloc_kv) of one position, to go back to it later. The copies stay on
+// the device the states are on, and one graph per device copies them: fetching the bytes was two round
+// trips per recurrent layer to a card of another PC, at every prompt (experiment 76: 5.6 s with 62 layers
+// there and a round trip of 17 ms). GPUE_STATE_BYTES=1 fetches the bytes as before, to compare.
+struct kept_states {
+    struct group {
+        ggml_backend_t        backend = nullptr;
+        ggml_context *        ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+        ggml_cgraph *         out = nullptr;   // states -> copies
+        ggml_cgraph *         in  = nullptr;   // copies -> states
+        std::vector<ggml_tensor *> states;
+    };
+    std::vector<group>                groups;
+    std::vector<std::vector<uint8_t>> bytes;   // GPUE_STATE_BYTES
+    bool                              as_bytes = getenv("GPUE_STATE_BYTES") != nullptr;
+
+    ~kept_states() {
+        for (group & g : groups) {
+            if (g.buf) ggml_backend_buffer_free(g.buf);
+            if (g.ctx) ggml_free(g.ctx);
+        }
+    }
+
+    // the states of the given layers, all on this backend
+    void add(const hparams & hp, const std::vector<int> & layers, ggml_backend_t backend,
+            const std::vector<ggml_tensor *> & k, const std::vector<ggml_tensor *> & v) {
+        group g;
+        g.backend = backend;
+        for (int il : layers) {
+            if (hp.recr(il)) {
+                g.states.push_back(k[il]);
+                g.states.push_back(v[il]);
+            }
+        }
+        if (g.states.empty()) {
+            return;
+        }
+        const size_t n = g.states.size();
+        ggml_init_params params = { ggml_tensor_overhead() * n * 3 + 2 * ggml_graph_overhead_custom(4 * n, false), nullptr, true };
+        g.ctx = ggml_init(params);
+        std::vector<ggml_tensor *> copies;
+        for (ggml_tensor * t : g.states) {
+            copies.push_back(ggml_dup_tensor(g.ctx, t));
+        }
+        g.buf = ggml_backend_alloc_ctx_tensors(g.ctx, backend);
+        if (g.buf == nullptr) {
+            ggml_free(g.ctx);
+            throw std::runtime_error("gpue: no memory for the copies of the recurrent states");
+        }
+        g.out = ggml_new_graph_custom(g.ctx, 4 * n, false);
+        g.in  = ggml_new_graph_custom(g.ctx, 4 * n, false);
+        for (size_t i = 0; i < n; i++) {
+            for (bool out : {true, false}) {
+                ggml_tensor * to = ggml_cpy(g.ctx, out ? g.states[i] : copies[i], out ? copies[i] : g.states[i]);
+                if (to->buffer == nullptr) {
+                    ggml_backend_view_init(to);
+                }
+                ggml_build_forward_expand(out ? g.out : g.in, to);
+            }
+        }
+        groups.push_back(g);
+    }
+
+    void run(bool out) {
+        if (as_bytes) {
+            size_t i = 0;
+            if (out) bytes.clear();
+            for (group & g : groups) {
+                for (ggml_tensor * t : g.states) {
+                    if (out) {
+                        bytes.emplace_back(ggml_nbytes(t));
+                        ggml_backend_tensor_get(t, bytes.back().data(), 0, bytes.back().size());
+                    } else {
+                        ggml_backend_tensor_set(t, bytes[i++].data(), 0, ggml_nbytes(t));
+                    }
+                }
+            }
+            return;
+        }
+        for (group & g : groups) {
+            if (ggml_backend_graph_compute(g.backend, out ? g.out : g.in) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("gpue: could not copy the recurrent states");
+            }
+        }
+    }
+
+    // zeros: the states before the first token
+    void zero() {
+        for (group & g : groups) {
+            for (ggml_tensor * t : g.states) {
+                ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
+namespace {
+
+// Where a model can go back to from n_past_now when asked for n_past: anywhere, unless it has recurrent
+// layers; then only where it is, the remembered position, or the start.
+int rewind_to(const hparams & hp, int n_past_now, int kept_at, int n_past) {
+    if (!hp.recurrent() || n_past >= n_past_now) {
+        return std::min(n_past, n_past_now);
+    }
+    return kept_at >= 0 && kept_at <= n_past ? kept_at : 0;
 }
 
 int device_of(const model & m, int il) {
@@ -644,13 +1251,15 @@ std::vector<float> forward_reference(const model & m, const std::vector<int32_t>
 // ---- one graph over all layers, kept from run to run ----
 
 // The weights of a layer other than its experts: small, so a second device can hold a copy (pipeline::generate_on).
-using small_set = std::array<ggml_tensor *, 13>;
-static std::array<ggml_tensor **, 13> small_weights(layer & l) {
+// (Entries an architecture does not have are null; the first, attn_norm, every layer has.)
+using small_set = std::array<ggml_tensor *, 15>;
+static std::array<ggml_tensor **, 15> small_weights(layer & l) {
     return {&l.attn_norm, &l.attn_post_norm, &l.wq, &l.wq_b, &l.wk, &l.wk_b, &l.wv, &l.wv_b,
-            &l.wo, &l.wo_b, &l.attn_sinks, &l.ffn_gate_inp, &l.ffn_gate_inp_b};
+            &l.wo, &l.wo_b, &l.attn_sinks, &l.ffn_gate_inp, &l.ffn_gate_inp_b, &l.attn_q_norm, &l.attn_k_norm};
 }
 
-// The six expert tensors of a layer (gate, gate bias, up, up bias, down, down bias).
+// The six expert tensors of a layer (gate, gate bias, up, up bias, down, down bias). The biases are null
+// outside gpt-oss; the first, the gate matrix, every layer has.
 using expert_set = std::array<ggml_tensor *, 6>;
 ggml_tensor ** expert_tensors(layer & l, int i);
 
@@ -661,6 +1270,36 @@ static std::vector<int> placed_where(const model & m) {
         where[il] = device_of(m, il);
     }
     return where;
+}
+
+// A norm has no weights of its own, so ggml's scheduler computes it where its input was made: at the
+// first layer of a device that is the device before. Then two tensors cross to the next device for
+// every token, the layer's input (for the residual) and its norm. Each is fetched on its own, which
+// with a card on another PC is one more round trip over the network per token (two get_tensor calls
+// per token seen in the rpc-server's log; experiment 75). Here the norm is put on the device of the
+// weight it is multiplied with, so only the layer's input crosses.
+static void norms_with_their_weights(ggml_backend_sched_t sched, ggml_cgraph * gf) {
+    if (getenv("GPUE_NORM_BEFORE") != nullptr) {
+        return;  // (to measure the difference)
+    }
+    const int n_backends = ggml_backend_sched_get_n_backends(sched);
+    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        if (node->op != GGML_OP_MUL || node->src[0] == nullptr || node->src[1] == nullptr) {
+            continue;
+        }
+        ggml_tensor * norm = node->src[0], * weight = node->src[1];
+        if (norm->op != GGML_OP_RMS_NORM || weight->op != GGML_OP_NONE || weight->buffer == nullptr) {
+            continue;
+        }
+        for (int b = 0; b < n_backends; b++) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(sched, b);
+            if (ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(weight->buffer))) {
+                ggml_backend_sched_set_tensor_backend(sched, norm, backend);
+                break;
+            }
+        }
+    }
 }
 
 // All layers in one graph and one ggml scheduler over every device, as llama.cpp runs a model. The graph
@@ -695,6 +1334,7 @@ struct direct {
     const model &                        m;
     const std::vector<ggml_tensor *> *   k;
     const std::vector<ggml_tensor *> *   v;
+    const std::vector<ggml_tensor *> *   x = nullptr;  // the indexer's keys (set by the owner; never rearranged)
     // Where the graph computes each layer (and, last entry, the output): as the model was placed, unless
     // `arrange` said otherwise. twins: per layer, the small weights that are on that device (null entries:
     // the model's own).
@@ -745,7 +1385,7 @@ struct direct {
         for (int il = 0; il < m.hp.n_layer; il++) {
             place & pl = places[place_of(il)];
             pl.used = true;
-            pl.kind[m.hp.is_swa[il] ? 1 : 0] = true;
+            if (!m.hp.recr(il)) pl.kind[m.hp.is_swa[il] ? 1 : 0] = true;
         }
     }
 
@@ -782,10 +1422,7 @@ struct direct {
 
     // the rows of the caches (all layers have the same number)
     int64_t cache_rows() const {
-        for (const ggml_tensor * t : *k) {
-            if (t != nullptr) return t->ne[1];
-        }
-        return 0;
+        return cache_rows_of(m.hp, *k);
     }
 
     void forget() {
@@ -813,7 +1450,7 @@ struct direct {
             }
             ggml_init_params ip = { ggml_tensor_overhead() * 4, nullptr, /*.no_alloc =*/ true };
             pl.ctx = ggml_init(ip);
-            pl.pos  = ggml_new_tensor_1d(pl.ctx, GGML_TYPE_I32, n);
+            pl.pos  = ggml_new_tensor_1d(pl.ctx, GGML_TYPE_I32, n * hp.n_pos);
             pl.rows = ggml_new_tensor_1d(pl.ctx, GGML_TYPE_I64, n);
             for (int kind = 0; kind < 2; kind++) {
                 if (pl.kind[kind]) {
@@ -848,6 +1485,7 @@ struct direct {
         kv_view kv;
         kv.k = k;
         kv.v = v;
+        kv.x = x;
         kv.flash = fl;
         kv.kept = &kept;
         in = graph_inputs();
@@ -874,6 +1512,7 @@ struct direct {
         }
         result = build_range(ctx, gf, m, n, in, kv, last, 0, hp.n_layer, true, true, layers);
         ggml_backend_sched_reset(sched);
+        norms_with_their_weights(sched, gf);
         if (!ggml_backend_sched_alloc_graph(sched, gf)) {
             forget();
             throw std::runtime_error("gpue: cannot allocate the graph");
@@ -884,7 +1523,8 @@ struct direct {
     }
 
     // Reads `tokens` at position n_past: the logits of the last one (last) or of all.
-    std::vector<float> decode(const std::vector<int32_t> & tokens, int64_t n_past, bool last, bool fl) {
+    std::vector<float> decode(const std::vector<int32_t> & tokens, int64_t n_past, bool last, bool fl,
+            const std::vector<int32_t> & seen) {
         const hparams & hp = m.hp;
         const int64_t n = (int64_t) tokens.size();
         const int64_t used = n_past + n;
@@ -895,11 +1535,20 @@ struct direct {
             clock.to(run_time_totals().build_ns);
         }
         ggml_backend_tensor_set(in.tokens, tokens.data(), 0, ggml_nbytes(in.tokens));
+        if (in.ple_rows != nullptr) {
+            const std::vector<int32_t> rows = ple_rows(hp, seen.data(), n_past, n);
+            ggml_backend_tensor_set(in.ple_rows, rows.data(), 0, ggml_nbytes(in.ple_rows));
+        }
+        if (in.qsa_blocks != nullptr) {
+            const qsa_host h = qsa_inputs(hp, n_past, n, kept.n_keys);
+            if (in.qsa_blocks->buffer) ggml_backend_tensor_set(in.qsa_blocks, h.blocks.data(), 0, h.blocks.size() * sizeof(float));
+            if (in.qsa_tail->buffer)   ggml_backend_tensor_set(in.qsa_tail, h.tail.data(), 0, ggml_nbytes(in.qsa_tail));
+            if (in.qsa_pos->buffer)    ggml_backend_tensor_set(in.qsa_pos, h.pos.data(), 0, h.pos.size() * sizeof(int32_t));
+        }
         clock.to(run_time_totals().input_ns);
-        std::vector<int32_t> pos(n);
+        const std::vector<int32_t> pos = positions(hp, n_past, n);
         std::vector<int64_t> rows(n);
         for (int64_t i = 0; i < n; i++) {
-            pos[i]  = (int32_t) (n_past + i);
             rows[i] = n_past + i;
         }
         for (place & pl : places) {
@@ -937,8 +1586,10 @@ session::session(const model & m, int n_ctx, int n_threads, const std::vector<gg
     }
     const hparams & hp = m.hp;
     k_.assign(hp.n_layer, nullptr);
+    x_.assign(hp.n_layer, nullptr);
     v_.assign(hp.n_layer, nullptr);
     direct_.reset(new direct(m, n_threads, devices, op_offload, k_, v_));
+    direct_->x = &x_;
 
     // the keys and values of a layer go where the layer is
     for (size_t p = 0; p < direct_->places.size(); p++) {
@@ -954,7 +1605,7 @@ session::session(const model & m, int n_ctx, int n_threads, const std::vector<gg
         ggml_context * ctx = nullptr;
         ggml_backend_buffer_t buf = nullptr;
         try {
-            buf = alloc_kv(hp, n_ctx, mine, direct_->places[p].backend, k_, v_, &ctx, kv_f16);
+            buf = alloc_kv(hp, n_ctx, mine, direct_->places[p].backend, k_, v_, &ctx, kv_f16, &x_);
         } catch (...) {
             for (ggml_backend_buffer_t b : kv_buffers_) ggml_backend_buffer_free(b);
             for (ggml_context * c : kv_ctx_) ggml_free(c);
@@ -962,10 +1613,15 @@ session::session(const model & m, int n_ctx, int n_threads, const std::vector<gg
         }
         kv_ctx_.push_back(ctx);
         kv_buffers_.push_back(buf);
+        if (hp.recurrent()) {
+            if (!states_) states_.reset(new kept_states);
+            states_->add(hp, mine, direct_->places[p].backend, k_, v_);
+        }
     }
 }
 
 session::~session() {
+    states_.reset();
     direct_.reset();
     for (ggml_backend_buffer_t b : kv_buffers_) {
         ggml_backend_buffer_free(b);
@@ -983,16 +1639,39 @@ std::vector<float> session::decode(const std::vector<int32_t> & tokens, bool all
     if (n_past_ + (int) tokens.size() > n_ctx_) {
         throw std::runtime_error("gpue: the context is full");
     }
-    std::vector<float> out = direct_->decode(tokens, n_past_, !all_logits, flash_);
+    seen_.resize((size_t) n_past_);
+    seen_.insert(seen_.end(), tokens.begin(), tokens.end());
+    std::vector<float> out = direct_->decode(tokens, n_past_, !all_logits, flash_, seen_);
     n_past_ += (int) tokens.size();
     return out;
 }
 
 void session::rewind(int n_past) {
-    if (n_past < 0 || n_past > n_past_) {
-        throw std::runtime_error("gpue: cannot rewind to a position that was not read");
+    if (n_past < 0 || n_past > n_past_ || can_rewind(n_past) != n_past) {
+        throw std::runtime_error("gpue: cannot rewind to a position that was not read (or, with recurrent layers, not remembered)");
+    }
+    if (m_.hp.recurrent() && n_past < n_past_) {
+        if (n_past == 0) {
+            states_->zero();
+        } else {
+            states_->run(false);
+        }
+    }
+    if (kept_at_ > n_past) {
+        kept_at_ = -1;
     }
     n_past_ = n_past;
+}
+
+int session::can_rewind(int n_past) const {
+    return rewind_to(m_.hp, n_past_, kept_at_, n_past);
+}
+
+void session::remember() {
+    if (m_.hp.recurrent()) {
+        states_->run(true);
+        kept_at_ = n_past_;
+    }
 }
 
 // ---- the staged executor ----
@@ -1214,10 +1893,12 @@ struct share {
             layer from = m.layers[il];
             for (int i = 0; i < 6; i++) {
                 const ggml_tensor * src = *expert_tensors(from, i);
-                const size_t size = ggml_nbytes(src);
-                staged_tensor st = { job, il, i, (const char *) src->data, size, -1 };
+                // (a tensor the architecture does not have still takes its turn, with nothing to send:
+                // the loader counts the six)
+                const size_t size = src ? ggml_nbytes(src) : 0;
+                staged_tensor st = { job, il, i, src ? (const char *) src->data : nullptr, size, -1 };
                 times.bytes += (int64_t) size;
-                if (!staging.empty()) {
+                if (!staging.empty() && size > 0) {
                     {
                         std::unique_lock<std::mutex> lock(ring_mutex);
                         ring_changed.wait(lock, [&] { return ring_stop || !free_staging.empty(); });
@@ -1296,7 +1977,7 @@ struct share {
             }
             if (!skip) {
                 const auto t0 = clock::now();
-                ggml_backend_tensor_set(slot->t[st.i], st.data, 0, st.size);
+                if (st.size > 0) ggml_backend_tensor_set(slot->t[st.i], st.data, 0, st.size);
                 times.upload_ns += ns_between(t0, clock::now());
             }
             {
@@ -1417,6 +2098,7 @@ pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<
     }
     const hparams & hp = m.hp;
     k_.assign(hp.n_layer, nullptr);
+    x_.assign(hp.n_layer, nullptr);
     v_.assign(hp.n_layer, nullptr);
 
     // cut the layers where the device changes; the output goes with the last layer if it is on the same device
@@ -1455,7 +2137,7 @@ pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<
                     s->sh->io.host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(s->sh->device));
                     // taken now, for a whole context of activations: page-locked memory is slow to get once
                     // RAM is nearly full (a caller may read the weights into RAM after this)
-                    s->sh->io.room(std::max<size_t>(4u << 20, (size_t) n_ctx * (size_t) hp.n_embd * sizeof(float)));
+                    s->sh->io.room(std::max<size_t>(4u << 20, (size_t) n_ctx * (size_t) hp.n_act() * sizeof(float)));
                     backends.push_back(s->sh->device);
                     by_device[s->device] = s->sh;
                 }
@@ -1468,7 +2150,11 @@ pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<
                 layers.push_back(il);
             }
             if (!layers.empty()) {
-                s->kv_buf = alloc_kv(hp, n_ctx, layers, sh.device ? sh.device : sh.cpu, k_, v_, &s->kv_ctx, kv_f16);
+                s->kv_buf = alloc_kv(hp, n_ctx, layers, sh.device ? sh.device : sh.cpu, k_, v_, &s->kv_ctx, kv_f16, &x_);
+                if (hp.recurrent()) {
+                    if (!states_) states_.reset(new kept_states);
+                    states_->add(hp, layers, sh.device ? sh.device : sh.cpu, k_, v_);
+                }
             }
             // the expert ring: for layers of a device stage whose experts stayed in the file mapping
             if (ring_slots > 0 && s->device >= 0) {
@@ -1502,7 +2188,8 @@ pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<
                 ggml_init_params ip = { ggml_tensor_overhead() * 6, nullptr, /*.no_alloc =*/ true };
                 slot.ctx = ggml_init(ip);
                 for (int i = 0; i < 6; i++) {
-                    slot.t[i] = ggml_dup_tensor(slot.ctx, *expert_tensors(shape, i));
+                    ggml_tensor * like = *expert_tensors(shape, i);
+                    slot.t[i] = like ? ggml_dup_tensor(slot.ctx, like) : nullptr;
                 }
                 slot.buf = ggml_backend_alloc_ctx_tensors(slot.ctx, sh.device);
                 if (slot.buf == nullptr) {
@@ -1516,7 +2203,7 @@ pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<
             if (host != nullptr) {
                 size_t largest = 0;
                 for (int i = 0; i < 6; i++) {
-                    largest = std::max(largest, ggml_nbytes(sh.slots[0].t[i]));
+                    if (sh.slots[0].t[i]) largest = std::max(largest, ggml_nbytes(sh.slots[0].t[i]));
                 }
                 const char * asked = getenv("GPUE_RING_STAGING");
                 const int n_areas = std::max(1, asked ? atoi(asked) : 3);
@@ -1543,6 +2230,7 @@ pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<
         }
         // a few tokens (generation) go through one graph over all layers, kept from token to token
         small_.reset(new direct(m, n_threads, devices, op_offload, k_, v_));
+        small_->x = &x_;
         for (auto & s : stages_) {
             if (s->device >= 0) {
                 small_->places.at(s->device).io = &s->sh->io;  // already page-locked
@@ -1609,6 +2297,7 @@ void pipeline::release() {
 }
 
 pipeline::~pipeline() {
+    states_.reset();
     if (!stages_.empty()) {
         for (share * sh : shares_of(stages_)) {
             if (sh->worker.joinable()) {
@@ -1732,12 +2421,15 @@ void pipeline::work(size_t first) {
                 kv_view kv;
                 kv.k = &k_;
                 kv.v = &v_;
+                kv.x = &x_;
                 kv.n_past = j.n_past;
                 kv.flash = flash_;
+                kv.seen = &seen_;
                 for (int il = s.r.l0; il < s.r.l1; il++) {
+                    if (m_.hp.recr(il)) continue;  // (no keys to mask)
                     ggml_tensor *& kept = m_.hp.is_swa[il] ? kv.mask_swa : kv.mask_full;
                     if (kept == nullptr) {
-                        kept = s.sh->mask(m_.hp, j.n_past, (int64_t) j.tokens.size(), keys_of(kv, (int64_t) j.tokens.size()),
+                        kept = s.sh->mask(m_.hp, j.n_past, (int64_t) j.tokens.size(), keys_of(m_.hp, kv, (int64_t) j.tokens.size()),
                                 m_.hp.is_swa[il], flash_);
                     }
                 }
@@ -1801,6 +2493,8 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
     if (chunk <= 0) {
         chunk = n;
     }
+    seen_.resize((size_t) n_past_);
+    seen_.insert(seen_.end(), tokens.begin(), tokens.end());
     // A chunk too short to stream experts for (generated tokens, a short further question): nothing can
     // overlap, and the workers are idle (decode returns only when all its chunks are through), so the
     // work is done right here.
@@ -1855,7 +2549,7 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
                     sync_kv(true);
                 }
                 const int64_t t_graph = share::now_ns(), experts_before = split_ns();
-                std::vector<float> out = small_->decode(tokens, n_past_, !all_logits, flash_);
+                std::vector<float> out = small_->decode(tokens, n_past_, !all_logits, flash_, seen_);
                 if (n == 1) {
                     token_times_.tokens++;
                     token_times_.before_ns += t_graph - t_before;
@@ -1878,6 +2572,14 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
             }
         }
     }
+    if (small_) {
+        // The stages run from here on, and they free memory on their devices (a mask of another shape, a
+        // larger compute buffer). A llama.cpp rpc-server drops every graph it keeps when one of its
+        // buffers is freed, and the kept graph would then ask it to compute one it no longer has: the
+        // server closes the connection ("graph with uid N not found"; three cards, a second long prompt
+        // of another length, experiment 74). So the kept graph is built again for the next few tokens.
+        small_->forget();
+    }
     if (few && n <= 64) {
         // Stage by stage (GPUE_SMALL_STAGED=1 asks for this): the stages run one after the other.
         // Handing such a job from worker thread to worker thread cost more than computing it (36
@@ -1892,12 +2594,15 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
             kv_view kv;
             kv.k = &k_;
             kv.v = &v_;
+            kv.x = &x_;
             kv.n_past = n_past_;
             kv.flash = flash_;
+            kv.seen = &seen_;
             for (int il = s.r.l0; il < s.r.l1; il++) {
+                if (m_.hp.recr(il)) continue;
                 ggml_tensor *& kept = m_.hp.is_swa[il] ? kv.mask_swa : kv.mask_full;
                 if (kept == nullptr) {
-                    kept = s.sh->mask(m_.hp, n_past_, n, keys_of(kv, n), m_.hp.is_swa[il], flash_);
+                    kept = s.sh->mask(m_.hp, n_past_, n, keys_of(m_.hp, kv, n), m_.hp.is_swa[il], flash_);
                 }
             }
             computing_lock computing(*s.sh);
@@ -1958,9 +2663,30 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
     return out;
 }
 
+int pipeline::can_rewind(int n_past) const {
+    return rewind_to(m_.hp, n_past_, kept_at_, n_past);
+}
+
+void pipeline::remember() {
+    if (m_.hp.recurrent()) {
+        states_->run(true);
+        kept_at_ = n_past_;
+    }
+}
+
 void pipeline::rewind(int n_past) {
-    if (n_past < 0 || n_past > n_past_) {
-        throw std::runtime_error("gpue: cannot rewind to a position that was not read");
+    if (n_past < 0 || n_past > n_past_ || can_rewind(n_past) != n_past) {
+        throw std::runtime_error("gpue: cannot rewind to a position that was not read (or, with recurrent layers, not remembered)");
+    }
+    if (m_.hp.recurrent() && n_past < n_past_) {
+        if (n_past == 0) {
+            states_->zero();
+        } else {
+            states_->run(false);
+        }
+    }
+    if (kept_at_ > n_past) {
+        kept_at_ = -1;
     }
     n_past_ = n_past;
     last_token_ns_ = 0;  // what comes next is a new run
@@ -1981,8 +2707,8 @@ int pipeline::generation_device() const {
 }
 
 bool pipeline::generate_on(int device) {
-    if (stages_.empty() || !small_) {
-        return false;
+    if (stages_.empty() || !small_ || m_.hp.recurrent()) {
+        return false;  // (recurrent layers: their states would have to follow; not done)
     }
     const int n_layer = m_.hp.n_layer;
     last_token_ns_ = 0;
@@ -2038,7 +2764,7 @@ bool pipeline::generate_on(int device) {
     }
     // copies of the small weights and room for the keys and values, on the device
     {
-        ggml_init_params ip = { ggml_tensor_overhead() * 13 * g->moved.size(), nullptr, /*.no_alloc =*/ true };
+        ggml_init_params ip = { ggml_tensor_overhead() * 15 * g->moved.size(), nullptr, /*.no_alloc =*/ true };
         g->w_ctx = ggml_init(ip);
         ggml_init_params kp = { ggml_tensor_overhead() * 2 * g->moved.size(), nullptr, /*.no_alloc =*/ true };
         g->kv_ctx = ggml_init(kp);

@@ -110,6 +110,12 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(imagegen.device_for("NVIDIA GeForce RTX 2080 SUPER", 1, devices), "Vulkan2")
         with self.assertRaisesRegex(LookupError, "RTX 4090"):
             imagegen.device_for("RTX 4090", 0, devices)
+        # names as nvidia-smi detection gives them (r6, 2026-12-03)
+        self.assertEqual(imagegen.device_for("GPU1 NVIDIA GeForce RTX 2080 Ti", 0, devices), "Vulkan1")
+        self.assertEqual(imagegen.device_for("GPU2 NVIDIA GeForce RTX 2080 SUPER (bandwidth guessed)", 1, devices),
+                         "Vulkan2")
+        self.assertEqual(imagegen.device_for("GPU0 NVIDIA GeForce RTX 4090", 0,
+                                             ["CPU\tIntel Core i9-9980XE", "CUDA0\tNVIDIA GeForce RTX 4090"]), "CUDA0")
 
     def test_command(self):
         argv = imagegen.command("sd-server", {"diffusion_model": "d.gguf", "llm": "q.gguf", "vae": "ae.safetensors"},
@@ -308,26 +314,71 @@ class PickWithPainterTest(unittest.TestCase):
                          [{"model": "z-image-turbo", "gpu": "CUDA1", "role": "image"}])  # the smallest
         args.image = "z-image-turbo@CUDA0"
         self.assertEqual(cli._painters(args, devices)[0]["gpu"], "CUDA0")
+        # on another PC whose worker runs models itself (2026-12-02: E5 in charge, the 4090 PC draws)
         args.image = "z-image-turbo@100.64.0.20"
-        with self.assertRaisesRegex(ValueError, "this PC"):
+        self.assertEqual(cli._painters(args, devices)[0]["gpu"], "100.64.0.20")
+        args.image = "z-image-turbo@remote"
+        self.assertEqual(cli._painters(args, devices)[0]["gpu"], "100.64.0.20")
+        devices[-1].rpc_serve = False  # a worker that only lends its cards
+        args.image = "z-image-turbo@100.64.0.20"
+        with self.assertRaisesRegex(ValueError, "only lends its cards"):
             cli._painters(args, devices)
+        args.image = "auto"  # the app's picture member switch
+        devices[-1].rpc_serve = True
+        self.assertEqual(cli._painters(args, devices), [{"model": imagegen.AUTO_IMAGE, "gpu": "CUDA1", "role": "image"}])
+        # a PC without a free card of its own: another PC's whose worker runs models itself
+        far = [d for d in devices if d.is_remote]
+        self.assertEqual(cli._painters(args, far)[0]["gpu"], "100.64.0.20")
         args.image = None
         self.assertEqual(cli._painters(args, devices), [])
 
     def test_video_option(self):
         devices, _ = tc._e5(far=True)
         args = mock.Mock(image="z-image-turbo", video="wan2.2-ti2v-5b")
-        # the picture member on the smallest card, the video member on the largest one left
+        # the picture member on this PC's smallest card, the video member on the strongest card found: the RTX 4090
+        # of the PC whose worker runs models itself (2026-12-03: not an RTX 2080 SUPER next to a free 4090)
+        self.assertEqual([(p["role"], p["gpu"]) for p in cli._painters(args, devices)],
+                         [("image", "CUDA1"), ("video", "100.64.0.20")])
+        devices[-1].rpc_serve = False  # a worker that only lends its cards: this PC's largest
         self.assertEqual([(p["role"], p["gpu"]) for p in cli._painters(args, devices)],
                          [("image", "CUDA1"), ("video", "CUDA0")])
+        devices[-1].rpc_serve = True
         args.video = "wan2.2-ti2v-5b@CUDA1"
         with self.assertRaisesRegex(ValueError, "a card each"):
             cli._painters(args, devices)
         args.image, args.video = None, "minimax-h3"  # run by ComfyUI, offered like the others
-        self.assertEqual(cli._painters(args, devices), [{"model": "minimax-h3", "gpu": "CUDA0", "role": "video"}])
+        self.assertEqual(cli._painters(args, devices), [{"model": "minimax-h3", "gpu": "100.64.0.20", "role": "video"}])
         args.video = "z-image-turbo"  # a picture model is not a video model
         with self.assertRaises(LookupError):
             cli._painters(args, devices)
+
+    def test_video_auto(self):
+        from gpuensemble_planner.devices import GIB, Device
+
+        def ok(name):
+            pass
+
+        def refused(name):
+            raise LookupError("MiniMax H3 needs PyTorch for CUDA 13.0, which needs NVIDIA driver 580 or newer")
+
+        e5 = Device("NVIDIA GeForce RTX 2080 SUPER", 7 * GIB, 362e9, llama_device="CUDA0")
+        self.assertEqual(imagegen.auto_video(e5, True, check=ok)[0], "minimax-h3")  # measured 2026-12-03
+        model, why = imagegen.auto_video(e5, True, check=refused)
+        self.assertEqual(model, "wan2.2-ti2v-5b")
+        self.assertIn("580", why)
+        laptop = Device("NVIDIA GeForce RTX 3050 Laptop GPU", 3.5 * GIB, 150e9, llama_device="CUDA0")
+        self.assertEqual(imagegen.auto_video(laptop, True, check=ok)[0], "wan2.2-ti2v-5b")  # too small
+        far = Device("NVIDIA GeForce RTX 4090", 21 * GIB, 1e12, rpc="100.64.0.20:50052")
+        self.assertEqual(imagegen.auto_video(far, False, check=refused)[0], "minimax-h3")  # by its name
+        old = Device("NVIDIA GeForce GTX 1080 Ti", 10 * GIB, 400e9, rpc="100.64.0.20:50052")
+        self.assertEqual(imagegen.auto_video(old, False)[0], "wan2.2-ti2v-5b")
+        devices, _ = tc._e5(far=True)
+        args = mock.Mock(image=None, video="auto", dir=None)
+        with mock.patch.object(imagegen, "auto_video", return_value=("minimax-h3", "runs it")) as auto:
+            self.assertEqual(cli._painters(args, devices), [{"model": "minimax-h3", "gpu": "100.64.0.20", "role": "video"}])
+            args.video = "auto@CUDA0"
+            self.assertEqual(cli._painters(args, devices)[0]["gpu"], "CUDA0")
+        self.assertEqual([c.kwargs["here"] for c in auto.call_args_list], [False, True])
 
     def test_a_video_member_in_the_team(self):
         devices, host = tc._e5()
@@ -348,6 +399,85 @@ def video_team():
         "agents": [{"name": "image", "role": "image", "model": "z-image-turbo", "gpu": "CUDA1"},
                    {"name": "video", "role": "video", "model": "wan2.2-ti2v-5b", "gpu": "CUDA2"}],
     }, base_port=9000)
+
+
+class CopiedPictureLinesTest(unittest.TestCase):
+    """The E5, 2026-12-04: the conductor copied earlier picture lines into its answer with made-up addresses,
+    again and again, and the chat page filled with broken pictures."""
+
+    OLD = "猫です。\n\n![a cat](/conductor/media/20261204-100024-fb192ae1.png)"
+
+    def test_earlier_picture_lines_are_hidden_from_the_conductor(self):
+        bodies = []
+
+        def post(port, body):
+            bodies.append(body)
+            return reply("こんにちは")
+        conductor.Orchestra(picture_team(), post=post).answer({"messages": [
+            {"role": "user", "content": "猫の絵を描いて"}, {"role": "assistant", "content": self.OLD},
+            {"role": "user", "content": "ありがとう"}]})
+        sent = json.dumps(bodies[0]["messages"], ensure_ascii=False)
+        self.assertNotIn("/conductor/media/", sent)
+        self.assertIn(conductor.MEDIA_NOTE, sent)
+
+    def test_the_filter_across_chunks(self):
+        said = []
+        f = conductor.OwnMediaFilter(said.append)
+        line = "![a cat](/conductor/media/20261204-100024-fb192ae1.png)"
+        text = "見て! ![x] とか ![b](https://e.x/a.png) と" + line + "おわり!"
+        for i in range(0, len(text), 3):
+            f.feed(text[i:i + 3])
+        f.flush()
+        self.assertEqual("".join(said), "見て! ![x] とか ![b](https://e.x/a.png) とおわり!")
+        self.assertEqual(f.dropped, 1)
+
+    def test_a_copying_conductor_is_cut_off(self):
+        line = "![a cat](/conductor/media/20261204-100024-%08x.png)\n\n"
+        pulled = []
+
+        def endless():
+            yield {"choices": [{"delta": {"content": "猫の絵です。"}}]}
+            n = 0
+            while n < 10000:
+                pulled.append(n)
+                text = line % n
+                for i in range(0, len(text), 5):
+                    yield {"choices": [{"delta": {"content": text[i:i + 5]}}]}
+                n += 1
+        said = []
+        o = conductor.Orchestra(picture_team(), post=lambda p, b: reply("x"), post_stream=lambda p, b: endless())
+        out = o.answer({"messages": [{"role": "user", "content": "こんにちは"}]}, on_text=said.append)
+        self.assertLess(len(pulled), 5)
+        self.assertNotIn("/conductor/media/", "".join(said))
+        self.assertNotIn("/conductor/media/", out["choices"][0]["message"]["content"])
+
+    def test_at_most_four_pictures_in_one_answer(self):
+        replies = [reply("", [("ask_image", {"task": f"cat {i}"}) for i in range(10)]), reply("猫です。")]
+        bodies = []
+
+        def post(port, body):
+            bodies.append(body)
+            return replies.pop(0)
+        made = []
+
+        def picture(agent, prompt, size, progress):
+            made.append(prompt)
+            return imagegen.Picture(PNG, 1.0, 64, 64)
+        out = conductor.Orchestra(picture_team(), post=post, picture=picture).answer(
+            {"messages": [{"role": "user", "content": "猫の絵を描いて"}]})
+        self.assertEqual(sorted(made), ["cat 0", "cat 1", "cat 2", "cat 3"])
+        self.assertEqual(len(out["x_conductor"]["pictures"]), 4)
+        told = [m for m in bodies[1]["messages"] if m["role"] == "tool"]
+        self.assertEqual(len(told), 10)
+        self.assertIn("at most 4", told[-1]["content"])
+
+    def test_a_saved_picture_is_served_after_a_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            key = conductor.Media(d).add(PNG)
+            again = conductor.Media(d)
+            self.assertEqual(again.get_file(key), (PNG, "png"))
+            self.assertIsNone(again.get_file("20261126-000000-00000000"))
+            self.assertIsNone(again.get_file("../" + key))
 
 
 class VideoModelTest(unittest.TestCase):
@@ -378,6 +508,42 @@ class VideoModelTest(unittest.TestCase):
         self.assertEqual(imagegen.video_shape(wan, "portrait"), (h, w))
         side, other = imagegen.video_shape(wan, "square")
         self.assertEqual((side, side % 32), (other, 0))
+
+    def test_a_smaller_size(self):
+        wan = imagegen.find_model("wan2.2-ti2v-5b")
+        self.assertEqual(imagegen.parse_size("832x480"), (832, 480))
+        self.assertEqual(imagegen.parse_size(" 840 x 490 "), (832, 480))  # down to multiples of 32
+        self.assertIsNone(imagegen.parse_size(""))
+        with self.assertRaises(ValueError):
+            imagegen.parse_size("big")
+        self.assertEqual(imagegen.video_shape(wan, "portrait", (832, 480)), (480, 832))
+        light = imagegen.find_model("wan2.1-t2v-1.3b")
+        self.assertEqual(light["size"], (832, 480))
+        self.assertEqual(imagegen.video_frames(light, None) % 4, 1)
+        self.assertLessEqual(light["vram_gib"], 8)
+
+    def test_a_small_card_gets_the_smaller_size(self):
+        # r10 on 2026-12-03: Wan 2.2 5B at 1280x704 on an RTX 2080 SUPER took 20 minutes for 4 s
+        devices = [Device("RTX 2080 SUPER", 7 * GIB, 362e9, llama_device="CUDA0"),
+                   Device("RTX 2080 SUPER", int(6.9 * GIB), 362e9, llama_device="CUDA1")]
+        host = Host(ram_bytes=52 * GIB, cpu_bandwidth=36e9, expert_bandwidth=9e9, expert_path="cpu", threads=32)
+
+        def team(**video):
+            return conductor.parse_team({
+                "conductor": {"model": "qwen3.5-9b", "gpu": "CUDA1"},
+                "agents": [dict({"name": "video", "role": "video", "model": "wan2.2-ti2v-5b", "gpu": "CUDA0"},
+                                **video)]}, base_port=9000)
+
+        plan = lambda m, d, h, context: mock.Mock(cpu_bytes=0, tokens_per_second=60.0)  # noqa: E731
+        seats = conductor.seat_team(team(), devices, host, 8192, lambda n: (n, None), plan)
+        self.assertEqual(seats[1].member.size, "832x480")
+        self.assertIn("832x480", " ".join(seats[1].notes))
+        # the team file's own size stays; a big card keeps the model's own
+        seats = conductor.seat_team(team(size="640x352"), devices, host, 8192, lambda n: (n, None), plan)
+        self.assertEqual(seats[1].member.size, "640x352")
+        big = [Device("RTX 4090", 22 * GIB, 820e9, llama_device="CUDA0"), devices[1]]
+        seats = conductor.seat_team(team(), big, host, 8192, lambda n: (n, None), plan)
+        self.assertEqual(seats[1].member.size, "")
 
     def test_minimax_h3_flash(self):
         h3 = imagegen.find_model("minimax-h3-flash")
@@ -447,6 +613,14 @@ class VideoModelTest(unittest.TestCase):
         self.assertEqual(sent["video_frames"], imagegen.video_frames(wan, 1))
         self.assertEqual(sent["sample_params"]["flow_shift"], wan["flow_shift"])
         self.assertIn("5/20", seen)
+        # a smaller size replaces the model's own
+        calls.clear()
+        states[:] = [{"status": "completed", "started": 0, "completed": 1000,
+                      "result": {"output_format": "webm", "b64_json": base64.b64encode(WEBM).decode()}}]
+        clip = imagegen.make_video(8094, "a cat", wan, "landscape", None, fetch=fetch, sleep=lambda s: None,
+                                   size=(832, 480))
+        sent = [b for u, b in calls if u.endswith("/vid_gen")][0]
+        self.assertEqual((sent["width"], sent["height"], clip.width, clip.height), (832, 480, 832, 480))
 
     def test_an_unknown_format_is_refused(self):
         def fetch(url, body):
@@ -467,6 +641,71 @@ class VideoMemberTest(unittest.TestCase):
         self.assertEqual(props["shape"]["enum"], list(imagegen.VIDEO_SHAPES))
         self.assertIn("seconds", props)
         self.assertEqual(t.agents[1].label, "動画")
+        longest = imagegen.longest_seconds(imagegen.find_model(t.agents[1].model, "video"))
+        self.assertIn(f"at most {longest:.1f} s", props["seconds"]["description"])
+
+    def test_the_longest_clips(self):
+        self.assertAlmostEqual(imagegen.longest_seconds(imagegen.find_model("minimax-h3")), 124 / 24)
+        self.assertAlmostEqual(imagegen.longest_seconds(imagegen.find_model("wan2.2-ti2v-5b")), 97 / 24)
+        self.assertAlmostEqual(imagegen.longest_seconds(imagegen.find_model("ltx-2.3-distilled")), 241 / 24)
+
+    def test_a_longest_clip_the_user_chose(self):
+        h3 = imagegen.find_model("minimax-h3")
+        self.assertEqual(imagegen.video_frames(h3, 30), 124)  # the model's own cap
+        self.assertEqual(imagegen.video_frames(h3, 30, 15), 362)  # 17 * 21 + 5, 15.1 s
+        self.assertEqual(imagegen.video_frames(h3, 10, 15), 243)  # the recipe author's 10 s
+        self.assertEqual(imagegen.video_frames(h3, None, 15), 124)  # no length asked: the model's own
+        self.assertEqual(imagegen.video_frames(h3, None, 3), 73)  # a shorter cap shortens that too
+        self.assertAlmostEqual(imagegen.longest_seconds(h3, 15), 362 / 24)
+        wan = imagegen.find_model("wan2.2-ti2v-5b")
+        self.assertEqual(imagegen.video_frames(wan, 15, 15), 361)  # 4 * 90 + 1
+
+    def test_a_team_file_sets_the_longest_clip(self):
+        data = {"conductor": {"model": "qwen3-8b", "gpu": "CUDA0"},
+                "agents": [{"role": "video", "model": "minimax-h3", "gpu": "CUDA1", "seconds": 15}]}
+        t = conductor.parse_team(data)
+        self.assertEqual(t.agents[0].seconds, 15.0)
+        tool = {x["function"]["name"]: x for x in conductor.tools_for(t.agents)}["ask_video"]
+        self.assertIn("at most 15.1 s", tool["function"]["parameters"]["properties"]["seconds"]["description"])
+        data["agents"][0]["seconds"] = "long"
+        with self.assertRaisesRegex(ValueError, "seconds"):
+            conductor.parse_team(data)
+
+    def test_up_video_seconds(self):
+        t = conductor.parse_team({"conductor": {"model": "qwen3-8b", "gpu": "CUDA0"},
+                                  "agents": [{"role": "video", "model": "minimax-h3", "gpu": "CUDA1"},
+                                             {"role": "code", "model": "qwen3-8b", "gpu": "CUDA2"}]})
+        said = []
+        cli.set_video_seconds(t, 15, said.append)
+        self.assertEqual([m.seconds for m in t.agents], [15, 0.0])
+        self.assertIn("up to 15.1 s", said[0])
+        with self.assertRaisesRegex(ValueError, "video-seconds"):
+            cli.set_video_seconds(t, 0, said.append)
+
+    def test_the_member_s_longest_clip_reaches_the_video(self):
+        sent = []
+
+        class FakeVideo:
+            @staticmethod
+            def make_video(port, prompt, model, shape, seconds, progress, size=None, longest=None):
+                sent.append(longest)
+        m = conductor.Member(name="video", model="wan2.2-ti2v-5b", gpu="CUDA1", role="video", seconds=12)
+        with mock.patch.object(imagegen, "make_video", FakeVideo.make_video):
+            conductor._default_video(m, "a cat", "landscape", 12, lambda s: None)
+        self.assertEqual(sent, [12])
+
+    def test_a_clip_shorter_than_asked_is_told(self):
+        t = video_team()
+        bodies = []
+        replies = [reply("", [("ask_video", {"task": "a cat", "seconds": 10})]), reply("ok")]
+
+        def post(port, body):
+            bodies.append(body)
+            return replies.pop(0)
+        o = conductor.Orchestra(t, post=post, picture=lambda *a: None,
+                                video=lambda *a: imagegen.Video(WEBM, "webm", "video/webm", 80.0, 1920, 1088, 124, 24))
+        o.answer({"messages": [{"role": "user", "content": "猫の動画を10秒で作って"}]})
+        self.assertIn("asked for 10 s, but this video model makes at most 5.2 s", bodies[1]["messages"][-1]["content"])
 
     def test_a_video_goes_under_the_answer(self):
         t = video_team()
@@ -541,7 +780,7 @@ class VideoMemberTest(unittest.TestCase):
 
     def test_weights_placed_by_sd_server(self):
         small = Device("RTX 2080 SUPER", 7 * GIB, 362e9, llama_device="CUDA0")
-        seat = mock.Mock(device=small, member=video_team().agents[1])
+        seat = mock.Mock(device=small, member=video_team().agents[1], remote=False)
         seat.member.model = "ltx-2.3-distilled"
         inst = mock.Mock(server="sd-server", backend="cpu", devices=[])
         args = mock.Mock(dir=None, yes=True)
@@ -552,6 +791,42 @@ class VideoMemberTest(unittest.TestCase):
         # forcing every weight into RAM ran a 32 GB PC out of it (2026-11-28); auto-fit placed them
         self.assertNotIn("--offload-to-cpu", argv)
         self.assertTrue(any("RAM or reads it from disk" in x for x in said))
+
+
+
+class OtherPcMediaTest(unittest.TestCase):
+    """A picture or video member on another PC (2026-12-02): that PC's worker runs it."""
+
+    def team(self):
+        return conductor.parse_team({
+            "conductor": {"model": "qwen3.5-9b", "gpu": "CUDA0"},
+            "agents": [{"name": "video", "role": "video", "model": "minimax-h3-flash", "gpu": "remote"}],
+        }, base_port=9000)
+
+    def test_seated_on_the_other_pc(self):
+        devices, host = tc._e5(far=True)
+        seats = conductor.seat_team(self.team(), devices, host, 8192, lambda n: (n, None),
+                                    lambda m, d, h, context: mock.Mock(cpu_bytes=0, tokens_per_second=50.0))
+        video = seats[1]
+        self.assertTrue(video.remote and video.member.is_video)
+        self.assertIsNone(video.plan)
+        text = conductor.format_team(seats)
+        self.assertIn("100.64.0.20", text)
+        self.assertIn("on the other PC's largest card", text)
+        # a remote member is not prepared on this PC
+        args = mock.Mock(dir=None, yes=True)
+        with mock.patch.object(imagegen, "media_command") as prepare:
+            self.assertEqual(cli._picture_commands(seats, devices, args, print), {})
+        prepare.assert_not_called()
+
+    def test_a_pc_that_only_lends_its_cards(self):
+        devices, host = tc._e5(far=True)
+        devices[-1].rpc_serve = False
+        with self.assertRaisesRegex(ValueError, "only lends its cards"):
+            conductor.seat_team(conductor.parse_team({
+                "conductor": {"model": "qwen3.5-9b", "gpu": "CUDA0"},
+                "agents": [{"name": "video", "role": "video", "model": "minimax-h3-flash",
+                            "gpu": "100.64.0.20"}]}), devices, host, 8192, lambda n: (n, None), mock.Mock())
 
 
 if __name__ == "__main__":

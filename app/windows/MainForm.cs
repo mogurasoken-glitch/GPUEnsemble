@@ -11,7 +11,7 @@ namespace GPUEnsembleApp
     enum Page { Home, Models, Link, Log }
 
     /// <summary>The window: a title bar, a menu on the left, one page on the right, and an icon in the notification area.</summary>
-    sealed class MainForm : Form
+    sealed partial class MainForm : Form
     {
         readonly ServerService server = new ServerService();
         readonly WorkerService worker = new WorkerService();
@@ -471,14 +471,49 @@ namespace GPUEnsembleApp
                      $"Reading the models' files... {catalogRead}/{catalogTotal} (a few minutes the first time; the app can be used meanwhile)");
         }
 
-        async void ReadState()
+        /// <summary>A reading was asked for while one ran: the choices changed meanwhile (the team chosen by hand), so
+        /// another follows it.</summary>
+        bool readAgain;
+        /// <summary>What is to be read again is only the team chosen by hand (no other change was asked meanwhile).</summary>
+        bool teamOnlyAgain;
+
+        void ReadState() => ReadState(teamOnly: false);
+
+        /// <summary>After a change of a role or a model of the team chosen by hand: only the team is checked again
+        /// (<c>team-check</c>, about a second), not the whole state (30 s and more on the E5).</summary>
+        void ReadTeam() => ReadState(teamOnly: true);
+
+        async void ReadState(bool teamOnly)
         {
-            if (reading) return;
+            if (reading)
+            {
+                teamOnlyAgain = readAgain ? teamOnlyAgain && teamOnly : teamOnly;
+                readAgain = true;
+                return;
+            }
             reading = true;
+            readAgain = false;
             if (page != Page.Log) Render();
-            var r = await Engine.ReadState(askOtherPcs: !LendOnly);
+            StateResult? r = null;
+            if (teamOnly && state != null && Settings.HandTeam)
+            {
+                var asked = state;
+                var (team, log) = await Engine.CheckTeam(askOtherPcs: !LendOnly);
+                if (team != null) r = StateResult.WithTeam(asked, team, log);
+                else if (log.Trim().Length > 0) AppendLog("[team-check] " + log.Trim().Replace("\n", " "));
+            }
+            if (r == null) r = await Engine.ReadState(askOtherPcs: !LendOnly);
             reading = false;
-            if (r.State != null) { state = r.State; readError = ""; Settings.ConcertoOffered = state.Concerto; }
+            if (readAgain)
+            {
+                // what was read is already out of date: show it only if there is nothing yet, and read again
+                readAgain = false;
+                // (only the team changed meanwhile: the rest of it is new, and the team is checked again on it)
+                if (r.State != null && (state == null || teamOnlyAgain)) { state = r.State; Settings.ConcertoOffered = state.Concerto; }
+                ReadState(teamOnly: teamOnlyAgain);
+                return;
+            }
+            if (r.State != null) { state = r.State; readError = ""; Settings.ConcertoOffered = state.Concerto; AfterStateForTeam(); }
             else readError = r.Log.Trim();
             foreach (var line in r.Log.Split('\n'))
                 if (line.Trim().Length > 0) AppendLog("[state] " + line.TrimEnd());
@@ -564,6 +599,7 @@ namespace GPUEnsembleApp
                 using (bmp)
                     bmp.Save(System.IO.Path.Combine(folder, $"{(int)p + 1}-{p.ToString().ToLowerInvariant()}.png"), System.Drawing.Imaging.ImageFormat.Png);
             }
+            if (OpenPicker > 0) await CapturePicker(folder);
             ExitApp();
         }
 
@@ -659,8 +695,9 @@ namespace GPUEnsembleApp
 
         void OpenChat()
         {
-            // conductor mode: GPUEnsemble's own chat page, which shows who was asked and the drawings
-            var url = server.Conductor ? server.ChatUrl + "chat" : server.ChatUrl;
+            // GPUEnsemble's own chat page in every mode: it keeps the chats on this PC (any model can open them
+            // again), and in the conductor mode it shows who was asked and the drawings
+            var url = server.ChatUrl + "chat";
             try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
             catch (Exception e) { MessageBox.Show(this, e.Message, "GPUEnsemble"); }
         }
@@ -675,7 +712,8 @@ namespace GPUEnsembleApp
         void UpdateSummary()
         {
             if (state == null) { summary.Text = ""; return; }
-            var gpus = state.Gpus.ToList();
+            // (the cards the user left out are not counted: manual choice of GPUs)
+            var gpus = state.Gpus.Where(GpuUsed).ToList();
             var pcs = gpus.Select(g => State.Str(g, "pc")).Distinct().Count();
             var vram = gpus.Sum(g => State.Num(g, "vram_gib"));
             summary.Text = gpus.Count == 0 ? T("GPU なし", "no GPU") :
@@ -909,7 +947,9 @@ namespace GPUEnsembleApp
                         card.Controls.Add(Wrap(T("ブーストはかかっていません: ", "Boost is not on: ") + server.BoostNote, inner, Small, Muted));
                     if (server.Context != null)
                         card.Controls.Add(Label(T($"コンテキスト: {server.Context:N0} トークン", $"Context: {server.Context:N0} tokens"), Small, Muted));
-                    var chatAt = server.Conductor ? server.ChatUrl + "chat" : server.ChatUrl;
+                    if (server.OwnEngine)
+                        card.Controls.Add(Label(T("エンジン: GPUEnsemble の独自エンジン（ベータ）", "Engine: GPUEnsemble's own (beta)"), Small, Muted));
+                    var chatAt = server.ChatUrl + "chat";
                     card.Controls.Add(Label(T($"チャット: {chatAt}　API: {server.ChatUrl}v1", $"Chat: {chatAt}   API: {server.ChatUrl}v1"), Small, Muted));
                     card.Controls.Add(Row(
                         Button(T("チャットを開く", "Open chat"), true, (s, e) => OpenChat()),
@@ -956,7 +996,9 @@ namespace GPUEnsembleApp
                     else if (conducting && state != null)
                     {
                         TeamPlan(card, inner);
-                        ModeChoice(card, inner);
+                        Choices(card, inner, Settings.HandTeam
+                            ? new List<(Action<Control, int>, int)> { (ModeChoice, 2) }  // pictures and video are roles of the cards then
+                            : new List<(Action<Control, int>, int)> { (ModeChoice, 2), (ImageChoice, 2), (VideoChoice, 2) });
                     }
                     else if (model != null)
                     {
@@ -974,6 +1016,7 @@ namespace GPUEnsembleApp
                         // (with the room each needs: the context length has four buttons, the others two)
                         var choices = new List<(Action<Control, int>, int)> { (BoostChoice, 2) };
                         if (!ConductorMode) choices.Add((ContextChoice, 3));
+                        if (!ConductorMode && State.Flag(model, "own_engine")) choices.Add((EngineChoice, 2));
                         if (Settings.ConcertoOffered) choices.Add((ModeChoice, 2));
                         Choices(card, inner, choices);
                     }
@@ -1026,19 +1069,26 @@ namespace GPUEnsembleApp
             var useOf = new Dictionary<int, double>();
             for (int k = 0; k < stages.Count; k++)
                 if (map.Stage[k] >= 0) useOf[map.Stage[k]] = (useOf.TryGetValue(map.Stage[k], out var u0) ? u0 : 0) + State.Num(stages[k], "used_gib");
+            var gpuList0 = state.Gpus.ToList();
             if (map.Many)
             {
-                PcList(col, map, useOf, w);
+                PcList(col, map, useOf, w, gi => DutyOf(gi, gpuList0[gi], conducting, model, stages, map));
+                var ramMany = conducting ? null : RamCard(model, Px(250));
+                if (ramMany != null) col.Controls.Add(ramMany);
                 foreach (var note in state.Notes)
                     col.Controls.Add(Wrap(note, w, Small, Muted));
                 col.Controls.Add(Row(Button(T("もう一度調べる", "Look again"), false, (s, e) => ReadState())));
                 return;
             }
             Section(col, T("使える GPU", "GPUs"));
+            GpuChoice(col, w);
             var gpus = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MaximumSize = new Size(w + Px(14), 0), Margin = new Padding(0), BackColor = Color.Transparent };
             var gpuList = state.Gpus.ToList();
             foreach (var gi in map.Order)
-                gpus.Controls.Add(GpuCard(gpuList[gi], map.Color(gi), useOf.TryGetValue(gi, out var used) ? used : (double?)null, Px(250), showPc: true));
+                gpus.Controls.Add(GpuCard(gpuList[gi], map.Color(gi), useOf.TryGetValue(gi, out var used) ? used : (double?)null, Px(250), showPc: true,
+                                          duty: DutyOf(gi, gpuList[gi], conducting, model, stages, map)));
+            var ram = conducting ? null : RamCard(model, Px(250));
+            if (ram != null && gpus.Controls.Count > 0) gpus.Controls.Add(ram);
             if (gpus.Controls.Count == 0)
                 gpus.Controls.Add(Label(T("GPU が見つかりませんでした。別の PC の GPU を使うか、CPU だけで動かします。",
                     "No GPU was found. Models use the GPUs of other PCs, or run on the CPU alone."), Body, Muted));
@@ -1159,15 +1209,174 @@ namespace GPUEnsembleApp
             return end > 3 && int.TryParse(name.Substring(3, end - 3), out var i) ? i : -1;
         }
 
+        // --- which card runs what ----------------------------------------------------------------------
+
+        /// <summary>
+        /// What a card does, under its name: the model it holds (ensemble: the model and its layers; concerto: the member's
+        /// role and model, and how many cards the member spans), or "not used". Running in concerto mode it follows the
+        /// monitor (each card's <c>member</c>), so it shows the team that really runs; before the monitor reads a card,
+        /// and when stopped, the plan in <c>state</c>. <c>none</c>: the card holds nothing (the line is dimmed).
+        /// </summary>
+        Func<(string text, bool none)>? DutyOf(int gi, Dictionary<string, object> g, bool conducting,
+                                               Dictionary<string, object>? model, List<Dictionary<string, object>> stages, GpuMap map)
+        {
+            if (state == null) return null;
+            var running = server.State == RunState.Ready;
+            var head = running ? T("担当: ", "Runs: ") : T("担当（予定）: ", "Will run: ");
+            if (!conducting)
+            {
+                if (model == null) return null;
+                var mine = Enumerable.Range(0, stages.Count).Where(k => map.Stage[k] == gi).Select(k => stages[k]).ToList();
+                if (mine.Count == 0) return () => (T("担当なし", "Not used"), true);
+                var layered = mine.Where(HasLayers).ToList();
+                var part = layered.Count > 0
+                    ? T($"層 {layered.Min(x => State.Num(x, "first")):0}-{layered.Max(x => State.Num(x, "last")):0}", $"layers {layered.Min(x => State.Num(x, "first")):0}-{layered.Max(x => State.Num(x, "last")):0}")
+                    : T("出力の層", "output layer");
+                var text = head + State.Str(model, "name") + T($"\n{part}", $"\n{part}");
+                return () => (text, false);
+            }
+            var plan = PlanDuty(g, head);
+            if (!running) return () => plan;
+            var index = GpuIndex(g);
+            var here = State.Flag(g, "here");
+            var endpoint = here ? null : State.Str(g, "endpoint");
+            var pc = here ? null : State.Str(g, "pc");
+            return () =>
+            {
+                var m = monitor.Last;
+                var read = m != null && State.Flag(m, "running") && index >= 0 ? monitor.Gpu(index, endpoint, pc) : null;
+                // (another PC's member is read on its first card only: the others keep the plan)
+                if (read == null) return plan;
+                var name = State.Str(read, "member");
+                if (name.Length == 0) return plan.none ? plan : (T("担当なし", "Not used"), true);
+                var o = Members(m!).FirstOrDefault(x => State.Str(x, "name") == name);
+                if (o == null) return plan;
+                var cards = MemberCards(m!, name).ToList();
+                var vram = cards.Count > 0 ? cards.Sum(x => State.Num(x, "total_gib")) : State.Num(g, "vram_gib");
+                return (head + RoleName(o) + "\n" + State.Str(o, "model") + Spans(Math.Max(1, cards.Count))
+                        + RamPart(State.Str(o, "model"), 0, vram), false);
+            };
+        }
+
+        /// <summary>The planned team's member on a card (<c>state</c>'s <c>team</c>: <c>gpus</c> are card names, <c>pc</c> its PC).</summary>
+        (string text, bool none) PlanDuty(Dictionary<string, object> g, string head)
+        {
+            var name = State.Str(g, "name");
+            var here = State.Flag(g, "here");
+            foreach (var m in state!.TeamMembers)
+            {
+                var gpus = (m.TryGetValue("gpus", out var v) && v is object[] a ? a : new object[0]).Select(x => Convert.ToString(x) ?? "").ToList();
+                if (!gpus.Contains(name) || State.Flag(m, "here") != here || (!here && State.Str(m, "pc") != State.Str(g, "pc"))) continue;
+                var vram = state.Gpus.Where(x => gpus.Contains(State.Str(x, "name")) && State.Flag(x, "here") == here
+                                                 && (here || State.Str(x, "pc") == State.Str(g, "pc"))).Sum(x => State.Num(x, "vram_gib"));
+                return (head + RoleName(m) + "\n" + State.Str(m, "model_name") + Spans(gpus.Count)
+                        + RamPart(State.Str(m, "model"), State.Num(m, "file_gib"), vram), false);
+            }
+            return (T("担当なし", "Not used"), true);
+        }
+
+        /// <summary>"(2 枚で分担)" for a member over several cards.</summary>
+        static string Spans(int cards) => cards > 1 ? T($"（{cards} 枚で分担）", $" (over {cards} cards)") : "";
+
+        /// <summary>
+        /// A member's model that does not fit in its cards' memory keeps the rest in RAM, and the CPU computes that part
+        /// (an MoE model's experts, as the code agent on a 4 GB laptop card): about the file less the cards' memory.
+        /// </summary>
+        string RamPart(string modelId, double fileGib, double vramGib)
+        {
+            var entry = state?.Model(modelId);
+            var file = entry != null && State.Num(entry, "file_gib") > 0 ? State.Num(entry, "file_gib") : fileGib;
+            var ram = file - vramGib;
+            return ram >= 1 ? T($"\n約 {ram:0} GB は RAM（CPU が計算）", $"\n~{ram:0} GB in RAM (computed by the CPU)") : "";
+        }
+
+        static IEnumerable<Dictionary<string, object>> Members(Dictionary<string, object> snap) =>
+            snap.TryGetValue("members", out var v) && v is object[] a ? a.OfType<Dictionary<string, object>>() : Enumerable.Empty<Dictionary<string, object>>();
+
+        /// <summary>The monitor's cards that hold a concerto member (<c>member</c>).</summary>
+        static IEnumerable<Dictionary<string, object>> MemberCards(Dictionary<string, object> snap, string member) =>
+            snap.TryGetValue("gpus", out var v) && v is object[] a
+                ? a.OfType<Dictionary<string, object>>().Where(x => State.Str(x, "member") == member)
+                : Enumerable.Empty<Dictionary<string, object>>();
+
+        /// <summary>Where a running member is, for the team lines on Home: "RTX 4090 ・ DESKTOP-4090".</summary>
+        string MemberWhere(Dictionary<string, object> snap, Dictionary<string, object> o)
+        {
+            var cards = MemberCards(snap, State.Str(o, "name")).ToList();
+            var names = cards.Count > 0 ? cards.Select(x => ShortGpu(State.Str(x, "name"))).ToList() : new List<string> { ShortGpu(State.Str(o, "gpu")) };
+            if (names.All(n => n.Length == 0)) return "";
+            var where = string.Join(" + ", names.GroupBy(n => n).Select(x => x.Count() > 1 ? $"{x.Key} ×{x.Count()}" : x.Key));
+            if (!State.Flag(o, "here"))
+            {
+                var pc = cards.Select(x => State.Str(x, "pc")).FirstOrDefault(x => x.Length > 0)
+                         ?? state?.TeamMembers.Where(x => State.Str(x, "name") == State.Str(o, "name")).Select(x => State.Str(x, "pc")).FirstOrDefault() ?? "";
+                if (pc.Length > 0) where += " ・ " + PcName(pc);
+            }
+            return where;
+        }
+
+        /// <summary>The line under a card's name that says what it runs (updated with the monitor).</summary>
+        void LiveDuty(Control parent, Func<(string text, bool none)> duty, int width)
+        {
+            var first = duty();
+            var label = Wrap(first.text, width, Small, first.none ? Muted : Gold);
+            label.Margin = new Padding(0, Px(2), 0, Px(4));
+            parent.Controls.Add(label);
+            live.Add(() =>
+            {
+                if (label.IsDisposed) return;
+                var t = duty();
+                if (label.Text != t.text) label.Text = t.text;
+                var c = t.none ? Muted : Gold;
+                if (label.ForeColor != c) label.ForeColor = c;
+            });
+        }
+
+        /// <summary>
+        /// Ensemble: the part of the model that stays in this PC's RAM, as a card after the GPUs, when the plan has one:
+        /// layers the CPU runs (<c>cpu_layers</c>), or an MoE model's experts left in RAM (<c>layout.experts_on_gpu</c> below 1).
+        /// </summary>
+        Card? RamCard(Dictionary<string, object>? model, int cardW)
+        {
+            if (model == null || Held) return null;
+            var layout = model.TryGetValue("layout", out var v) ? v as Dictionary<string, object> : null;
+            if (layout != null && State.Flag(layout, "there")) return null;  // the whole model runs on the other PC
+            var cpu = State.Num(model, "cpu_layers");
+            var experts = layout != null && layout.TryGetValue("experts_on_gpu", out var e) && e != null ? State.Num(layout, "experts_on_gpu") : 1.0;
+            if (cpu <= 0 && experts >= 0.995) return null;
+            var c = Card(band: Ui.Idle);
+            c.MinimumSize = new Size(cardW, 0);
+            c.MaximumSize = new Size(cardW, 0);
+            c.Controls.Add(Label(T("この PC", "This PC"), Small, Muted));
+            c.Controls.Add(Label(T("RAM（CPU）", "RAM (CPU)"), H2));
+            var head = server.State == RunState.Ready ? T("担当: ", "Runs: ") : T("担当（予定）: ", "Will run: ");
+            var lines = new List<string> { head + State.Str(model, "name") };
+            if (cpu > 0) lines.Add(T($"層 {cpu:0} 個を CPU が計算", $"{cpu:0} layers on the CPU"));
+            if (experts < 0.995)
+            {
+                var gib = State.Num(model, "file_gib") * (1 - experts);
+                lines.Add(T($"エキスパートの {(1 - experts) * 100:0}%（約 {gib:0} GB）を RAM に置き CPU が計算",
+                            $"{(1 - experts) * 100:0}% of the experts (~{gib:0} GB) in RAM, computed by the CPU"));
+            }
+            var w = cardW - Px(46);
+            var label = Wrap(string.Join("\n", lines), w, Small, Gold);
+            label.Margin = new Padding(0, Px(2), 0, Px(4));
+            c.Controls.Add(label);
+            return c;
+        }
+
         /// <summary>One GPU as a card: where it is, its name, and what the model will use of its memory.</summary>
-        Card GpuCard(Dictionary<string, object> g, Color color, double? used, int cardW, bool showPc)
+        Card GpuCard(Dictionary<string, object> g, Color color, double? used, int cardW, bool showPc, Func<(string text, bool none)>? duty = null)
         {
             var c = Card(band: color);
             c.MinimumSize = new Size(cardW, 0);
             c.MaximumSize = new Size(cardW, 0);
             if (showPc)
                 c.Controls.Add(Label(State.Flag(g, "here") ? T("この PC", "This PC") : T($"別の PC（{State.Str(g, "pc")}）", $"Other PC ({State.Str(g, "pc")})"), Small, Muted));
-            c.Controls.Add(Label(ShortGpu(State.Str(g, "name")), H2));
+            var on = GpuUsed(g);
+            c.Controls.Add(Label(ShortGpu(State.Str(g, "name")), H2, on ? Ink : Muted));
+            var editing = EditingTeam && on;
+            if (duty != null && !Held && !editing) LiveDuty(c, duty, cardW - Px(46));
             var vram = State.Num(g, "vram_gib");
             if (used.HasValue && !Held)
             {
@@ -1183,7 +1392,60 @@ namespace GPUEnsembleApp
             var pc = here ? null : State.Str(g, "pc");
             if (server.State == RunState.Ready && index >= 0 && (here || !string.IsNullOrEmpty(endpoint)))
                 LiveText(c, () => GpuNow(index, endpoint, pc), cardW - Px(46), Small, Ink);
+            if (Settings.ManualGpus && !Held)
+            {
+                var name = State.Str(g, "name");
+                c.Controls.Add(Check(T("使う", "Use"), on, use => SetGpuUsed(name, use)));
+            }
+            if (editing) TeamPickers(c, g, cardW - Px(46));
             return c;
+        }
+
+        /// <summary>A card the user did not leave out (<c>state</c>'s <c>used</c>; an older engine says nothing: used).</summary>
+        static bool GpuUsed(Dictionary<string, object> g) => !g.TryGetValue("used", out var v) || !(v is bool b) || b;
+
+        /// <summary>
+        /// The manual choice of GPUs over the cards on Home: off (the default), every card found runs models; ticked,
+        /// each card gets its own box, and the cards left unticked are left out of the plan (<c>--skip-gpu</c>).
+        /// </summary>
+        void GpuChoice(Control col, int w)
+        {
+            if (Held || state == null || !state.Gpus.Any()) return;
+            var manual = Settings.ManualGpus;
+            col.Controls.Add(Check(T("使う GPU を手動で選ぶ", "Choose the GPUs myself"), manual, SetManualGpus));
+            var off = state.Gpus.Count(g => !GpuUsed(g));
+            string text;
+            if (!manual)
+                text = T("オフのときは、見つかった GPU（つないだ PC の GPU も）をすべて自動で使います。",
+                         "When off, every GPU found is used, those of linked PCs too.");
+            else
+                text = T("チェックを外した GPU はモデルに使いません。", "The GPUs left unticked do not run models.")
+                       + (off > 0 ? T($"（いま {off} 枚を外しています）", $" ({off} left out now)") : "")
+                       + T(" 別の PC の GPU を外すと、その PC にモデルをまるごと任せる動かし方は使いません。",
+                           " With a GPU of another PC left out, that PC is not asked to run a whole model itself.");
+            if (server.Running || server.State == RunState.Ready)
+                text += T(" 変更は次に起動したときから効きます。", " Changes apply from the next start.");
+            col.Controls.Add(Wrap(text, w, Small, Muted));
+            TeamCheck(col, w);
+        }
+
+        void SetManualGpus(bool on)
+        {
+            try { Settings.ManualGpus = on; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            ReadState();  // the models and their plans change with the cards
+        }
+
+        void SetGpuUsed(string name, bool use)
+        {
+            try
+            {
+                var skipped = Settings.SkippedGpus;
+                skipped.RemoveAll(n => n == name);
+                if (!use) skipped.Add(name);
+                Settings.SkippedGpus = skipped;
+            }
+            catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            ReadState();
         }
 
         /// <summary>The PCs that hold a stretch of layers, in order, with the first and last layer of each stretch.</summary>
@@ -1214,10 +1476,23 @@ namespace GPUEnsembleApp
         public void OpenPc(string pc) => openPcs.Add(pc);
 
         /// <summary>
+        /// For pictures of a running model without running one (with <c>--state</c>): Home as if the model of the monitor
+        /// reading in <paramref name="file"/> (<c>monitor --json</c>'s line) ran, ensemble or concerto mode by its <c>mode</c>.
+        /// </summary>
+        public void PretendRunning(string file)
+        {
+            if (!(new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(
+                    System.IO.File.ReadAllText(file, System.Text.Encoding.UTF8)) is Dictionary<string, object> d)) return;
+            monitor.Pretend(d);
+            var conductor = State.Str(d, "mode") == "conductor";
+            server.Pretend(conductor, conductor ? null : State.Str(d, "model"));
+        }
+
+        /// <summary>
         /// Many GPUs: one row per PC (its color, where it is, its GPUs, their memory side by side), in the order
         /// of the model's split; a row opens to show that PC's GPUs as cards.
         /// </summary>
-        void PcList(Control col, GpuMap map, Dictionary<int, double> useOf, int w)
+        void PcList(Control col, GpuMap map, Dictionary<int, double> useOf, int w, Func<int, Func<(string text, bool none)>?> duty)
         {
             var gpuList = state!.Gpus.ToList();
             var head = Row(Label(T("使える GPU", "GPUs"), H2),
@@ -1226,6 +1501,7 @@ namespace GPUEnsembleApp
             head.Margin = new Padding(0, Px(14), 0, Px(10));
             head.Controls[1].Margin = new Padding(Px(12), Px(5), 0, 0);
             col.Controls.Add(head);
+            GpuChoice(col, w);
 
             var list = Card();
             list.Padding = new Padding(0, Px(6), 0, Px(6));
@@ -1235,7 +1511,7 @@ namespace GPUEnsembleApp
             foreach (var (pc, cards) in map.Pcs)
             {
                 var color = map.PcColor(pc);
-                var open = openPcs.Contains(pc);
+                var open = openPcs.Contains(pc) || EditingTeam;  // the cards' roles are chosen in the rows
                 var here = cards.Any(i => State.Flag(gpuList[i], "here"));
                 var row = new PcRow(color, open) { Width = w - Px(2), Height = Px(62) };
                 row.Click += (s, e) => { if (!openPcs.Remove(pc)) openPcs.Add(pc); Render(); };
@@ -1276,7 +1552,7 @@ namespace GPUEnsembleApp
                     };
                     var cardW = Math.Max(Px(180), (w - Px(40)) / 4 - Px(14));
                     foreach (var i in cards)
-                        detail.Controls.Add(GpuCard(gpuList[i], color, useOf.TryGetValue(i, out var u) ? u : (double?)null, cardW, showPc: false));
+                        detail.Controls.Add(GpuCard(gpuList[i], color, useOf.TryGetValue(i, out var u) ? u : (double?)null, cardW, showPc: false, duty: duty(i)));
                     list.Controls.Add(detail);
                 }
             }
@@ -1724,6 +2000,8 @@ namespace GPUEnsembleApp
                 case "reasoning": return T("推論・計算担当", "Reasoning");
                 case "general": return T("一般担当", "General");
                 case "drawing": return T("図面担当", "Drawing");
+                case "video": return T("動画係", "Video");
+                case "image": return T("画像係", "Pictures");
                 default: return State.Str(m, "name");
             }
         }
@@ -1732,7 +2010,18 @@ namespace GPUEnsembleApp
         void TeamPlan(Control card, int inner)
         {
             var members = state!.TeamMembers.ToList();
-            card.Controls.Add(Label(T("コンチェルトモードの担当", "Concerto mode team"), Small, Muted));
+            var hand = state.TeamManual;
+            card.Controls.Add(Label(hand ? T("コンチェルトモードの担当（手動）", "Concerto mode team (chosen by hand)") : T("コンチェルトモードの担当", "Concerto mode team"), Small, Muted));
+            var blocker = TeamBlocker();
+            if (hand && (members.Count == 0 || blocker.Length > 0))
+            {
+                foreach (var m in members) card.Controls.Add(Wrap($"{RoleName(m)}  {State.Str(m, "model_name")}", inner, Body, Says(m, "problems").Any() ? Bad : Ink));
+                card.Controls.Add(Wrap(blocker + T(" 下の GPU カードで担当とモデルを選べます。", " Choose the roles and models on the GPU cards below."), inner, Body, Bad));
+                var start = Button(T("起動", "Start"), true, (s, e) => { });
+                start.Enabled = false;
+                card.Controls.Add(Row(start, Button(T("自動の担当に戻す", "Back to the automatic team"), false, (s, e) => SetManualTeam(false))));
+                return;
+            }
             if (members.Count == 0)
             {
                 card.Controls.Add(Wrap(T("このカードの組み合わせでは担当を組めませんでした: ", "No team fits these cards: ") + state.TeamError, inner, Body, Muted));
@@ -1742,16 +2031,26 @@ namespace GPUEnsembleApp
             {
                 var where = string.Join(" + ", ((object[]?)(m.TryGetValue("gpus", out var g) ? g : null) ?? new object[0]).Select(x => ShortGpu(Convert.ToString(x) ?? "")));
                 if (!State.Flag(m, "here")) where += T($"（{PcName(State.Str(m, "pc"))}）", $" ({PcName(State.Str(m, "pc"))})");
+                var role = State.Str(m, "role");
+                var media = role == "video" || role == "image";
+                var what = media
+                    ? (role == "video" ? T("動画を作ります", "makes videos") : T("画像を作ります", "makes pictures"))
+                      + (State.Num(m, "download_gib") > 0 ? T($"（初回は {Gib(State.Num(m, "download_gib"))} をダウンロード）", $" (downloads {Gib(State.Num(m, "download_gib"))} the first time)") : "")
+                    : $"{T("見込み", "est.")} {State.Num(m, "speed"):0} {T("トークン/秒", "tokens/s")}"
+                      + (State.Num(m, "download_gib") > 0 ? T($"（初回は {Gib(State.Num(m, "download_gib"))} をダウンロード）", $" (downloads {Gib(State.Num(m, "download_gib"))} the first time)") : "");
                 var line = Row(
                     Label(RoleName(m), State.Flag(m, "conductor") ? Bold : Body, State.Flag(m, "conductor") ? Gold : Ink),
-                    Label($"{State.Str(m, "model_name")} ・ {where} ・ {T("見込み", "est.")} {State.Num(m, "speed"):0} {T("トークン/秒", "tokens/s")}", Small, Muted));
+                    Label($"{State.Str(m, "model_name")} ・ {where} ・ {what}", Small, Muted));
                 line.WrapContents = true;
                 line.Margin = new Padding(0, Px(4), 0, 0);
                 card.Controls.Add(line);
             }
-            card.Controls.Add(Wrap(T("カードごとに別のモデルを動かし、一番大きいカードの指揮者が質問を担当に振り分けます。この PC のカードには、ダウンロード済みのモデルを優先して選んでいます。",
-                                     "Each card runs a model of its own; the conductor on the largest card hands questions to the others. This PC's cards get downloaded models first."),
-                                   inner, Small, Muted));
+            card.Controls.Add(Wrap(hand
+                ? T("下の GPU カードで選んだ担当とモデルで動かします。", "Runs the roles and models chosen on the GPU cards below.")
+                  + string.Concat(members.SelectMany(m => Says(m, "warnings")).Take(1).Select(w => T(" 注意: ", " Note: ") + WarningText(w, members.First(m => Says(m, "warnings").Contains(w)))))
+                : T("カードごとに別のモデルを動かし、指揮者が質問を担当に振り分けます。動画係はいちばん強いカードに置き、指揮者は残りのカードを束ねることもあります。この PC のカードには、ダウンロード済みのモデルを優先して選んでいます。",
+                    "Each card runs a model of its own; the conductor hands questions to the others. The video member gets the strongest card, and the conductor may join the cards left. This PC's cards get downloaded models first."),
+                inner, Small, Muted));
             var better = state.TeamBetter.ToList();
             if (better.Count > 0)
             {
@@ -1790,7 +2089,8 @@ namespace GPUEnsembleApp
                 else if (State.Flag(o, "ready") || !State.Flag(o, "here")) now = T("待機中", "idle");
                 else now = T("読み込み中", "loading");
                 var speed = o.TryGetValue("speed", out var sp) && sp != null ? T($" ・ {SpeedText(State.Num(o, "speed"))} トークン/秒", $" · {SpeedText(State.Num(o, "speed"))} tokens/s") : "";
-                lines.Add($"{RoleName(o)}  {State.Str(o, "model")}: {now}{speed}");
+                var where = MemberWhere(m, o);
+                lines.Add($"{RoleName(o)}  {State.Str(o, "model")}" + (where.Length > 0 ? T($"（{where}）", $" ({where})") : "") + $": {now}{speed}");
             }
             return (string.Join("\n", lines), false);
         }
@@ -1853,6 +2153,68 @@ namespace GPUEnsembleApp
                 Button(T("コンチェルト", "Concerto"), on, (s, e) => SetConductor(true))));
         }
 
+        /// <summary>Concerto mode: whether the team has a video member (<see cref="Settings.Video"/>), kept for the next starts.</summary>
+        void VideoChoice(Control card, int inner)
+        {
+            if (!Settings.Conductor) return;
+            var on = Settings.Video;
+            var title = Label(T("動画係", "Video member"), Bold);
+            title.Margin = new Padding(0, Px(14), 0, 0);
+            card.Controls.Add(title);
+            card.Controls.Add(Wrap(T("カードを 1 枚、動画を作る係にします。そのカードで動けば MiniMax H3（音声付き）、動かなければ Wan 2.2 5B を選びます。8 GB のカードでも動きます。",
+                                     "One card makes videos. MiniMax H3 (with sound) where the card runs it, else Wan 2.2 5B. 8 GB cards work too."),
+                                   inner, Small, Muted));
+            card.Controls.Add(Row(
+                Button(T("オン", "On"), on, (s, e) => SetVideo(true)),
+                Button(T("オフ", "Off"), !on, (s, e) => SetVideo(false))));
+            if (!on && !Settings.HandTeam) return;  // no video member to set a length for
+            var lengthTitle = Label(T("動画の長さの上限", "Longest video"), Bold);
+            lengthTitle.Margin = new Padding(0, Px(10), 0, 0);
+            card.Controls.Add(lengthTitle);
+            card.Controls.Add(Wrap(T("チャットで「10 秒で」のように頼んだときの最長です。長いほど作るのに時間がかかります（ほぼ長さに比例）。MiniMax H3 は 5 秒を超えると音が悪くなることがあります（試験段階）。",
+                                     "The longest clip when you ask for a length in the chat (\"10 seconds\"). Longer clips take longer to make (about in proportion). MiniMax H3's sound may get worse past 5 s (experimental)."),
+                                   inner, Small, Muted));
+            var chosen = Settings.VideoSeconds ?? Settings.VideoLengths[0];
+            card.Controls.Add(Row(Settings.VideoLengths.Select(n =>
+                Button(T(n + " 秒", n + " s"), n == chosen, (s, e) => SetVideoSeconds(n))).ToArray()));
+        }
+
+        void SetVideoSeconds(int seconds)
+        {
+            try { Settings.VideoSeconds = seconds; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            Render();  // used from the next start
+        }
+
+        /// <summary>Concerto mode: whether the team has a picture member (<see cref="Settings.Image"/>), kept for the next starts.</summary>
+        void ImageChoice(Control card, int inner)
+        {
+            if (!Settings.Conductor) return;
+            var on = Settings.Image;
+            var title = Label(T("画像係", "Picture member"), Bold);
+            title.Margin = new Padding(0, Px(14), 0, 0);
+            card.Controls.Add(title);
+            card.Controls.Add(Wrap(T("カードを 1 枚、画像を作る係にします（Z-Image Turbo）。この PC のいちばん小さいカードを使います。",
+                                     "One card makes pictures (Z-Image Turbo), this PC's smallest."),
+                                   inner, Small, Muted));
+            card.Controls.Add(Row(
+                Button(T("オン", "On"), on, (s, e) => SetImage(true)),
+                Button(T("オフ", "Off"), !on, (s, e) => SetImage(false))));
+        }
+
+        void SetImage(bool on)
+        {
+            try { Settings.Image = on; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            ReadState();  // the team with (or without) the picture member
+            Render();
+        }
+
+        void SetVideo(bool on)
+        {
+            try { Settings.Video = on; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            ReadState();  // the team with (or without) the video member
+            Render();
+        }
+
         void SetConductor(bool on)
         {
             try { Settings.Conductor = on; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
@@ -1895,6 +2257,28 @@ namespace GPUEnsembleApp
                 Button("32K", now == 32768, (s, e) => SetContext(32768)),
                 Button("64K", now == 65536, (s, e) => SetContext(65536)),
                 Button("128K", now == 131072, (s, e) => SetContext(131072))));
+        }
+
+        /// <summary>What runs a model that GPUEnsemble's own engine can run (the state's <c>own_engine</c>): the own engine
+        /// unless the user picks llama.cpp, kept for the next starts.</summary>
+        void EngineChoice(Control card, int inner)
+        {
+            var own = Settings.OwnEngine;
+            var title = Label(T("エンジン", "Engine"), Bold);
+            title.Margin = new Padding(0, Px(14), 0, 0);
+            card.Controls.Add(title);
+            card.Controls.Add(Wrap(T("このモデルは GPUEnsemble の独自エンジン（ベータ）で動かせます。動かせなかったときは、自動で llama.cpp で起動します。",
+                                     "GPUEnsemble's own engine (beta) can run this model. When it does not start, llama.cpp runs the model instead."),
+                                   inner, Small, Muted));
+            card.Controls.Add(Row(
+                Button(T("独自エンジン", "Own engine"), own, (s, e) => SetOwnEngine(true)),
+                Button("llama.cpp", !own, (s, e) => SetOwnEngine(false))));
+        }
+
+        void SetOwnEngine(bool on)
+        {
+            try { Settings.OwnEngine = on; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            Render();
         }
 
         void SetContext(int? tokens)

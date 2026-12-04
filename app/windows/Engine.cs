@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -123,6 +124,41 @@ namespace GPUEnsembleApp
             });
         }
 
+        /// <summary>
+        /// Checks the team chosen by hand again on the cards the last <c>state</c> found (<c>team-check</c>), after a change
+        /// of a role or a model: about a second on the E5, where a whole <c>state</c> takes 30-37 s (2026-12-04: it plans
+        /// every model of the list for Home and looks for the other PCs). The team, or null (then read the whole state).
+        /// </summary>
+        public static Task<(Dictionary<string, object>? Team, string Log)> CheckTeam(bool askOtherPcs)
+        {
+            return Task.Run<(Dictionary<string, object>?, string)>(() =>
+            {
+                if (StateFile != null) return (null, "");
+                var args = new List<string> { "team-check", "--team", TeamChoice.TeamPath };
+                if (askOtherPcs) { args.Add("--remote"); args.Add("auto"); }
+                args.AddRange(Settings.SkipArgs());
+                var p = new ChildProcess(StartInfo(args));
+                var output = new StringBuilder();
+                var errors = new StringBuilder();
+                p.Output += line => { lock (output) output.AppendLine(line); };
+                p.Error += line => { lock (errors) errors.AppendLine(line); };
+                p.Start();
+                p.StandardInput.Close();
+                p.WaitForExit(120_000);
+                if (!p.HasExited) { p.Stop(); return (null, "team-check: timeout\n" + errors); }
+                if (p.ExitCode != 0) return (null, errors.ToString());
+                try
+                {
+                    var json = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+                    if (json.DeserializeObject(output.ToString()) is Dictionary<string, object> d && d.TryGetValue("team", out var t) &&
+                        t is Dictionary<string, object> team)
+                        return (team, errors.ToString());
+                    return (null, "team-check: no team\n" + errors);
+                }
+                catch (Exception e) { return (null, e.Message + "\n" + errors); }
+            });
+        }
+
         /// <summary>Runs <c>state</c> (see the planner's appstate.py) and parses its JSON.</summary>
         /// <summary>
         /// With <c>--state FILE</c> the app shows that saved <c>state</c> output instead of asking the engine:
@@ -146,6 +182,13 @@ namespace GPUEnsembleApp
                 }
                 var args = new List<string> { "state" };
                 if (askOtherPcs) { args.Add("--remote"); args.Add("auto"); }
+                args.AddRange(Settings.SkipArgs());
+                if (Settings.HandTeam) { args.Add("--team"); args.Add(TeamChoice.TeamPath); }  // the team chosen card by card
+                else
+                {
+                    if (Settings.Video) { args.Add("--video"); args.Add("auto"); }  // the team a concerto start runs
+                    if (Settings.Image) { args.Add("--image"); args.Add("auto"); }
+                }
                 var p = new ChildProcess(StartInfo(args));
                 var output = new StringBuilder();
                 var errors = new StringBuilder();
@@ -153,7 +196,11 @@ namespace GPUEnsembleApp
                 p.Error += line => { lock (errors) errors.AppendLine(line); };
                 p.Start();
                 p.StandardInput.Close();
-                p.WaitForExit(120_000);
+                // Planning every model of the list for this PC's cards and other PCs' takes a while on an old
+                // CPU: tens of seconds with four cards on the E5 (dual Xeon E5-2680 v1). Before the planner
+                // shared stage prices across card orders it took 270 s there, and this limit, then 120 s,
+                // left the app with nothing to show.
+                p.WaitForExit(300_000);
                 if (!p.HasExited) { p.Stop(); return new StateResult(null, "timeout\n" + errors); }
                 try
                 {
@@ -241,6 +288,41 @@ namespace GPUEnsembleApp
         /// Boost mode: <c>up --boost</c> locks the clocks of this PC's cards that run the model until it stops. It asks for
         /// administrator rights each time and draws more power, so it is off unless the user turns it on.
         /// </summary>
+        /// <summary>
+        /// Concerto mode with a video member on a card of its own (<c>up --mode conductor --video auto</c>): MiniMax H3 where
+        /// the card runs it (RTX 20-50 on Windows), else Wan 2.2 5B. Off unless the user turns it on: it takes a card from the
+        /// language models, and MiniMax H3 is a large download the first time.
+        /// </summary>
+        public static bool Video
+        {
+            get => Get("video") == "auto";
+            set => Put("video", value ? "auto" : null);
+        }
+
+        /// <summary>The video lengths the app offers (seconds); the first is the default.</summary>
+        public static readonly int[] VideoLengths = { 5, 10, 15 };
+
+        /// <summary>
+        /// The longest clip the video member makes when a user asks for a length (<c>up --video-seconds N</c>): 10 or 15 s;
+        /// null for the model's own (MiniMax H3 5 s). Longer clips take longer to make (about in proportion), and MiniMax
+        /// H3's sound was found worse at 14 s by the recipe's author, so 5 s stays the default.
+        /// </summary>
+        public static int? VideoSeconds
+        {
+            get => int.TryParse(Get("video_seconds"), out var n) && n > VideoLengths[0] && n <= 60 ? n : (int?)null;
+            set => Put("video_seconds", value == null || value <= VideoLengths[0] ? null : value.ToString());
+        }
+
+        /// <summary>
+        /// Concerto mode with a picture member on a card of its own (<c>up --mode conductor --image auto</c>): Z-Image Turbo on
+        /// this PC's smallest card (another PC's when this PC has none free). Off unless the user turns it on.
+        /// </summary>
+        public static bool Image
+        {
+            get => Get("image") == "auto";
+            set => Put("image", value ? "auto" : null);
+        }
+
         /// <summary>Models tagged "uncensored" are listed on the Models page (off: they are hidden).</summary>
         public static bool ShowUncensored
         {
@@ -262,6 +344,54 @@ namespace GPUEnsembleApp
         {
             get => int.TryParse(Get("context"), out var n) && n > 0 ? n : (int?)null;
             set => Put("context", value?.ToString());
+        }
+
+        /// <summary>
+        /// GPUEnsemble's own engine (beta) runs the models it can (<c>up --engine auto</c>; llama.cpp runs the others and
+        /// takes over when the engine does not start): on unless the user turns it off ("engine": "llama.cpp").
+        /// </summary>
+        public static bool OwnEngine
+        {
+            get => Get("engine") != "llama.cpp";
+            set => Put("engine", value ? null : "llama.cpp");
+        }
+
+        /// <summary>
+        /// Whether the user picks the GPUs that run models (on: the cards in <see cref="SkippedGpus"/> are left out with
+        /// <c>--skip-gpu</c>); off, the default, uses every card found, this PC's and those other PCs lend.
+        /// </summary>
+        public static bool ManualGpus
+        {
+            get => Get("gpu_choice") == "manual";
+            set => Put("gpu_choice", value ? "manual" : null);
+        }
+
+        /// <summary>The cards the user unticked (their names in <c>state</c>'s <c>gpus</c>), kept while the choice is automatic
+        /// too, so that the manual choice comes back as it was.</summary>
+        public static List<string> SkippedGpus
+        {
+            get => (Get("skip_gpus") ?? "").Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries).ToList();
+            set => Put("skip_gpus", string.Join("\n", value.Distinct()));
+        }
+
+        /// <summary>
+        /// Concerto mode: whether the user gives each card its role and model (on, with the GPUs chosen by hand: the team in
+        /// <see cref="TeamChoice"/>); off, the default, the team is picked from the cards and the list of models.
+        /// </summary>
+        public static bool ManualTeam
+        {
+            get => Get("team_choice") == "manual";
+            set => Put("team_choice", value ? "manual" : null);
+        }
+
+        /// <summary>The next concerto start and <c>state</c> take the team chosen by hand (<c>--team</c>).</summary>
+        public static bool HandTeam => Conductor && ManualGpus && ManualTeam && File.Exists(TeamChoice.TeamPath);
+
+        /// <summary><c>--skip-gpu NAME</c> for each card left out, for <c>state</c> and <c>up</c>; none unless the choice is manual.</summary>
+        public static IEnumerable<string> SkipArgs()
+        {
+            if (!ManualGpus) yield break;
+            foreach (var name in SkippedGpus) { yield return "--skip-gpu"; yield return name; }
         }
 
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -305,6 +435,9 @@ namespace GPUEnsembleApp
 
     sealed class StateResult
     {
+        /// <summary>The state with its team checked again (<c>team-check</c>), when only the team was read.</summary>
+        public static StateResult WithTeam(State state, Dictionary<string, object> team, string log) => new StateResult(state.WithTeam(team), log);
+
         public StateResult(State? state, string log) { State = state; Log = log; }
         public State? State { get; }
         public string Log { get; }
@@ -315,6 +448,9 @@ namespace GPUEnsembleApp
     {
         readonly Dictionary<string, object> d;
         public State(Dictionary<string, object> d) { this.d = d; }
+
+        /// <summary>This state with another <c>team</c> (what <c>team-check</c> says of the team chosen by hand).</summary>
+        public State WithTeam(Dictionary<string, object> team) => new State(new Dictionary<string, object>(d) { ["team"] = team });
 
         public string? Best => d.TryGetValue("best", out var v) ? v as string : null;
         public bool LlamaCpp => d.TryGetValue("llama_cpp", out var v) && v is bool b && b;
@@ -345,6 +481,21 @@ namespace GPUEnsembleApp
                     foreach (var o in a) if (o is Dictionary<string, object> x) yield return x;
             }
         }
+
+        /// <summary>The team is the one chosen by hand (<c>state --team</c>): its members carry <c>problems</c> and <c>warnings</c>.</summary>
+        public bool TeamManual => Team != null && Flag(Team, "manual");
+        /// <summary>The team chosen by hand can start (no member has a problem, and the file reads).</summary>
+        public bool TeamOk => Team != null && Flag(Team, "ok");
+        /// <summary>Why the team chosen by hand does not read: no_conductor, no_agent, same_card, bad_file; else "".</summary>
+        public string TeamErrorCode => Team != null ? Str(Team, "error_code") : "";
+
+        /// <summary>What a card (or cards joined, or another PC) can take, by its <c>gpu</c> in the team file: <c>llm</c>, <c>image</c>,
+        /// <c>video</c> lists (<c>state --team</c>'s <c>team.choices</c>); null when the engine did not say.</summary>
+        public Dictionary<string, object>? TeamChoices(string gpu) =>
+            Team != null && Team.TryGetValue("choices", out var v) && v is Dictionary<string, object> all && all.TryGetValue(gpu, out var c)
+                ? c as Dictionary<string, object> : null;
+
+        Dictionary<string, object>? Team => d.TryGetValue("team", out var t) ? t as Dictionary<string, object> : null;
 
         /// <summary>Why there is no team (too few cards, nothing fits), else "".</summary>
         public string TeamError => d.TryGetValue("team", out var t) && t is Dictionary<string, object> team ? Str(team, "error") : "";
@@ -529,8 +680,8 @@ namespace GPUEnsembleApp
         static readonly Regex using_ = new Regex(@"^gate: the PC at (?<address>[0-9a-fA-F:.]+) is (?<what>using|done with) these GPUs");
         // serving: "the PC at 1.2.3.4 asks this PC to run ID itself" / "stopped ID for the PC at ..." / "could not run ID for the PC at ..."
         static readonly Regex serving = new Regex(@"^(?:the PC at (?<start>[0-9a-fA-F:.]+) asks this PC to run |(?:stopped|could not run) \S+ for the PC at (?<end>[0-9a-fA-F:.]+))");
-        // cli._up: "starting llama-server with NAME; ..."
-        static readonly Regex starting = new Regex(@"^starting llama-server with (?<name>[^;]+);");
+        // cli._up: "starting llama-server with NAME; ..." (gpue-server when GPUEnsemble's own engine runs the model)
+        static readonly Regex starting = new Regex(@"^starting (?:llama|gpue)-server with (?<name>[^;]+);");
 
         public static bool Progress(string line, out double done, out double total, out int minutes)
         {

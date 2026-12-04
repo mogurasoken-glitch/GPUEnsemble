@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Web.Script.Serialization;
 
 namespace GPUEnsembleApp
@@ -120,18 +121,34 @@ namespace GPUEnsembleApp
             yield return "--yes";
             yield return "--remote";
             yield return "auto";
+            foreach (var a in skipAsked) yield return a;  // the cards the user left out (manual choice of GPUs)
             if (Conductor)
             {
                 // the team is picked from the cards and the catalog; boost is for a model split over the cards
                 yield return "--mode";
                 yield return "conductor";
+                // the longest clip the video member makes (the user's 10 or 15 s; none: the model's own, MiniMax H3 5 s)
+                if (videoSecondsAsked != null) { yield return "--video-seconds"; yield return videoSecondsAsked.Value.ToString(); }
+                if (teamAsked != null) { yield return "--team"; yield return teamAsked; yield break; }  // chosen card by card
                 if (BestTeam) yield return "--best";  // the proposed models, downloading what is missing
+                if (videoAsked) { yield return "--video"; yield return "auto"; }  // MiniMax H3 where the card runs it
+                if (imageAsked) { yield return "--image"; yield return "auto"; }
                 yield break;
             }
             if (!string.IsNullOrEmpty(ModelId)) { yield return "--model"; yield return ModelId!; }
             if (boostAsked) yield return "--boost";
             if (contextAsked != null) { yield return "--ctx"; yield return contextAsked.Value.ToString(); }
+            if (ownEngineAsked) { yield return "--engine"; yield return "auto"; }
         }
+
+        bool ownEngineAsked;
+        bool videoAsked;
+        bool imageAsked;
+        int? videoSecondsAsked;
+        string? teamAsked;
+        /// <summary>GPUEnsemble's own engine runs this model (the engine's "note: beta: GPUEnsemble's own engine runs ..." line).</summary>
+        public bool OwnEngine { get; private set; }
+        List<string> skipAsked = new List<string>();
 
         int? contextAsked;
         /// <summary>The context length this run started with (from its command line), else null.</summary>
@@ -152,6 +169,13 @@ namespace GPUEnsembleApp
             Conductor = Settings.Conductor;
             boostAsked = Settings.Boost && !Conductor;
             contextAsked = Conductor ? null : Settings.Context;
+            ownEngineAsked = Settings.OwnEngine && !Conductor;
+            videoAsked = Conductor && Settings.Video;
+            imageAsked = Conductor && Settings.Image;
+            videoSecondsAsked = Conductor ? Settings.VideoSeconds : null;
+            teamAsked = Conductor && Settings.HandTeam ? TeamChoice.TeamPath : null;
+            OwnEngine = false;
+            skipAsked = Settings.SkipArgs().ToList();
             Context = null;
             Boosted = false;
             BoostNote = "";
@@ -161,12 +185,23 @@ namespace GPUEnsembleApp
         {
             if (line.StartsWith("boost: on", StringComparison.Ordinal)) { Boosted = true; Raise(); return; }
             if (line.StartsWith("note: --boost: ", StringComparison.Ordinal)) { BoostNote = line.Substring(15); Raise(); return; }
+            if (line.StartsWith("note: beta: GPUEnsemble's own engine runs", StringComparison.Ordinal)) { OwnEngine = true; Raise(); return; }
+            // (the engine did not start, and llama.cpp takes over: cli._up)
+            if (line.StartsWith("note: GPUEnsemble's own engine did not start", StringComparison.Ordinal)) { OwnEngine = false; Raise(); return; }
             var ctx = Lines.Context(line);
             if (ctx != null) { Context = ctx; Raise(); }
             var name = Lines.Starting(line);
             if (name != null) { RunningModel = name; State = RunState.Starting; Raise(); return; }
             var url = Lines.Ready(line);
             if (url != null) { ChatUrl = url; State = RunState.Ready; Raise(); }
+        }
+
+        /// <summary>For pictures of a running model with <c>--state</c> (<c>--monitor FILE</c>): ready, with nothing started.</summary>
+        public void Pretend(bool conductor, string? model)
+        {
+            Conductor = conductor;
+            RunningModel = model;
+            State = RunState.Ready;
         }
     }
 
@@ -325,6 +360,9 @@ namespace GPUEnsembleApp
             try { p.Start(); p.StandardInput.Close(); }
             catch (Exception) { child = null; }
         }
+
+        /// <summary>For pictures with <c>--state</c> (<c>--monitor FILE</c>): a reading from a file instead of the monitor.</summary>
+        public void Pretend(Dictionary<string, object> reading) => Last = reading;
 
         public void Stop()
         {

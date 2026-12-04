@@ -59,14 +59,18 @@ Models are not part of GPUEnsemble and are not redistributed by it: each one is 
 | gpt-oss-20b MXFP4 | [ggml-org/gpt-oss-20b-GGUF](https://huggingface.co/ggml-org/gpt-oss-20b-GGUF) |
 | Devstral-Small-2-24B Q4_K_M | [unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF](https://huggingface.co/unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF) |
 | Gemma-4-12B Q4_K_M | [unsloth/gemma-4-12b-it-GGUF](https://huggingface.co/unsloth/gemma-4-12b-it-GGUF) |
+| Gemma-4-12B Heretic Q4_K_M (igorls; its page says license "gemma" and points to the [Gemma terms](https://ai.google.dev/gemma/terms), while the original Gemma 4 is Apache-2.0; shown only when "Show uncensored" is on) | [igorls/gemma-4-12B-it-heretic-GGUF](https://huggingface.co/igorls/gemma-4-12B-it-heretic-GGUF) |
 | Ministral-3-14B Q4_K_M | [unsloth/Ministral-3-14B-Instruct-2512-GGUF](https://huggingface.co/unsloth/Ministral-3-14B-Instruct-2512-GGUF) |
 | Phi-4 14B Q4_K_M | [unsloth/phi-4-GGUF](https://huggingface.co/unsloth/phi-4-GGUF) |
 | Qwen3.5-9B Q4_K_M | [unsloth/Qwen3.5-9B-GGUF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) |
+| Qwen3.5-9B Uncensored Aggressive Q4_K_M (HauhauCS; Apache-2.0; shown only when "Show uncensored" is on) | [HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive](https://huggingface.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive) |
 | Granite-4.2-8B Q4_K_M | [bartowski/granite-4.2-8b-GGUF](https://huggingface.co/bartowski/granite-4.2-8b-GGUF) |
 | Ministral-3-8B Q4_K_M | [unsloth/Ministral-3-8B-Instruct-2512-GGUF](https://huggingface.co/unsloth/Ministral-3-8B-Instruct-2512-GGUF) |
 | Qwen3-8B Q4_K_M | [Qwen/Qwen3-8B-GGUF](https://huggingface.co/Qwen/Qwen3-8B-GGUF) |
 | Gemma-4-E4B Q4_0 | [ggml-org/gemma-4-E4B-it-GGUF](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF) |
+| Gemma-4-E4B Ultra Uncensored Heretic Q4_K_M (llmfan46; Apache-2.0; shown only when "Show uncensored" is on) | [llmfan46/gemma-4-E4B-it-ultra-uncensored-heretic-GGUF](https://huggingface.co/llmfan46/gemma-4-E4B-it-ultra-uncensored-heretic-GGUF) |
 | Qwen3.5-4B Q4_K_M | [unsloth/Qwen3.5-4B-GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) |
+| Qwen3.5-4B Uncensored Aggressive Q4_K_M (HauhauCS; Apache-2.0; shown only when "Show uncensored" is on) | [HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive](https://huggingface.co/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive) |
 
 `catalog --update` (run by the app at start) may add newer GGUF models it finds on Hugging Face; they are marked as new in the list, and their licenses are on their own pages too.
 

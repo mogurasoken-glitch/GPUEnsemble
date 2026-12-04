@@ -3,6 +3,7 @@ import io
 import json
 import os
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -16,8 +17,10 @@ QWEN = ModelProfile.from_json_file(os.path.join(EXAMPLES, "qwen3-32b-q4_k_m.json
 
 
 class FakeFront:
-    def __init__(self, listen, backend_port, context, home) -> None:
+    def __init__(self, listen, backend_port, context, home, page=None, carry=True, root=True) -> None:
         self.listen, self.backend_port, self.context, self.home = listen, backend_port, context, home
+        self.page, self.carry, self.root = page, carry, root
+        self.handoff = types.SimpleNamespace(fallback_context=context) if carry else None
         self.closed = False
 
     def close(self) -> None:
@@ -50,8 +53,8 @@ class UpCase(unittest.TestCase):
             self.addCleanup(p.stop)
         self.pulled: list[str] = []
 
-    def fake_front(self, listen, backend_port, context, home, log=None):
-        front = FakeFront(listen, backend_port, context, home)
+    def fake_front(self, listen, backend_port, context, home, log=None, page=None, carry=True, root=True):
+        front = FakeFront(listen, backend_port, context, home, page, carry, root)
         self.fronts.append(front)
         return front
 
@@ -79,7 +82,7 @@ class UpTest(UpCase):
         self.assertTrue(path.endswith("gpt-oss-120b.gguf"))
         self.assertIn("-c", command.args)
         self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "18080", "-a", "gpt-oss-120b", "--metrics"])
-        self.assertIn("chat at http://127.0.0.1:8080/", err)
+        self.assertIn("chat at http://127.0.0.1:8080/chat", err)
         # The user's port is the handoff proxy's, in front of llama-server, and it is closed at the end.
         [front] = self.fronts
         self.assertEqual((front.listen, front.backend_port, front.context), (("127.0.0.1", 8080), 18080, 4096))
@@ -125,15 +128,28 @@ class UpTest(UpCase):
         self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "18080", "-a", "qwen3-32b", "--metrics", "--jinja"])
         self.assertEqual(self.fronts[0].listen, ("0.0.0.0", 9000))
         self.assertIn("-a qwen3-32b --metrics --jinja\n", err)
-        self.assertIn("http://127.0.0.1:9000/", err)
+        self.assertIn("http://127.0.0.1:9000/chat", err)
 
-    def test_no_handoff_is_llama_server_on_the_port_as_before(self) -> None:
+    def test_no_handoff_keeps_the_proxy_for_the_chat_page_only(self) -> None:
+        # the proxy serves GPUEnsemble's chat page and the saved chats; with --no-handoff it only passes on
         code, err = self.up("--model", "qwen3-32b", "--port", "9000", "--host", "0.0.0.0", "--no-handoff")
         self.assertEqual(code, 0, err)
-        self.assertEqual(cli.run.call_args.args[3], ["--host", "0.0.0.0", "--port", "9000", "-a", "qwen3-32b", "--metrics"])
-        self.assertEqual(self.fronts, [])
+        self.assertEqual(cli.run.call_args.args[3], ["--host", "127.0.0.1", "--port", "18080", "-a", "qwen3-32b", "--metrics"])
+        [front] = self.fronts
+        self.assertEqual(front.listen, ("0.0.0.0", 9000))
+        self.assertFalse(front.carry)
         self.assertNotIn("long chats", err)
-        self.assertNotIn("public", cli.run.call_args.kwargs)
+        self.assertEqual(cli.run.call_args.kwargs["public"], ("0.0.0.0", 9000))
+
+    def test_the_chat_page_is_gpuensembles_with_llama_servers_own_left_at_the_root(self) -> None:
+        code, err = self.up("--model", "qwen3-32b")
+        self.assertEqual(code, 0, err)
+        [front] = self.fronts
+        self.assertFalse(front.root)  # llama-server's own page stays at /
+        self.assertIn("<title>GPUEnsemble Chat</title>", front.page)
+        self.assertIn("/gpuensemble/chats", front.page)
+        self.assertIn("const OWN = false;", front.page)
+        self.assertEqual(front.home, self.home)
 
     def test_tells_monitor_what_runs_while_it_runs(self) -> None:
         seen = []
@@ -193,7 +209,7 @@ class UpTest(UpCase):
         with mock.patch.object(cli.webbrowser, "open") as browser, contextlib.redirect_stderr(io.StringIO()), \
                 mock.patch.object(cli.monitor, "read_metrics", return_value=None):
             on_ready("0.0.0.0", 8080)
-        browser.assert_called_once_with("http://127.0.0.1:8080/")
+        browser.assert_called_once_with("http://127.0.0.1:8080/chat")
 
     def test_ready_tells_monitor_where_the_warm_up_ended(self) -> None:
         seen = []
@@ -410,15 +426,17 @@ class ThereTest(UpCase):
         [relay] = self.relays
         self.assertEqual((relay.listen, relay.target), (("127.0.0.1", 18080), ("100.64.0.2", 50064)))
         self.assertEqual((self.fronts[0].listen, self.fronts[0].context), (("0.0.0.0", 9000), 16384))
-        browser.assert_called_once_with("http://127.0.0.1:9000/")
+        browser.assert_called_once_with("http://127.0.0.1:9000/chat")
         self.assertNotIn("context: ", err)  # asked for: not chosen here
 
-    def test_no_handoff_is_the_relay_on_the_port_as_before(self) -> None:
+    def test_no_handoff_keeps_the_proxy_for_the_chat_page_only(self) -> None:
         code, err = self.up("--model", "qwen3-32b", "--remote", self.serves, "--port", "9000", "--no-handoff")
         self.assertEqual(code, 0, err)
         [relay] = self.relays
-        self.assertEqual(relay.listen, ("127.0.0.1", 9000))
-        self.assertEqual(self.fronts, [])
+        self.assertEqual(relay.listen, ("127.0.0.1", 18080))
+        [front] = self.fronts
+        self.assertEqual((front.listen, front.carry, front.root), (("127.0.0.1", 9000), False, False))
+        self.assertIn("/gpuensemble/chats", front.page)
         self.assertNotIn("long chats are carried on", err)
 
     def test_the_context_is_the_longest_the_other_pcs_cards_hold(self) -> None:
@@ -511,7 +529,8 @@ class ThereTest(UpCase):
         with mock.patch.object(cli.serving, "Relay", side_effect=OSError("address already in use")):
             code, err = self.up("--model", "qwen3-32b", "--remote", self.serves, "--no-handoff")
         self.assertEqual(code, 1)
-        self.assertIn("cannot listen on 127.0.0.1:8080", err)
+        self.assertIn("cannot listen on 127.0.0.1:18080", err)  # (the relay's own port, behind the proxy)
+        self.assertTrue(self.fronts[-1].closed)
         self.assertEqual(self.asked, [])
 
     def test_ctrl_c_stops_it_there(self) -> None:

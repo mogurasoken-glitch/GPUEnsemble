@@ -23,7 +23,12 @@ and ``{"stopped": code}`` or ``{"error": "..."}`` at the end.
 A request may add ``"see": true``: the model then also reads pictures (llama-server with its
 projector, ``--mmproj``, downloaded from the model's repository like the model), and
 the ready line says ``"see": true`` when it does. An older worker ignores the key and
-says nothing, so the main PC knows the model there does not read pictures. The connection
+says nothing, so the main PC knows the model there does not read pictures.
+A request may instead add ``"kind": "image"`` or ``"kind": "video"`` with a model id of the
+picture or video list (``imagegen``): the worker then runs that model's server (sd-server, or
+ComfyUI for MiniMax H3) on its largest card, behind the same gate, so a conductor-mode team
+on the main PC can have its picture or video member here (``launch_media``). An older worker
+does not know the key and answers that the id is not in its catalog. The connection
 stays open while the model runs: when the main PC closes it (``up`` stopped)
 or goes away, the worker stops llama-server and frees the cards.
 
@@ -51,7 +56,7 @@ from dataclasses import replace
 from typing import Callable
 
 from . import hub
-from .devices import Device, detect_host
+from .devices import Device, available_ram_bytes, detect_host, ram_for_weights_now
 from .gate import Gate, keep_alive, parse_allowed, reached_itself
 from .gguf import read_model
 from .llamabin import installed, setup
@@ -77,6 +82,17 @@ class Stopped(Exception):
     """The PC that asked went away or said stop."""
 
 
+MEDIA_KINDS = ("image", "video")
+
+
+def request_kind(request: dict) -> str | None:
+    """"image" or "video" for a picture or video member, None for a language model; ValueError otherwise."""
+    kind = request.get("kind")
+    if kind is None or kind in MEDIA_KINDS:
+        return kind
+    raise ValueError("the request names a kind of model this PC does not run")
+
+
 def parse_request(request: dict) -> tuple[str, int]:
     """The model id and context a request asks for; ValueError says what is wrong with it."""
     if request.get(MAGIC) != "serve" or request.get("v") != VERSION:
@@ -97,18 +113,24 @@ def launch(model_id: str, ctx: int, port: int, log: LineLog, stop: threading.Eve
            host_of: Callable = detect_host, install: Callable = lambda log: installed() or setup(log=log),
            find: Callable = hub.find_local, pull: Callable = hub.pull,
            load: Callable = lambda path: profile_from_gguf(read_model(path)), start: Callable = run,
-           see: bool = False, projector: Callable = hub.pull_mmproj) -> int:
+           see: bool = False, projector: Callable = hub.pull_mmproj, kind: str | None = None,
+           media: Callable | None = None) -> int:
     """Download, plan and run ``model_id`` on this PC's ``devices()`` with llama-server on 127.0.0.1:``port``.
 
     Returns llama-server's exit code (130 once ``stop`` is set). Raises
     LookupError for a model this PC's catalog does not have and RuntimeError
-    when it does not fit on the cards alone; the main PC then starts the
+    when it does not fit on the cards (MoE experts may stay in RAM); the main PC then starts the
     model itself, with these cards over RPC as before.
 
     With ``see`` the model also reads pictures: its projector is found or downloaded
     (``projector``), the first card keeps room for it, and ``on_ready`` is called with
     ``see=True``. Without a projector the model runs as before and says so in the log.
+
+    With ``kind`` ("image" or "video") ``model_id`` is a picture or video model, run by ``media``
+    (``launch_media`` by default) instead.
     """
+    if kind is not None:
+        return (media or launch_media)(model_id, kind, port, log, stop, on_ready, devices, base=base)
     entry = next((e for e in load_catalog(catalog) if e.get("id") == model_id), None)
     if entry is None:
         raise LookupError(f"{model_id} is not in this PC's catalog (its GPUEnsemble may be an older version)")
@@ -129,20 +151,26 @@ def launch(model_id: str, ctx: int, port: int, log: LineLog, stop: threading.Eve
             say(f"{entry['name']} runs without reading pictures ({e})")
     inst = install(log.say)
     cards = devices()
-    if mmproj and cards:
-        from .conductor import PROJECTOR_WORK_BYTES
-        room = os.path.getsize(mmproj) + PROJECTOR_WORK_BYTES
-        cards = [replace(cards[0], reserve_bytes=cards[0].reserve_bytes + room), *cards[1:]]
     host = host_of(None)
     host.expert_path = "cpu"  # the plan is carried out by llama.cpp
+    host.ram_bytes = ram_for_weights_now(host.ram_bytes, available_ram_bytes())
     model = load(path)
-    plan = make_plan(model, cards, host, context=ctx)
-    if plan.cpu_layers or plan.expert_ram_bytes:
-        raise RuntimeError(f"{entry['name']} does not fit on this PC's GPUs alone right now "
+    if mmproj and cards:
+        from .conductor import PROJECTOR_WORK_BYTES, plan_with_projector
+        room = os.path.getsize(mmproj) + PROJECTOR_WORK_BYTES
+        # the room on the card llama.cpp loads the projector on: the plan's first
+        plan, cards = plan_with_projector(lambda g: make_plan(model, g, host, context=ctx), cards, room)
+    else:
+        plan = make_plan(model, cards, host, context=ctx)
+    # MoE experts may stay in this PC's RAM and run on its CPU (a laptop with a 4 GB card and 64 GB
+    # of RAM, decided 2026-12-02); whole layers on the CPU are too slow for a member.
+    if plan.cpu_layers:
+        raise RuntimeError(f"{entry['name']} does not fit on this PC right now "
                            f"({plan.cpu_layers} layers would run on its CPU)")
     command = llama_command(plan, model, cards, tool="server", threads=host.threads, ram_bytes=host.ram_bytes)
     used = [s for s in plan.stages if s.n_layers]
-    say(f"{entry['name']} on {len(used)} GPU(s) of this PC, context {ctx}: "
+    in_ram = f" with {plan.expert_ram_bytes / 2**30:.1f} GiB of experts in RAM" if plan.expert_ram_bytes else ""
+    say(f"{entry['name']} on {len(used)} GPU(s) of this PC{in_ram}, context {ctx}: "
         f"estimated {plan.tokens_per_second:.1f} tokens/s with half the context filled")
     # --metrics: the main PC's monitor reads the speed of the answers through the gate, as it does here.
     # --jinja: the model's own chat template, which carries tool calls and splits off the reasoning
@@ -156,6 +184,63 @@ def launch(model_id: str, ctx: int, port: int, log: LineLog, stop: threading.Eve
             on_ready(host, port, see=True)
     say("starting: " + command.shell(inst.server, model=path, extra=extra))
     return start(inst.server, command, path, extra, warmup=True, on_ready=ready, log=log, stop=stop)
+
+
+def _answers(url: str) -> bool:
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(url, timeout=2) as r:
+            return r.status == 200
+    except OSError:
+        return False
+
+
+def launch_media(model_id: str, kind: str, port: int, log: LineLog, stop: threading.Event,
+                 on_ready: Callable[..., None], devices: Callable[[], list[Device]], base: str | None = None,
+                 prepare: Callable | None = None, serve: Callable | None = None,
+                 answers: Callable[[str], bool] = _answers, poll: float = 1.0) -> int:
+    """Run the picture or video model ``model_id`` (``kind`` "image" or "video") on this PC's largest
+    card, its server on 127.0.0.1:``port``; ``on_ready`` once it answers. Returns the server's exit code
+    (130 once ``stop`` is set). LookupError for a model not in this PC's list, RuntimeError when this PC
+    has no card. The files are downloaded and the server installed when missing, as for a language
+    model: the main PC's user asked for this member and this PC's owner started the worker with --serve."""
+    from . import imagegen
+
+    model = imagegen.find_model(model_id, kind)
+    cards = [d for d in devices() if not d.is_remote and d.llama_device]
+    if not cards:
+        raise RuntimeError(f"this PC has no GPU for {model['name']}")
+    card = max(cards, key=lambda d: d.usable_bytes)
+
+    def say(text: str) -> None:
+        if stop.is_set():
+            raise Stopped()
+        log.say(text)
+
+    what = "pictures" if kind == "image" else "videos"
+    say(f"{model['name']} makes {what} on {card.name} ({card.llama_device}) of this PC, "
+        f"{card.usable_bytes / 2**30:.1f} GiB free")
+
+    def yes(question: str) -> bool:
+        say(f"{question} yes (asked by the main PC)")
+        return True
+    argv = (prepare or imagegen.media_command)(model, card, cards, port, base, yes, say)
+    say("starting: " + " ".join(f'"{a}"' if " " in a else a for a in argv))
+    result: dict[str, int] = {}
+
+    def running() -> None:
+        result["code"] = (serve or imagegen.serve)(argv, log, stop)
+    thread = threading.Thread(target=running, daemon=True)
+    thread.start()
+    health = f"http://127.0.0.1:{port}{imagegen.health(model_id)}"
+    while thread.is_alive() and not stop.is_set():
+        if answers(health):
+            on_ready("127.0.0.1", port)
+            break
+        thread.join(poll)
+    thread.join()
+    return 130 if stop.is_set() and "code" not in result else result.get("code", 1)
 
 
 class _Forward(LineLog):
@@ -197,7 +282,12 @@ class Serving:
         except ValueError as e:
             say({"error": str(e)})
             return
-        see = request.get("see") is True
+        try:
+            kind = request_kind(request)
+        except ValueError as e:
+            say({"error": str(e)})
+            return
+        see = request.get("see") is True and kind is None
         # A run that was just closed takes a moment to take its gate away; a request in that moment
         # waits for it rather than being refused (seen when one main PC restarts the same member).
         if not self.busy.acquire(timeout=self.wait_busy):
@@ -205,13 +295,13 @@ class Serving:
             return
         try:
             self.running = f"{model_id} for the PC at {peer}"
-            self._run_for(model_id, ctx, client, peer, say, see)
+            self._run_for(model_id, ctx, client, peer, say, see, kind)
         finally:
             self.running = ""
             self.busy.release()
 
     def _run_for(self, model_id: str, ctx: int, client: socket.socket, peer: str,
-                 say: Callable[[dict], None], see: bool = False) -> None:
+                 say: Callable[[dict], None], see: bool = False, kind: str | None = None) -> None:
         stop = threading.Event()
         telling = threading.Lock()  # llama-server's output and this thread both write to the main PC
 
@@ -247,12 +337,13 @@ class Serving:
         inner = self.free_port()
         try:
             gate = Gate(self.listen, ("127.0.0.1", inner), parse_allowed([peer]), self.log,
-                        what="llama-server").start()
+                        what="sd-server" if kind else "llama-server").start()
         except OSError as e:
             tell({"error": f"this PC cannot listen on port {self.listen[1]} for the model's API ({e})"})
             return
-        self.log(f"the PC at {peer} asks this PC to run {model_id} itself (context {ctx}); "
-                 f"its API will be on port {self.listen[1]}, for that PC only")
+        self.log(f"the PC at {peer} asks this PC to run {model_id} itself "
+                 + (f"(its {kind} member); " if kind else f"(context {ctx}); ")
+                 + f"its API will be on port {self.listen[1]}, for that PC only")
         watchers = [threading.Thread(target=target, daemon=True) for target in (watch, closing)]
         for thread in watchers:
             thread.start()
@@ -261,7 +352,7 @@ class Serving:
             def ready(host, port, see=False):
                 tell({"ready": True, "port": self.listen[1], "model": model_id, **({"see": True} if see else {})})
             code = self.launch(model_id, ctx, inner, _Forward(tell, self.out), stop, ready,
-                               **({"see": True} if see else {}))
+                               **({"see": True} if see else {}), **({"kind": kind} if kind else {}))
             last = {"stopped": code}
         except Stopped:
             last = {"stopped": 130}
@@ -356,14 +447,16 @@ class Session:
 
 
 def ask(address: str, port: int, model_id: str, ctx: int, on_log: Callable[[str], None],
-        stall: float = STALL, connect: Callable = socket.create_connection, see: bool = False) -> Session:
+        stall: float = STALL, connect: Callable = socket.create_connection, see: bool = False,
+        kind: str | None = None) -> Session:
     """Ask the worker at ``address`` (its request port) to run the model, and wait until it answers requests.
 
     OSError says why it will not or cannot; the caller then starts the model
     itself. A worker that says nothing for ``stall`` seconds is given up.
     Ctrl+C while waiting closes the connection, which stops the worker's work.
     """
-    request = {MAGIC: "serve", "v": VERSION, "model": model_id, "ctx": ctx, **({"see": True} if see else {})}
+    request = {MAGIC: "serve", "v": VERSION, "model": model_id, "ctx": ctx, **({"see": True} if see else {}),
+               **({"kind": kind} if kind else {})}
     sock = connect((address, port), timeout=10)
     session = Session(sock, address, 0)
     try:

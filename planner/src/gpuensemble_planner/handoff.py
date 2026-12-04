@@ -21,6 +21,9 @@ passes everything on to llama-server unchanged, except ``POST
 summary is written (it can take minutes on a large model), a streamed answer
 starts with a note saying so, and keep-alive comments hold the connection.
 The conductor's gateway (``conductor.make_gateway``) uses ``Handoff`` directly.
+The proxy also serves GPUEnsemble's chat page at ``/chat`` (``enginepage``) and
+the saved chats behind it (``chatstore``), and it runs even with the handoff
+off (``--no-handoff``), so that the page is there.
 
 Counting tokens asks llama-server (``/apply-template`` and ``/tokenize``), so
 the count is the model's own. Whatever goes wrong here, the request goes on
@@ -44,7 +47,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 
+from . import chatstore, web
+
 CHAT_PATHS = ("/v1/chat/completions", "/chat/completions")
+PAGE_PATHS = ("/", "/index.html")  # the page here only when the server behind has none (``root``)
+CHAT_PAGE_PATHS = ("/chat", "/chat/")
 HEALTH_PATH = "/gpuensemble/handoff/health"
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
        "transfer-encoding", "upgrade"}
@@ -641,8 +648,13 @@ class Front(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, listen: tuple[str, int], backend: tuple[str, int], handoff: Handoff | None,
-                 log: Callable[[str], None] = lambda s: None, notify: bool = True) -> None:
+                 log: Callable[[str], None] = lambda s: None, notify: bool = True, page: str | None = None,
+                 root: bool = True, chats=None, home: str | None = None) -> None:
         self.backend = backend
+        self.home = home  # where the web search settings are kept (``web``)
+        self.page = page  # GPUEnsemble's chat page, at /chat
+        self.root = root  # ... and at / (the server behind has no page of its own: gpue-server)
+        self.chats = chats  # chatstore.Store: the saved chats the page lists
         self.handoff = handoff
         self.log = log
         self.notify = notify
@@ -703,6 +715,27 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, {"status": "ok", "backend": f"{host}:{port}", "handoff": h is not None,
                              **({"trigger_tokens": h.sizes().trigger_tokens} if h else {})})
             return
+        if path == chatstore.PREFIX or path.startswith(chatstore.PREFIX + "/"):
+            answer = chatstore.handle(front.chats, self.command, path, self._body(), self.client_address[0])
+            if answer is not None:
+                self._json(*answer)
+                return
+        if path == web.PREFIX or path.startswith(web.PREFIX + "/"):
+            answer = web.handle(self.command, path, self._body(), self.client_address[0], front.home)
+            if answer is not None:
+                self._json(*answer)
+                return
+        if front.page is not None and self.command in ("GET", "HEAD") and (
+                path in CHAT_PAGE_PATHS or (front.root and path in PAGE_PATHS)):
+            page = front.page.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            if self.command == "GET":
+                self.wfile.write(page)
+            return
         raw = self._body()
         chat = self.command == "POST" and path in CHAT_PATHS and bool(raw)
         started = stream = False
@@ -743,6 +776,18 @@ class _Handler(BaseHTTPRequestHandler):
                     return  # the browser went away while the memo was written
                 if new is not payload:
                     raw = json.dumps(new, ensure_ascii=False).encode("utf-8")
+
+        if chat and web.FIELD.encode() in raw:
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and web.FIELD in payload:
+                on = web.wanted(payload)
+                if on is not None and payload.get("stream"):
+                    self._web(payload, on, started, done_note(info) if front.notify else None)
+                    return
+                raw = json.dumps(web.without_field(payload), ensure_ascii=False).encode("utf-8")
 
         conn = http.client.HTTPConnection(host, port, timeout=3600)
         try:
@@ -815,7 +860,87 @@ class _Handler(BaseHTTPRequestHandler):
             conn.close()
             self.close_connection = True
 
+    def _web(self, payload: dict, on: dict, started: bool, said: str | None = None) -> None:
+        """A streamed answer with the web tools (``web.run_ensemble``): the model's chunks go on to the page,
+        the user is asked in the same stream before anything goes out."""
+        front = self.server
+        host, port = front.backend
+        if not started:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+        lock = threading.Lock()
+
+        def send(chunk: dict) -> None:
+            with lock:
+                self.wfile.write(sse(chunk))
+                self.wfile.flush()
+
+        def emit(obj: dict) -> None:
+            send({"object": "chat.completion.chunk", "choices": [], "x_web": obj})
+
+        if said:
+            self.wfile.write(note_chunk(said, payload.get("model")))
+        turn = web.Turn(web.load_settings(front.home), emit, ask=on.get("ask") is not False,
+                        lang=language_of(payload.get("messages") or []))
+        try:
+            web.run_ensemble(payload, lambda body: stream_chunks(host, port, body), send, turn)
+            with lock:
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except (OSError, ValueError) as e:
+            front.log(f"web: {e!r}")
+            try:
+                send({"error": {"message": f"the model did not answer: {e}"}})
+            except OSError:
+                pass
+        self.close_connection = True
+
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_HEAD = handle_any
+
+
+def stream_chunks(host: str, port: int, body: dict):
+    """The chunks (dicts) of one streamed chat request to the model's server."""
+    conn = http.client.HTTPConnection(host, port, timeout=3600)
+    try:
+        conn.request("POST", "/v1/chat/completions", json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                     {"Content-Type": "application/json", "Accept-Encoding": "identity"})
+        resp = conn.getresponse()
+        if resp.status >= 400:
+            text = resp.read().decode("utf-8", "replace")
+            try:
+                err = json.loads(text).get("error", text)
+            except (ValueError, AttributeError):
+                err = text
+            raise OSError(err.get("message") if isinstance(err, dict) else str(err)[:300])
+        buf = b""
+        while True:
+            piece = resp.read1(65536)
+            if not piece:
+                break
+            buf += piece
+            while b"\n\n" in buf:
+                event, buf = buf.split(b"\n\n", 1)
+                for line in event.split(b"\n"):
+                    line = line.strip()
+                    if not line.startswith(b"data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == b"[DONE]":
+                        return
+                    try:
+                        chunk = json.loads(data)
+                    except ValueError:
+                        continue
+                    if isinstance(chunk, dict) and chunk.get("error"):
+                        e = chunk["error"]
+                        raise OSError(e.get("message") if isinstance(e, dict) else str(e))
+                    yield chunk
+    finally:
+        conn.close()
 
 
 def free_port() -> int:
@@ -829,8 +954,15 @@ def memo_folder(home: str) -> str:
 
 
 def start_front(listen: tuple[str, int], backend_port: int, context: int, home: str,
-                log: Callable[[str], None] = lambda s: None) -> Front:
-    """The proxy on ``listen``, in front of llama-server on 127.0.0.1:``backend_port``."""
-    backend = Backend("127.0.0.1", backend_port)
-    handoff = Handoff(backend, Store(memo_folder(home)), context, log)
-    return Front(listen, ("127.0.0.1", backend_port), handoff, log).start()
+                log: Callable[[str], None] = lambda s: None, page: str | None = None, carry: bool = True,
+                root: bool = True) -> Front:
+    """The proxy on ``listen``, in front of the model's server on 127.0.0.1:``backend_port``.
+
+    ``page`` is GPUEnsemble's chat page, answered at ``/chat`` and, with ``root`` (gpue-server, which has
+    no page of its own), at ``/`` too; the chats it saves go to ``home/chats``. ``carry`` False leaves the
+    handoff out (a gpue-server that cannot count tokens, ``--no-handoff``), and it only passes on."""
+    handoff = None
+    if carry:
+        handoff = Handoff(Backend("127.0.0.1", backend_port), Store(memo_folder(home)), context, log)
+    return Front(listen, ("127.0.0.1", backend_port), handoff, log, page=page, root=root,
+                 chats=chatstore.Store(chatstore.folder_of(home)), home=home).start()

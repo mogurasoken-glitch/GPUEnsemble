@@ -687,6 +687,13 @@ class CliAutoTest(unittest.TestCase):
             self.assertEqual(cli.found_remote("auto"), [])
         self.assertIn("no other PC lends its GPUs on this LAN or this PC's Tailscale network", err.getvalue())
 
+    def test_an_address_with_another_port(self) -> None:
+        # a second worker on a PC, started with --port 50062: auto:ADDR:PORT asks that one
+        with mock.patch.object(cli, "find_workers", return_value=[]) as find:
+            cli._find("auto:100.64.0.20:50062,192.168.1.23")
+        calls = sorted((c.kwargs["port"], c.kwargs["at"]) for c in find.call_args_list)
+        self.assertEqual(calls, [(50053, ["192.168.1.23"]), (50063, ["100.64.0.20"])])
+
     def test_find_command(self) -> None:
         with mock.patch.object(cli, "find_workers", return_value=[Found("192.168.10.2", 50052, "pc2", True, True, GPUS)]), \
                 contextlib.redirect_stdout(io.StringIO()) as out:

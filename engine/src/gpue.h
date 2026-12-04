@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "gguf.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -17,14 +18,24 @@
 
 namespace gpue {
 
-// What the gpt-oss architecture needs from the GGUF metadata.
+// What the architectures the engine reads need from the GGUF metadata: gpt-oss, Qwen3 with experts
+// (qwen3moe) or without (qwen3), and Qwen3.5's without experts (qwen35) or with (qwen35moe): most of its
+// layers have linear attention with a state in place of keys and values. The differences are the fields
+// under `arch`.
 struct hparams {
+    std::string arch;                // general.architecture
+    bool    qk_norm       = false;   // queries and keys pass an RMS norm before the rotation (Qwen3)
+    bool    gate_all      = false;   // the router's softmax is over all experts and the picked ones are scaled to sum 1
+                                     // (Qwen3); else the softmax is over the picked ones (gpt-oss)
+    bool    swiglu_oai    = true;    // gpt-oss's activation of the experts; else silu(gate) * up
+
     int32_t n_layer       = 0;
     int32_t n_embd        = 0;
     int32_t n_head        = 0;
     int32_t n_head_kv     = 0;
     int32_t n_rot         = 0;   // dimensions of one attention head
-    int32_t n_expert      = 0;
+    int32_t n_rope        = 0;   // of those, the ones the position rotates (all of them outside Qwen3.5)
+    int32_t n_expert      = 0;   // 0: no experts, each layer has one feed-forward block (see layer)
     int32_t n_expert_used = 0;
     int32_t n_vocab       = 0;
     int32_t n_ctx_train   = 0;
@@ -42,11 +53,63 @@ struct hparams {
     float   yarn_beta_slow   = 1.0f;
 
     std::vector<bool> is_swa;    // per layer: sliding window (true) or the whole context
+
+    // Qwen3.5. A layer with linear attention (a gated delta net, is_recr) keeps no keys and values: it
+    // carries a state from token to token (see state_sizes). The other layers' query matrix also gives a
+    // gate for the attention's output (gated_attn), and positions rotate the heads in interleaved
+    // sections (rope_sections, four position numbers per token: n_pos).
+    std::vector<bool> is_recr;
+    bool    gated_attn  = false;
+    int32_t n_pos       = 1;
+    std::array<int32_t, 4> rope_sections = {0, 0, 0, 0};
+    int32_t ssm_d_conv  = 0;   // taps of the convolution over the last tokens
+    int32_t ssm_d_inner = 0;   // value heads x dimensions of one
+    int32_t ssm_d_state = 0;   // dimensions of a key head and of a value head
+    int32_t ssm_dt_rank = 0;   // value heads
+    int32_t ssm_n_group = 0;   // key heads
+
+    // qwen4exp (Qwen3.8-Flash-Next). In place of one residual and layer norms the model carries n_hc
+    // residual streams ([n_embd, n_hc] for each token): a small mixer reads them into one input before
+    // each block and says how much of the block's output each stream takes (hyper-connections).
+    // n_act is what one token hands from layer to layer. Its linear attention gates the output with a
+    // sigmoid (gdn_sigmoid), Qwen3.5's with silu.
+    int32_t n_hc        = 0;
+    int32_t hc_low_rank = 0;
+    bool    gdn_sigmoid = false;
+    int64_t n_act() const { return n_hc > 0 ? (int64_t) n_embd * n_hc : n_embd; }
+    // qwen4exp's embedding of hashed token n-grams (PLE), in one layer (ple_layer, -1: none): each token
+    // gathers ple_heads rows of a table, picked by hashes of the token with the one, two, ... tokens
+    // before it (see ple_rows in forward.cpp), and a short convolution over the last tokens follows,
+    // dilated by the n-gram size. The layer keeps that convolution's last inputs behind its own state.
+    int32_t ple_layer = -1;
+    int32_t ple_ngram = 0, ple_per_ngram = 0, ple_heads = 0, ple_head_dim = 0, ple_kernel = 0;
+    int32_t ple_eos = 0;
+    std::vector<uint64_t> ple_multipliers, ple_offsets, ple_vocab;
+    // qwen4exp's attention over selected blocks of the context (QSA; qsa_ratio 0: the usual attention). The
+    // tokens are grouped into blocks of qsa_ratio in the order read. An indexer gives each block that ends
+    // at or before a token a score for that token (indexer keys and queries of idx_dim numbers, idx_heads
+    // query heads), and the token looks at the qsa_top_k / qsa_ratio best blocks and at the tokens after
+    // its last whole block.
+    int32_t qsa_ratio = 0, qsa_top_k = 0, idx_dim = 0, idx_heads = 0;
+    int64_t ple_history() const { return (int64_t) (ple_kernel - 1) * ple_ngram; }  // tokens the convolution looks back
+
+    bool    recurrent() const { return std::find(is_recr.begin(), is_recr.end(), true) != is_recr.end(); }
+    bool    recr(int il) const { return il < (int) is_recr.size() && is_recr[il]; }
+    // a recurrent layer's state: the last ssm_d_conv - 1 inputs of the convolution, and the delta net's memory
+    int64_t conv_state_size() const { return (int64_t) (ssm_d_conv - 1) * (ssm_d_inner + 2 * ssm_n_group * ssm_d_state); }
+    // (the layer with the n-gram embedding keeps that convolution's history after its own)
+    int64_t conv_state_size(int il) const { return conv_state_size() + (il == ple_layer ? ple_history() * n_act() : 0); }
+    int64_t net_state_size() const { return (int64_t) ssm_d_state * ssm_d_inner; }
 };
 
+// Tensors an architecture does not have are null (the biases and sinks outside gpt-oss, the norms of
+// queries and keys outside Qwen3). A model without experts keeps its feed-forward block's three matrices
+// in ffn_gate_exps, ffn_up_exps and ffn_down_exps, so that everything said of "the experts" of a layer
+// (kept in RAM, streamed through the ring, parked) holds for its feed-forward block.
 struct layer {
     ggml_tensor * attn_norm      = nullptr;
-    ggml_tensor * attn_post_norm = nullptr;
+    ggml_tensor * attn_post_norm = nullptr;  // the norm before the feed-forward part (ffn_norm in Qwen3's files)
+    ggml_tensor * attn_q_norm    = nullptr, * attn_k_norm = nullptr;
     ggml_tensor * wq = nullptr, * wq_b = nullptr;
     ggml_tensor * wk = nullptr, * wk_b = nullptr;
     ggml_tensor * wv = nullptr, * wv_b = nullptr;
@@ -56,7 +119,40 @@ struct layer {
     ggml_tensor * ffn_gate_exps  = nullptr, * ffn_gate_exps_b = nullptr;
     ggml_tensor * ffn_up_exps    = nullptr, * ffn_up_exps_b   = nullptr;
     ggml_tensor * ffn_down_exps  = nullptr, * ffn_down_exps_b = nullptr;
+    // linear attention (Qwen3.5). The matrices that read the same input come as two tensors or as one
+    // (wqkv_z: queries, keys, values, then the output gate; ssm_beta_alpha: beta, then alpha).
+    ggml_tensor * wqkv = nullptr, * wqkv_gate = nullptr, * wqkv_z = nullptr;
+    ggml_tensor * ssm_beta = nullptr, * ssm_alpha = nullptr, * ssm_beta_alpha = nullptr;
+    ggml_tensor * ssm_conv1d = nullptr, * ssm_dt = nullptr, * ssm_a = nullptr;
+    ggml_tensor * ssm_norm = nullptr, * ssm_out = nullptr;
+    // qwen4exp: the mixers before the attention and before the experts (see hparams::n_hc). down and
+    // inject read the same input and come as two tensors or as one (down, then inject).
+    ggml_tensor * hc_attn_norm = nullptr, * hc_attn_up = nullptr;
+    ggml_tensor * hc_attn_down = nullptr, * hc_attn_inject = nullptr, * hc_attn_down_inject = nullptr;
+    ggml_tensor * hc_ffn_norm = nullptr, * hc_ffn_up = nullptr;
+    ggml_tensor * hc_ffn_down = nullptr, * hc_ffn_inject = nullptr, * hc_ffn_down_inject = nullptr;
+    // qwen4exp, the layer with the n-gram embedding: the table, what reads a token's rows of it, and the convolution
+    ggml_tensor * ple_table = nullptr, * ple_key = nullptr, * ple_value = nullptr;
+    ggml_tensor * ple_norm_key = nullptr, * ple_norm_query = nullptr, * ple_norm_conv = nullptr, * ple_conv1d = nullptr;
+    // qwen4exp, a layer whose attention looks at selected blocks: the indexer's projections and norms
+    ggml_tensor * idx_q = nullptr, * idx_k = nullptr, * idx_q_norm = nullptr, * idx_k_norm = nullptr;
+    // qwen35moe: one more feed-forward block that every token passes, beside the picked experts, with a gate of its own
+    ggml_tensor * ffn_gate_inp_shexp = nullptr;
+    ggml_tensor * ffn_gate_shexp = nullptr, * ffn_up_shexp = nullptr, * ffn_down_shexp = nullptr;
 };
+
+// Every weight of a layer but its experts (or feed-forward block), as the addresses of the pointers.
+inline std::vector<ggml_tensor **> small_tensors(layer & l) {
+    return {&l.attn_norm, &l.attn_post_norm, &l.wq, &l.wq_b, &l.wk, &l.wk_b, &l.wv, &l.wv_b, &l.wo, &l.wo_b,
+            &l.attn_sinks, &l.ffn_gate_inp, &l.ffn_gate_inp_b, &l.attn_q_norm, &l.attn_k_norm,
+            &l.wqkv, &l.wqkv_gate, &l.wqkv_z, &l.ssm_beta, &l.ssm_alpha, &l.ssm_beta_alpha,
+            &l.ssm_conv1d, &l.ssm_dt, &l.ssm_a, &l.ssm_norm, &l.ssm_out,
+            &l.ffn_gate_inp_shexp, &l.ffn_gate_shexp, &l.ffn_up_shexp, &l.ffn_down_shexp,
+            &l.hc_attn_norm, &l.hc_attn_up, &l.hc_attn_down, &l.hc_attn_inject, &l.hc_attn_down_inject,
+            &l.hc_ffn_norm, &l.hc_ffn_up, &l.hc_ffn_down, &l.hc_ffn_inject, &l.hc_ffn_down_inject,
+            &l.idx_q, &l.idx_k, &l.idx_q_norm, &l.idx_k_norm,
+            &l.ple_table, &l.ple_key, &l.ple_value, &l.ple_norm_key, &l.ple_norm_query, &l.ple_norm_conv, &l.ple_conv1d};
+}
 
 // A model file mapped into memory: the tensors point into the mapping (nothing is copied).
 struct model {
@@ -64,6 +160,7 @@ struct model {
     ggml_tensor *        tok_embd    = nullptr;
     ggml_tensor *        output_norm = nullptr;
     ggml_tensor *        output      = nullptr;
+    ggml_tensor *        hc_head_norm = nullptr, * hc_head_down = nullptr, * hc_head_up = nullptr;  // qwen4exp: in place of output_norm
     std::vector<layer>   layers;
 
     gguf_context *        gguf   = nullptr;
@@ -85,7 +182,7 @@ struct model {
     ~model();
 };
 
-// Loads a gpt-oss GGUF. Throws std::runtime_error with a message that names what is missing.
+// Loads a GGUF of an architecture the engine reads. Throws std::runtime_error with a message that names what is missing.
 void load_model(const std::string & path, model & m);
 
 // Where the weights go. Layers the lists do not cover stay on the host (in the file mapping).
@@ -111,6 +208,8 @@ struct direct;  // one graph over all layers, kept from call to call (forward.cp
 
 // One conversation: remembers the keys and values of the tokens read so far, so that each call computes
 // only the new tokens. Reading a prompt in chunks, then generating token by token, is a series of decode calls.
+struct kept_states;
+
 class session {
 public:
     // `devices` is the list given to place_model (empty when the model stays on the host). The keys and
@@ -131,14 +230,23 @@ public:
     // Flash attention (as llama.cpp's -fa 1): no n_keys x n_tokens matrix, so long chunks fit. Keys and values pass through 16-bit.
     void set_flash(bool on) { flash_ = on; }
     // Forgets everything after the first n_past tokens (to reuse the start of an earlier prompt).
+    // A model with recurrent layers (Qwen3.5) can only go back to where it is, to 0 or to the position
+    // remember() was called at: can_rewind tells the nearest of those that is not after n_past.
     void rewind(int n_past);
+    int  can_rewind(int n_past) const;
+    void remember();  // keeps the recurrent state of this position (nothing to do for other models)
 
 private:
     const model &              m_;
     int                        n_ctx_  = 0;
     int                        n_past_ = 0;
     bool                       flash_  = false;
-    std::vector<ggml_tensor *> k_, v_;             // per layer, [n_rot * n_head_kv, n_ctx rounded up to 256]
+    int                        kept_at_ = -1;          // the position remember() kept (-1: none)
+    std::shared_ptr<struct kept_states> states_;     // remember(): copies of the recurrent states, where they are
+    std::vector<int32_t>       seen_;                // the tokens read so far (a model that hashes token n-grams reads them)
+    // per layer, [n_rot * n_head_kv, n_ctx rounded up to 256]; for a recurrent layer its two states instead
+    std::vector<ggml_tensor *> k_, v_;
+    std::vector<ggml_tensor *> x_;                   // per layer whose attention picks blocks: the indexer's keys, [idx_dim, rows as k_]
     std::vector<ggml_context *>        kv_ctx_;      // per device (the host last): headers of the keys and values
     std::vector<ggml_backend_buffer_t> kv_buffers_;
     std::unique_ptr<direct>    direct_;              // the graph over all layers and its scheduler
@@ -215,7 +323,10 @@ public:
         int64_t before_ns = 0;   // before the graph: experts parked to the ring, keys and values brought to the generation device
     };
     const token_times & token_time() const { return token_times_; }
-    void rewind(int n_past);
+    void rewind(int n_past);          // as session's
+    bool recurrent() const { return m_.hp.recurrent(); }
+    int  can_rewind(int n_past) const;
+    void remember();
 
     // Generation on one device. With the layers placed on two devices in turn, a generated token makes
     // each device work a few milliseconds at a time with pauses while the other has its turn, and a card
@@ -258,6 +369,7 @@ private:
     int                                 n_ctx_  = 0;
     int                                 n_past_ = 0;
     std::vector<ggml_tensor *>          k_, v_;
+    std::vector<ggml_tensor *>          x_;            // per layer whose attention picks blocks: the indexer's keys
     std::vector<std::unique_ptr<stage>> stages_;
     std::mutex                          done_mutex_;
     std::condition_variable             done_ready_;
@@ -278,6 +390,9 @@ private:
     std::atomic<int64_t>                ring_loads_{0};
     ring_times                          ring_times_;
     token_times                         token_times_;
+    int                                 kept_at_ = -1;  // remember(): position and copies of the recurrent states
+    std::shared_ptr<struct kept_states> states_;
+    std::vector<int32_t>                seen_;          // the tokens read so far (a model that hashes token n-grams reads them)
 };
 
 } // namespace gpue

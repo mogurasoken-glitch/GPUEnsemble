@@ -67,7 +67,7 @@ import dataclasses
 import itertools
 from dataclasses import dataclass, field
 
-from .devices import DEFAULT_NETWORK_BANDWIDTH, GIB, Device, Host, is_loopback, logits_seconds
+from .devices import DEFAULT_NETWORK_BANDWIDTH, GIB, REMOTE_FREE_MARGIN, Device, Host, is_loopback, logits_seconds
 from .model import ModelProfile
 
 MAX_PERMUTED_DEVICES = 7
@@ -294,6 +294,10 @@ def _capacity(dev: Device, host: Host, pre: _Prefix, is_last: bool) -> int:
     return max(0, dev.usable_bytes - pre.compute - chunk) - (host.last_stage_reserve if is_last else 0)
 
 
+# A stage not priced yet, in the tables of ``_plan_order`` (None there is a stage that does not fit).
+_UNPRICED = object()
+
+
 def _stage_cost(
     model: ModelProfile,
     pre: _Prefix,
@@ -304,23 +308,30 @@ def _stage_cost(
     is_last: bool,
     mode: str,
     depth: int = 0,
+    moe: bool | None = None,
+    active: float | None = None,
 ) -> tuple[float, int, int, float, str] | None:
     """Price layers [s, e) on ``dev`` for a token with ``depth`` tokens before it.
 
     Returns (seconds per token, bytes on the GPU, expert bytes left in RAM,
     fraction of experts on the GPU, path for RAM experts), or None when the
-    stage does not fit.
+    stage does not fit. ``moe`` and ``active`` are ``model.is_moe`` and
+    ``model.active_expert_ratio``, which a caller pricing many stages passes once
+    (each reads every layer).
     """
     dense, experts, kv = pre.span(s, e)
     head = model.head_bytes if is_last else 0
     cap = _capacity(dev, host, pre, is_last)
-    fixed = (e - s) * (host.moe_layer_overhead if model.is_moe else host.layer_overhead)
+    if moe is None:
+        moe = model.is_moe
+    fixed = (e - s) * (host.moe_layer_overhead if moe else host.layer_overhead)
     fixed += pre.kv_read(s, e, depth) / dev.bandwidth  # attention reads the cache
     if e > s:
         fixed += dev.rpc_overhead  # round trips to the PC the card is in
     if is_last:
         fixed += logits_seconds(dev, model.logits_bytes)  # the head's answer comes back over the network
-    active = model.active_expert_ratio
+    if active is None:
+        active = model.active_expert_ratio
     if mode == "whole":
         used = dense + experts + kv + head
         if used > cap:
@@ -357,6 +368,9 @@ def _whole_layer_experts(pre: _Prefix, s: int, e: int, budget: float) -> tuple[i
     the stage keep theirs on the GPU while they fit; ``llamacpp`` makes the same
     choice when it writes the command.
     """
+    total = pre.experts[e] - pre.experts[s]
+    if total <= budget + 1:
+        return total, 0  # every layer's experts fit (none, for a stage without experts)
     on_gpu, ram_layers = 0, 0
     for i in range(e - 1, s - 1, -1):
         size = pre.experts[i + 1] - pre.experts[i]
@@ -377,12 +391,33 @@ def _plan_order(
     kv_type: str = "f16",
     depth: int = 0,
     ubatch: int = UBATCH,
+    pre: "_Prefix | None" = None,
+    costs: dict | None = None,
 ) -> Plan | None:
+    """The fastest split of the layers over the CPU and the cards in ``order``.
+
+    ``pre`` is the model's ``_Prefix`` for this context, cache type and chunk size, and ``costs`` a
+    dict kept across the orders of one ``_make_plan`` (the same model, host, mode and depth): the price
+    of a stage on a card does not depend on the order, only on whether the card holds the head, so
+    each is computed once for all the orders (with four cards, 24 orders priced the same stages).
+    """
     n = model.n_layers
     k = len(order)
-    pre = _Prefix(model, context, KV_SCALE[kv_type], ubatch, all_logits=host.all_logits)
+    if pre is None:
+        pre = _Prefix(model, context, KV_SCALE[kv_type], ubatch, all_logits=host.all_logits)
+    if costs is None:
+        costs = {}
+    moe = model.is_moe
     active = model.active_expert_ratio
     cpu_kv = host.kv_bandwidth(kv_type)
+
+    def priced_on(dev: Device, is_last: bool) -> list[list]:
+        """The stage prices of ``dev``: table[e][s] for layers [s, e), _UNPRICED until asked for."""
+        key = (id(dev), is_last)
+        table = costs.get(key)
+        if table is None:
+            table = costs[key] = [[_UNPRICED] * (e + 1) for e in range(n + 1)]
+        return table
 
     def cpu_seconds(c: int, d: int = depth) -> float:
         dense, experts, _ = pre.span(0, c)
@@ -419,7 +454,15 @@ def _plan_order(
         )
     for j, dev in enumerate(order, start=1):
         is_last = j == k
+        # Orders that start with the same cards fill the same first rows (itertools.permutations
+        # gives them one after another): take those rows from the first order that filled them.
+        row_key = ("rows", tuple(id(d) for d in order[:j]), is_last)
+        if row_key in costs:
+            best[j], back[j] = costs[row_key]
+            continue
+        table = priced_on(dev, is_last)
         for i in range(n + 1):
+            row = table[i]
             for s in range(i, -1, -1):
                 # llama.cpp gives the head to the last card it is told to use, and is not told of a
                 # card without layers. So the last card of the order holds the head with a layer of
@@ -431,7 +474,9 @@ def _plan_order(
                 before = best[0][n] if head_only else best[j - 1][s]
                 if before == inf:
                     continue
-                priced = _stage_cost(model, pre, dev, host, s, i, is_last, mode, depth)
+                priced = row[s]
+                if priced is _UNPRICED:
+                    priced = row[s] = _stage_cost(model, pre, dev, host, s, i, is_last, mode, depth, moe, active)
                 if priced is None:
                     # A smaller s only makes the stage longer, so it will not fit either.
                     break
@@ -439,6 +484,7 @@ def _plan_order(
                 if t < best[j][i]:
                     best[j][i] = t
                     back[j][i] = s
+        costs[row_key] = (best[j], back[j])
     if best[k][n] == inf:
         return None
 
@@ -624,27 +670,41 @@ def plan_on_other_pc(model: ModelProfile, devices: list[Device], host: Host, con
     """The fastest plan on the cards of one other PC alone, as that PC would make it for itself.
 
     Returns the PC's RPC server ("host:port") and the plan, or None when no
-    other PC holds the whole model on its cards. That PC's CPU and RAM are not
-    known here (``host`` is this PC's), so a plan that needs them does not count.
+    other PC holds the whole model on its cards. A PC whose worker tells its RAM
+    (``Device.pc_ram_bytes``) may also keep MoE experts in that RAM and run them on
+    its CPU, as llama.cpp does there (``serving``); its CPU is not known here, so
+    this PC's CPU rates stand in for it. Layers on that PC's CPU never count.
     """
     best: tuple[str, Plan] | None = None
     for rpc in dict.fromkeys(d.rpc for d in devices if d.rpc and not is_loopback(d.rpc)):
         own = other_pc_cards(devices, rpc)
+        ram = own[0].pc_ram_bytes if own else None
+        there_host = host if ram is None else dataclasses.replace(
+            host, ram_bytes=ram, threads=own[0].pc_threads or host.threads, package_cores=None, expert_path="cpu")
         try:
-            there = _plan_here(model, own, host, context, "whole", kv_type, depth)
+            there = _plan_here(model, own, there_host, context, "whole" if ram is None else "auto", kv_type, depth)
         except PlanError:
             continue
-        if there.cpu_layers or there.expert_ram_bytes:
+        if there.cpu_layers or (there.expert_ram_bytes and ram is None):
             continue
         if best is None or there.seconds_per_token < best[1].seconds_per_token:
             best = (rpc, there)
     return best
 
 
-def other_pc_cards(devices: list[Device], rpc: str) -> list[Device]:
-    """The cards of the other PC behind ``rpc`` as that PC sees them: its own, with no network between."""
+def other_pc_cards(devices: list[Device], rpc: str, keep_margin: bool = False) -> list[Device]:
+    """The cards of the other PC behind ``rpc`` as that PC sees them: its own, with no network between.
+
+    The extra room kept free on a card of another PC (``REMOTE_FREE_MARGIN``) is for this PC's RPC
+    plan, which cannot see that PC's desktop; started there, the model is planned by that PC on its
+    own cards with the usual margin. A laptop's 4 GB card that ran all 40 layers of Qwen3.6-35B-A3B
+    itself was otherwise planned with 8 layers on its CPU and left out of the team (2026-12-03).
+    ``keep_margin`` keeps it, for a choice this PC makes for that PC, such as the context it asks for.
+    """
+    drop = 0 if keep_margin or is_loopback(rpc) else REMOTE_FREE_MARGIN
     return [dataclasses.replace(d, rpc=None, rpc_overhead=0.0, network_bandwidth=None, rpc_cache=False,
-                                rpc_fetch=False, rpc_rtt=None) for d in devices if d.rpc == rpc]
+                                rpc_fetch=False, rpc_rtt=None, reserve_bytes=max(0, d.reserve_bytes - drop))
+            for d in devices if d.rpc == rpc]
 
 
 def faster_on_other_pc(plan: Plan) -> bool:
@@ -954,9 +1014,11 @@ def _make_plan(
     depth = max(0, min(depth, context))
 
     plans: list[Plan] = []
+    pre = _Prefix(model, context, KV_SCALE[kv_type], ubatch, all_logits=host.all_logits)
     for m in modes:
+        costs: dict = {}  # the stage prices of each card, shared by the orders (see _plan_order)
         for order in _orders(devices):
-            plan = _plan_order(model, order, host, context, m, kv_type, depth, ubatch)
+            plan = _plan_order(model, order, host, context, m, kv_type, depth, ubatch, pre, costs)
             if plan is not None:
                 plans.append(plan)
     best: Plan | None = None

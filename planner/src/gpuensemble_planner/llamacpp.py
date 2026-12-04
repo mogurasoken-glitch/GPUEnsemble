@@ -108,10 +108,13 @@ def rpc_device_names(plan: Plan, devices: list[Device]) -> tuple[list[str], dict
         if d.rpc and d.rpc in used and d.rpc not in servers:
             servers.append(d.rpc)
     names: dict[str, str] = {}
+    first = 0  # the number of the server's first card
     for server in servers:
-        for d in devices:
-            if d.rpc == server:
-                names[d.name] = f"RPC{len(names)}"
+        mine = [d for d in devices if d.rpc == server]
+        for k, d in enumerate(mine):
+            # (a card left out by the user is not in ``devices``, but the server still offers it)
+            names[d.name] = f"RPC{first + (d.rpc_slot if d.rpc_slot is not None else k)}"
+        first += max([len(mine)] + [d.rpc_cards for d in mine if d.rpc_cards is not None])
     return servers, names
 
 
@@ -426,6 +429,17 @@ def run(exe: str, command: LlamaCommand, model_path: str, extra: list[str] | Non
                     warm = interruptible(warm_up, host, port)
                     timing += f", warmed up in {warm:.0f} s"
                 except OSError as e:
+                    try:
+                        proc.wait(timeout=3)  # a server that broke the connection by ending is gone in moments
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if proc.poll() is not None:
+                        # The server itself ended during the warm-up (gpue-server stopped on a CUDA error
+                        # with Qwen3.5-9B on one card, the E5, 2026-12-04): it never became ready, so the
+                        # caller may still start the model another way.
+                        log.say(f"error: {os.path.basename(exe)} ended during the warm-up (exit code "
+                                f"{proc.returncode}): {e}")
+                        return proc.returncode or 1
                     log.say(f"warning: warm-up failed ({e}); the first requests may be slow")
             shown_host, shown_port = public or (host, port)
             if shown_host in ("0.0.0.0", "::"):

@@ -4,7 +4,7 @@
 
 **[日本語の README](README.md)**
 
-> **Status: pre-alpha.** Inference runs on llama.cpp's layer split (a pipeline); GPUEnsemble is the placement planner around it: it picks the model that suits this PC, downloads it, decides which layers go where, runs llama.cpp that way, and shows the real speed and each card's state while it runs. GPUs of another PC can be added (experimental). The "MVP is done when" condition below is met, v0.1.0 was the first public version; v0.1.1 adds PCs without a GPU and AMD or Intel GPUs (through Vulkan). v0.1.2 keeps the card that drives the display from slowing down while tokens are generated, by itself, and brings our own engine (`engine/`, for gpt-oss on NVIDIA cards, `up --engine auto`) into the Windows zip as a beta.
+> **Status: pre-alpha.** Inference runs on llama.cpp's layer split (a pipeline); GPUEnsemble is the placement planner around it: it picks the model that suits this PC, downloads it, decides which layers go where, runs llama.cpp that way, and shows the real speed and each card's state while it runs. GPUs of another PC can be added (experimental). The "MVP is done when" condition below is met, v0.1.0 was the first public version; v0.1.1 adds PCs without a GPU and AMD or Intel GPUs (through Vulkan). v0.1.2 keeps the card that drives the display from slowing down while tokens are generated, by itself, and brings our own engine (`engine/`, for gpt-oss on NVIDIA cards, `up --engine auto`) into the Windows zip as a beta. v0.1.4 adds concerto mode as a beta: each card runs a model of its own, and a conductor model hands work to picture, video and other members (switch it under "How to run" on the app's Home page; see [planner/README.md](planner/README.md), Japanese). Our own engine also runs Qwen3.5 / 3.6 / 3.8 models without experts (beta).
 
 ## Try it (Windows, NVIDIA GPUs)
 
@@ -27,7 +27,7 @@ gpuensemble up
 4. downloads the llama.cpp build that suits this PC (CUDA 12.4 / Vulkan / CPU) and checks that it sees the GPUs
 5. reads the actual file, assigns layers and MoE experts to the GPUs, and starts llama-server
 
-Once it is up, `http://127.0.0.1:8080/` is a chat page and `http://127.0.0.1:8080/v1` is an OpenAI-compatible API. `gpuensemble recommend` lists the candidates with their estimated speeds, and `gpuensemble up --model qwen3-8b` names a model. While it runs, `gpuensemble monitor --every 2` shows the real generation speed, each card's memory, temperature, clocks and load, and which part takes the longest (the app shows the same on its home page). The details are in [planner/README.md](planner/README.md) (Japanese).
+Once it is up, `http://127.0.0.1:8080/chat` is a chat page (its chats are saved on this PC and can be opened again and continued with another model) and `http://127.0.0.1:8080/v1` is an OpenAI-compatible API. `gpuensemble recommend` lists the candidates with their estimated speeds, and `gpuensemble up --model qwen3-8b` names a model. While it runs, `gpuensemble monitor --every 2` shows the real generation speed, each card's memory, temperature, clocks and load, and which part takes the longest (the app shows the same on its home page). The details are in [planner/README.md](planner/README.md) (Japanese).
 
 On the development PC (two RTX 2080 SUPER, 64 GB of RAM) it picks gpt-oss-120b, which runs at 11.4-11.7 tokens/s. With an RTX 4090 at another site added through Tailscale, the same model ran at 16.1-16.6 tokens/s (v0.1.2 development version, 2026-11-27).
 
@@ -56,7 +56,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) (Japanese).
 | --- | --- |
 | 0 | Baselines with stock llama.cpp ([docs/PHASE0_BENCHMARK.md](docs/PHASE0_BENCHMARK.md)) |
 | 1 | MVP: one PC with several GPUs, automatic placement planner, execution by llama.cpp's layer split (llama-server's OpenAI-compatible API), monitor (`monitor` and the app's home page) |
-| 1c | A pipeline executor of our own (`engine/`): a beta in v0.1.2 (gpt-oss, NVIDIA; reads long prompts faster than llama.cpp) |
+| 1c | A pipeline executor of our own (`engine/`): a beta in v0.1.2 (gpt-oss, NVIDIA; reads long prompts faster than llama.cpp); Qwen3.5 / 3.6 / 3.8 without experts in v0.1.4 |
 | 1b | MoE experts kept in RAM and streamed to the GPU |
 | 2 | Older AMD cards through Vulkan next to NVIDIA, KV cache quantization, Pascal and other old generations |
 | 3 | Several PCs (stages linked over TCP), micro-batching. As a first form, layers go to another PC's GPUs through llama.cpp's RPC (`worker` and `--remote`; `worker --lan` / `--remote auto` find each other on the LAN and through Tailscale; `Start GPUEnsemble worker.cmd` in the zip; a model that fits on one other PC runs there from end to end, with its API passed on, through `worker --serve`. Experimental. [Measured inside one PC](benchmarks/phase2a-rpc-loopback.md), [between two sites](benchmarks/phase2b-two-sites-tailscale.md)) |

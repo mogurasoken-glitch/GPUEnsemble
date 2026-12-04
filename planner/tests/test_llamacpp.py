@@ -318,6 +318,27 @@ class ServerLifecycleTest(unittest.TestCase):
                             for l in lines), lines)
 
     @unittest.skipIf(os.name == "nt", "the stand-in server is a script with a #! line")
+    def test_a_server_that_ends_during_the_warm_up_was_never_ready(self) -> None:
+        # gpue-server with Qwen3.5-9B on one card ended on a CUDA error in the warm-up (the E5, 2026-12-04):
+        # `up --engine auto` may start llama.cpp only when the start never became ready.
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, "gpue-server")
+            with open(exe, "w") as f:
+                f.write(FAKE_LLAMA_SERVER.replace("PYTHON", sys.executable)
+                        .replace("        self.rfile.read(", "        os._exit(3)\n        self.rfile.read("))
+            os.chmod(exe, 0o755)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            out, ready_at = io.StringIO(), []
+            code = run(exe, LlamaCommand(args=[], env={}), "m.gguf", ["--port", str(port)], warmup=True,
+                       on_ready=lambda h, p: ready_at.append((h, p)), log=LineLog(out))
+        self.assertEqual(code, 3)
+        self.assertEqual(ready_at, [])
+        self.assertIn("ended during the warm-up (exit code 3)", out.getvalue())
+        self.assertNotIn("ready: http", out.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "the stand-in server is a script with a #! line")
     def test_another_thread_can_stop_it(self) -> None:
         # A worker that runs a model for another PC stops it when that PC goes away (``serving``).
         with tempfile.TemporaryDirectory() as tmp:

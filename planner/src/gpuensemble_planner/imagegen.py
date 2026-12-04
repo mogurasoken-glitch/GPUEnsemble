@@ -85,6 +85,9 @@ VIDEO_MODELS: list[dict] = [
         "cfg": 5.0,
         "flow_shift": 5.0,
         "size": (1280, 704),
+        # on a card smaller than vram_gib the clip is made at this size instead: on an RTX 2080 SUPER 8 GB
+        # 1280x704 took 20 min for 4 s (2026-12-03, weights in RAM by auto-fit, the VAE decode tiled twice)
+        "small_size": (832, 480),
         "frames": 49,  # about 2 s
         "fps": 24,
         "frame_step": 4,  # frames = 4n + 1
@@ -94,6 +97,29 @@ VIDEO_MODELS: list[dict] = [
             "t5xxl": {"repo": "city96/umt5-xxl-encoder-gguf", "quant": "Q4_K_M", "gib": 3.6},
             "vae": {"repo": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "file": "split_files/vae/wan2.2_vae.safetensors",
                     "gib": 1.3},
+        },
+    },
+    {
+        "id": "wan2.1-t2v-1.3b",
+        "kind": "video",
+        "name": "Wan 2.1 T2V 1.3B",
+        "license": "Apache-2.0",
+        # not measured yet; the 1.3B transformer (2.6 GiB in fp16) and the T5 encoder fit an 8 GB card
+        "vram_gib": 7.0,
+        "steps": 20,
+        "cfg": 6.0,
+        "flow_shift": 3.0,
+        "size": (832, 480),  # the size it was trained at (480p)
+        "frames": 33,  # about 2 s
+        "fps": 16,
+        "frame_step": 4,  # frames = 4n + 1
+        "note": "the lightest: 480p clips of about 2 s on an 8 GB card",
+        "files": {
+            "diffusion_model": {"repo": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+                                "file": "split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors", "gib": 2.6},
+            "t5xxl": {"repo": "city96/umt5-xxl-encoder-gguf", "quant": "Q4_K_M", "gib": 3.6},
+            "vae": {"repo": "Comfy-Org/Wan_2.1_ComfyUI_repackaged", "file": "split_files/vae/wan_2.1_vae.safetensors",
+                    "gib": 0.2},
         },
     },
     {
@@ -155,7 +181,8 @@ VIDEO_MODELS: list[dict] = [
         "name": "MiniMax H3 (Hailuo 3, pi-H3 2 steps, X2 VAE)",
         "license": "MiniMax open weights licence (not for the EU, UK, KR or US)",
         # ComfyUI's Dynamic VRAM streams the weights through the card: 12 GB cards run it (RTX 4070: peak
-        # 11.6-11.8 GB, the recipe's author); on an RTX 4090 it takes what is free (2026-11-29)
+        # 11.6-11.8 GB, the recipe's author); on an RTX 4090 it takes what is free (2026-11-29), and an RTX 2080
+        # SUPER 8 GB ran it too (7.6 GiB peak, without Spark-H3, 2026-12-01)
         "vram_gib": 12.0,
         "size": (960, 544),  # what the model makes; the X2 VAE decodes it at twice the size (1920x1088)
         "frames": 124,  # 5 s
@@ -164,7 +191,8 @@ VIDEO_MODELS: list[dict] = [
         "frame_step": 17,  # frames = 17n + 5
         "frame_offset": 5,
         "note": ("video with sound from MiniMax H3 itself (its 32B text encoder): 5 s at 1920x1088 in about "
-                 "15-80 s on an RTX 4090; RTX 30/40/50 cards on Windows; sets up its own ComfyUI (~8 GiB)"),
+                 "15-80 s on an RTX 4090, about 4-6 min on an RTX 2080 SUPER 8 GB; RTX 20/30/40/50 cards on "
+                 "Windows; sets up its own ComfyUI (~8 GiB)"),
         "files": {
             "diffusion_model": {"repo": "Comfy-Org/MiniMax-H3",
                                 "file": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
@@ -219,6 +247,45 @@ def find_model(model_id: str, kind: str | None = None) -> dict:
     what = {"image": "picture", "video": "video"}.get(kind or "", "picture or video")
     raise LookupError(f"no {what} model {model_id!r}; the list has: "
                       + ", ".join(m["id"] for m in pool if m.get("available") is not False))
+
+
+AUTO_IMAGE = "z-image-turbo"  # ``--image auto`` (the app's picture member switch)
+# ``--video auto``: the video models to try, best first (measured 2026-12-03 on the E5's RTX 2080 SUPER 8 GB,
+# one clip of 4-5 s: MiniMax H3 265 s at 1920x1088 with sound, Wan 2.2 5B 359 s at 832x480, Wan 2.1 1.3B 533 s)
+AUTO_VIDEO = ("minimax-h3", "wan2.2-ti2v-5b")
+H3_MIN_GIB = 6.0  # MiniMax H3 streams its weights through the card; it used 6.3 GiB of the E5's 8 GB card
+# card names of the generations MiniMax H3 runs on (RTX 20-50), for a card on another PC, whose compute
+# capability this PC cannot read (that PC's worker checks it again before it sets anything up)
+_H3_NAMES = re.compile(r"\bRTX\s*(?:PRO\s*)?(?:[2-5]0\d0|A\d{3,4}|\d{4}\s*Ada)", re.IGNORECASE)
+
+
+def auto_video(card, here: bool, base: str | None = None, check: Callable[[str], None] | None = None) -> tuple[str, str]:
+    """The video model ``--video auto`` gives the member on ``card`` (a ``devices.Device``) and why.
+
+    MiniMax H3 when the card can run it: it was the fastest on an 8 GB RTX 2080 SUPER as well as on the
+    RTX 4090, and the only one with sound. Otherwise Wan 2.2 5B, which stable-diffusion.cpp runs on any card
+    (and makes at 832x480 on a small one). ``here``: the card is on this PC, where ``check(card_name)``
+    (comfyvideo's, by default) tells; on another PC the card's name decides.
+    """
+    h3, wan = (find_model(m, "video") for m in AUTO_VIDEO)
+    gib = card.usable_bytes / 2**30
+    if gib < H3_MIN_GIB:
+        return wan["id"], f"{card.name} has {gib:.1f} GiB free; {h3['name']} wants {H3_MIN_GIB:.0f} GiB"
+    if here:
+        if check is None:
+            from . import comfyvideo
+            from .llamabin import _platform, nvidia_driver
+
+            def check(name: str) -> None:
+                comfyvideo.check(name, _platform(), nvidia_driver(), comfyvideo.gpus())
+        try:
+            check(card.name)
+        except LookupError as e:
+            return wan["id"], str(e)
+    elif not _H3_NAMES.search(card.name or ""):
+        return wan["id"], f"{card.name} on another PC is not an RTX 20-50 card"
+    have = find_files(h3, base) is not None
+    return h3["id"], (f"{card.name} runs it" + ("" if have else f" (a download of {download_gib(h3):.0f} GiB)"))
 
 
 def download_gib(model: dict) -> float:
@@ -452,7 +519,11 @@ def setup(backend: str = "auto", root: str | None = None, opener: Callable = url
 def device_for(card_name: str, ordinal: int, devices: list[str]) -> str:
     """sd-server's name for a card ("cuda0", "vulkan1"): the ``ordinal``-th device whose description
     names the card. Its CUDA or Vulkan numbering need not match llama.cpp's."""
-    want = re.sub(r"^(nvidia|amd|intel)\s+(geforce\s+)?", "", card_name.lower()).strip()
+    # a detected card is named "GPU0 NVIDIA GeForce RTX 4090", maybe with " (bandwidth guessed)" after
+    # (devices.parse_nvidia_smi); r6 on 2026-12-03 found no 4090 with that whole name
+    want = re.sub(r"^gpu\d+\s+", "", card_name.lower().strip())
+    want = re.sub(r"\s*\([^)]*\)\s*$", "", want)
+    want = re.sub(r"^(nvidia|amd|intel)\s+(geforce\s+)?", "", want).strip()
     found = []
     for line in devices:
         name, _, desc = line.partition("\t")
@@ -461,6 +532,50 @@ def device_for(card_name: str, ordinal: int, devices: list[str]) -> str:
     if ordinal < len(found):
         return found[ordinal]
     raise LookupError(f"sd-server does not list the card {card_name!r}: " + "; ".join(devices or ["no devices"]))
+
+
+def media_command(model: dict, card, devices: list, port: int, base: str | None,
+                  confirm: Callable[[str], bool], log: Callable[[str], None]) -> list[str]:
+    """The command that serves ``model`` (a picture or video model of the list) on ``card``, a card of this
+    PC (a ``devices.Device``; ``devices`` are this PC's cards), on 127.0.0.1:``port``: sd-server, or a
+    ComfyUI of its own for MiniMax H3. The model's files are downloaded and the server installed when
+    missing, each after ``confirm(question)`` says yes (ValueError when it says no). Used by ``up`` for a
+    member on this PC and by a worker asked to run one (``serving.launch_media``)."""
+    from . import comfyvideo
+
+    comfy = engine_of(model) == comfyvideo.ENGINE
+    if comfy:  # refused before any download when this card or PC cannot run it
+        from .llamabin import _platform, nvidia_driver
+
+        comfyvideo.check(card.name, _platform(), nvidia_driver(), comfyvideo.gpus())
+        comfyvideo.cuda_index(card.llama_device)
+    files = find_files(model, base)
+    if files is None:
+        extra = (f" and set up a ComfyUI of its own (about {comfyvideo.ENV_GIB:.0f} GiB)"
+                 if comfy and comfyvideo.installed() is None else "")
+        if not confirm(f"download {model['name']} ({download_gib(model):.1f} GiB) from Hugging Face{extra}?"):
+            raise ValueError(f"{model['name']} is not downloaded; nothing was downloaded")
+        files = pull(model, base=base, say=log)
+    elif comfy and comfyvideo.installed() is None:
+        if not confirm(f"set up a ComfyUI of its own for {model['name']} (about {comfyvideo.ENV_GIB:.0f} GiB)?"):
+            raise ValueError(f"{model['name']} needs its ComfyUI; nothing was installed")
+    if comfy:
+        inst = comfyvideo.setup(files, card.name, log=log)
+        try:
+            comfyvideo.share_workflow(inst)  # for a main PC whose member this is (serving.launch_media)
+        except OSError as e:
+            log(f"note: the recipe's graph is not shared with another PC ({e}); a member here still works")
+        return comfyvideo.command(inst, port, comfyvideo.cuda_index(card.llama_device))
+    inst = installed() or setup(log=log)
+    # two cards of the same name: the n-th of them here is taken as sd-server's n-th
+    same = [d for d in devices if not d.is_remote and d.name == card.name]
+    ordinal = same.index(card) if card in same else 0
+    device = device_for(card.name, ordinal, inst.devices) if inst.backend != "cpu" else None
+    need = model.get("vram_gib", 0) * 2**30
+    if card.usable_bytes < need:
+        log(f"{model['name']} wants about {model['vram_gib']:.0f} GiB and {card.name} has "
+            f"{card.usable_bytes / 2**30:.1f}; sd-server keeps the rest in RAM or reads it from disk (slower)")
+    return command(inst.server, files, port, device)
 
 
 # ---------------------------------------------------------------- running it
@@ -559,8 +674,65 @@ VIDEO_FORMATS = ("webm", "webp", "avi")  # what sd-server writes; ComfyUI's Mini
 MIME = {"mp4": "video/mp4", "webm": "video/webm", "webp": "image/webp", "avi": "video/x-msvideo", "png": "image/png"}
 
 
-def video_shape(model: dict, shape: str) -> tuple[int, int]:
-    width, height = model["size"]
+def parse_size(size: str | None) -> tuple[int, int] | None:
+    """"832x480" as (832, 480), multiples of 32 as the video models want; None for "" or None."""
+    if not size:
+        return None
+    m = re.fullmatch(r"\s*(\d+)\s*[x\u00d7]\s*(\d+)\s*", str(size))
+    if not m:
+        raise ValueError(f"video size {size!r}: write it as WIDTHxHEIGHT, e.g. 832x480")
+    width, height = (max(256, int(v) // 32 * 32) for v in m.groups())
+    return width, height
+
+
+def picture_size(data: bytes) -> tuple[int, int] | None:
+    """A PNG's, JPEG's or WebP's width and height from its header; None for anything else."""
+    import struct
+
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        return struct.unpack(">II", data[16:24])
+    if data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            marker = data[i + 1]
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                i += 2
+                continue
+            length = struct.unpack(">H", data[i + 2:i + 4])[0]
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                h, w = struct.unpack(">HH", data[i + 5:i + 9])
+                return w, h
+            i += 2 + length
+        return None
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+        kind = data[12:16]
+        if kind == b"VP8X":
+            return 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little")
+        if kind == b"VP8 " and len(data) >= 30:
+            w, h = struct.unpack("<HH", data[26:30])
+            return w & 0x3FFF, h & 0x3FFF
+        if kind == b"VP8L" and len(data) >= 25:
+            b = int.from_bytes(data[21:25], "little")
+            return (b & 0x3FFF) + 1, ((b >> 14) & 0x3FFF) + 1
+    return None
+
+
+def shape_of(data: bytes) -> str:
+    """The video shape closest to a picture's: portrait, landscape or square (landscape when unknown)."""
+    size = picture_size(data)
+    if not size or not size[0] or not size[1]:
+        return "landscape"
+    ratio = size[0] / size[1]
+    return "portrait" if ratio < 0.85 else "landscape" if ratio > 1.18 else "square"
+
+
+def video_shape(model: dict, shape: str, size: tuple[int, int] | None = None) -> tuple[int, int]:
+    """The clip's width and height: ``size`` (the landscape shape, e.g. a smaller one for a small card) or
+    the model's own, turned for ``shape``."""
+    width, height = size or model["size"]
     if shape == "portrait":
         return height, width
     if shape == "square":
@@ -569,18 +741,30 @@ def video_shape(model: dict, shape: str) -> tuple[int, int]:
     return width, height
 
 
-def video_frames(model: dict, seconds: float | None) -> int:
+def video_frames(model: dict, seconds: float | None, longest: float | None = None) -> int:
     """Frames for a clip of about ``seconds`` (the model's own length when None), as the model counts
-    them (``frame_step`` n + ``frame_offset``, 1 unless set), at most twice its own length."""
+    them (``frame_step`` n + ``frame_offset``, 1 unless set). At most ``longest`` seconds when the user
+    chose a longest clip (``up --video-seconds``, a team file's "seconds"), else the model's
+    ``max_frames`` or twice its own length."""
     fps = int(model.get("fps") or 24)
     step = int(model.get("frame_step") or 1)
     offset = int(model.get("frame_offset") or 1)
     own = int(model["frames"])
+    cap = int(round(longest * fps)) if longest and longest > 0 else int(model.get("max_frames") or own * 2)
     if not seconds or seconds <= 0:
-        return own
-    want = min(int(round(seconds * fps)), int(model.get("max_frames") or own * 2))
+        if own <= cap:
+            return own
+        seconds = cap / fps
+    want = min(int(round(seconds * fps)), cap)
     n = max(1, round((want - offset) / step))
+    if n > 1 and n * step + offset > cap + step // 2:  # rounded up past the cap by more than half a step
+        n -= 1
     return n * step + offset
+
+
+def longest_seconds(model: dict, longest: float | None = None) -> float:
+    """The longest clip ``video_frames`` lets this model make, in seconds (MiniMax H3: 124 frames, 5.2 s)."""
+    return video_frames(model, 1e6, longest) / int(model.get("fps") or 24)
 
 
 def output_format(port: int, fetch: Callable = _json) -> str:
@@ -598,10 +782,12 @@ def output_format(port: int, fetch: Callable = _json) -> str:
 
 def make_video(port: int, prompt: str, model: dict, shape: str = "landscape", seconds: float | None = None,
                progress: Callable[[str], None] = lambda s: None, timeout: float = 3600.0,
-               fetch: Callable = _json, sleep: Callable[[float], None] = time.sleep) -> Video:
-    """One clip from the sd-server on ``port`` (a video model): submit, follow, return the file."""
-    width, height = video_shape(model, shape)
-    frames = video_frames(model, seconds)
+               fetch: Callable = _json, sleep: Callable[[float], None] = time.sleep,
+               size: tuple[int, int] | None = None, longest: float | None = None) -> Video:
+    """One clip from the sd-server on ``port`` (a video model): submit, follow, return the file. ``size``
+    replaces the model's own (landscape) size."""
+    width, height = video_shape(model, shape, size)
+    frames = video_frames(model, seconds, longest)
     fmt = output_format(port, fetch)
     sample = {"sample_steps": int(model.get("steps") or 20), "guidance": {"txt_cfg": float(model.get("cfg") or 1.0)}}
     if model.get("flow_shift") is not None:

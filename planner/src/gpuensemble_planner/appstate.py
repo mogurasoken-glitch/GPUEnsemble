@@ -10,25 +10,30 @@ one without changing the app too.
     {"version": 1, "context": 8192, "home": "...", "models_dir": "...",
      "llama_cpp": true,
      "host": {"ram_gib": 48.0, "threads": 32},
-     "gpus": [{"name": ..., "vram_gib": ..., "here": true, "pc": "this PC", "endpoint": null}],
+     "gpus": [{"name": ..., "vram_gib": ..., "here": true, "pc": "this PC", "endpoint": null, "used": true}],
      "workers": [{"name", "address", "endpoint", "allowed", "this_pc", "gpus": [{"name", "vram_gib"}]}],
      "models": [{"id", "name", "rank", "file_gib", "downloaded", "path", "fits", "speed",
-                 "speed_empty", "there", "placement", "layout", "error", "cpu_layers",
+                 "speed_empty", "there", "own_engine", "placement", "layout", "error", "cpu_layers",
                  "stages": [{"gpu", "first", "last", "used_gib", "capacity_gib"}]}],
      "best": "gpt-oss-120b" | null,
      "concerto": true,
      "team": {"members": [{"name", "role", "label", "conductor", "model", "model_name", "gpus", "here", "pc",
-                           "speed", "think", "file_gib"}], "delegate": "prefer", "error": null,
+                           "speed", "think", "file_gib", "download_gib"}], "delegate": "prefer", "error": null,
               "better": [{"name", "conductor", "gpu", "gpus", "model", "model_name", "speed", "file_gib",
                           "instead_of", "instead_of_name"}]}
              | {"members": [], "error": "why there is no team", "better": []},
      "notes": ["..."]}
+
+``used`` is false for a card the user left out (``--skip-gpu``, the app's manual choice of GPUs):
+it is listed, but the models are planned without it.
 
 ``concerto`` says whether this version offers conductor mode (``preview.CONCERTO``; false in the
 public release, whose ``team`` is then empty). ``team`` is what conductor mode (``up --mode conductor``) would run: the team
 ``conductor.pick_team`` picks for these cards (``gpus`` are names in ``gpus``,
 ``speed`` the estimate on its own cards). This PC's cards get downloaded models first;
 ``better`` lists the better-ranked ones that would need a download (``up --mode conductor --best``).
+With ``state --video auto`` (the app's video member switch) the team has a video member (``role`` "video", ``speed`` 0);
+``download_gib`` is what starting a picture or video member on this PC downloads first (0 for the others).
 
 ``stages`` is how the plan splits the model's layers over the GPUs (``gpu``
 is the name in ``gpus``; ``first``/``last`` are null for a GPU that only holds
@@ -45,7 +50,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from . import preview
+from . import ownengine, preview
 from .devices import GIB, Device, Host
 from .plan import faster_on_other_pc
 from .catalogs import tags_of
@@ -62,10 +67,11 @@ def _rate(seconds: float) -> float:
     return round(1.0 / seconds, 1) if seconds > 0 else 0.0
 
 
-def gpu_entry(d: Device, pcs: dict[str, str]) -> dict:
+def gpu_entry(d: Device, pcs: dict[str, str], used: bool = True) -> dict:
     """One card; ``pcs`` names the PC behind each RPC endpoint."""
     pc = "this PC" if d.rpc is None else pcs.get(d.rpc, d.rpc)
-    return {"name": d.name, "vram_gib": _gib(d.vram_bytes), "here": d.rpc is None, "pc": pc, "endpoint": d.rpc}
+    return {"name": d.name, "vram_gib": _gib(d.vram_bytes), "here": d.rpc is None, "pc": pc, "endpoint": d.rpc,
+            "used": used}
 
 
 def worker_entry(w, this_pc: bool) -> dict:
@@ -108,7 +114,8 @@ def layout(c: Candidate) -> dict | None:
     }
 
 
-def model_entry(c: Candidate, path: str | None) -> dict:
+def model_entry(c: Candidate, path: str | None, own_engine: bool = False) -> dict:
+    """``own_engine``: this PC has a gpue-server and it has a placement for the model here."""
     fits = c.plan is not None
     stages, cpu_layers = stage_entries(c)
     return {
@@ -126,6 +133,8 @@ def model_entry(c: Candidate, path: str | None) -> dict:
         "speed": _rate(c.seconds()) if fits else 0.0,
         "speed_empty": _rate(c.seconds("seconds_empty")) if fits else 0.0,
         "there": bool(c.there),
+        # GPUEnsemble's own engine (beta) may run it here: `up --engine auto` tries it first (the app's choice)
+        "own_engine": bool(own_engine and fits and not c.there),
         "placement": _placement(c),
         "layout": layout(c),
         "error": c.error,
@@ -137,13 +146,18 @@ def model_entry(c: Candidate, path: str | None) -> dict:
 def build(devices: list[Device], host: Host, candidates: list[Candidate], best: Candidate | None,
           local_paths: dict[str, str | None], workers: list[tuple[object, bool]], context: int,
           home: str, models_dir: str, llama_cpp: bool, notes: list[str] | None = None,
-          team: Callable[[dict[str, str]], dict] | None = None) -> dict:
+          team: Callable[[dict[str, str]], dict] | None = None, own_engine: bool = False,
+          skipped: list[Device] | None = None) -> dict:
     """The state as the app reads it.
 
+    ``own_engine``: this PC has a gpue-server (``ownengine.find_engine``).
     ``local_paths`` maps a catalog id to its downloaded file (or None);
     ``workers`` holds each worker that answered with whether it is this PC itself;
-    ``team(pcs)`` gives the ``team`` entry.
+    ``team(pcs)`` gives the ``team`` entry. ``devices`` are all the cards found, and ``skipped``
+    those of them the user left out (listed with ``used`` false).
     """
+    out = {d.name for d in skipped or []}
+    used = [d for d in devices if d.name not in out]
     pcs = {d.rpc: d.rpc for d in devices if d.rpc}
     for w, _ in workers:
         for d in devices:
@@ -156,9 +170,12 @@ def build(devices: list[Device], host: Host, candidates: list[Candidate], best: 
         "models_dir": models_dir,
         "llama_cpp": llama_cpp,
         "host": {"ram_gib": _gib(host.ram_bytes), "threads": host.threads},
-        "gpus": [gpu_entry(d, pcs) for d in devices],
+        "gpus": [gpu_entry(d, pcs, used=d.name not in out) for d in devices],
         "workers": [worker_entry(w, this_pc) for w, this_pc in workers],
-        "models": [model_entry(c, local_paths.get(c.entry["id"])) for c in candidates],
+        "models": [model_entry(c, local_paths.get(c.entry["id"]),
+                               own_engine and c.plan is not None and not c.there and ownengine.runs(c.model.architecture)
+                               and ownengine.fits(c.model, used, context, host.ram_bytes or None))
+                   for c in candidates],
         "best": best.entry["id"] if best is not None else None,
         # whether this version offers concerto mode (preview.py); the app shows its switch only then
         "concerto": preview.CONCERTO,

@@ -749,10 +749,18 @@ int main(int argc, char ** argv) {
                 const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 printf("session: chunks of %d, %d tokens in %.2f s (%.1f tokens/s)\n", chunk, n_tokens, sec, n_tokens / sec);
                 // going back to the middle and reading the rest again must give the same numbers
-                all.rewind(half);
-                const std::vector<float> again = all.decode(std::vector<int32_t>(tokens.begin() + half, tokens.end()), true);
-                for (size_t j = 0; j < again.size(); j++) {
-                    d = std::max(d, (double) fabsf(again[j] - ours[(size_t) half * n_vocab + j]));
+                // (a model with recurrent layers: to the start, then to a remembered position)
+                for (int round = 0; round < (m.hp.recurrent() ? 2 : 1); round++) {
+                    const int back = all.can_rewind(half);
+                    all.rewind(back);
+                    if (back != half) {
+                        all.decode(std::vector<int32_t>(tokens.begin() + back, tokens.begin() + half), false);
+                        all.remember();
+                    }
+                    const std::vector<float> again = all.decode(std::vector<int32_t>(tokens.begin() + half, tokens.end()), true);
+                    for (size_t j = 0; j < again.size(); j++) {
+                        d = std::max(d, (double) fabsf(again[j] - ours[(size_t) half * n_vocab + j]));
+                    }
                 }
             }
             {

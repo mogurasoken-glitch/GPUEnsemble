@@ -86,7 +86,7 @@ README = """GPUEnsemble {version} for Windows
 2. Start GPUEnsemble.cmd をダブルクリックします。"GPUEnsemble" というウィンドウが開き、
    PC の GPU・RAM を調べて、動かせるうち最も良いモデルを選び、大きさを表示して
    確認したうえで、モデルと llama.cpp をダウンロードして起動します。
-3. "ready" と表示されると、ブラウザでチャット画面（http://127.0.0.1:8080/）が開きます。
+3. "ready" と表示されると、ブラウザでチャット画面（http://127.0.0.1:8080/chat）が開きます。
    http://127.0.0.1:8080/v1 は OpenAI 互換 API です。初回はその前に GPU 用の命令の
    準備（ウォームアップ）があり、数分かかることがあります。
 4. 止めるときは、そのウィンドウで Ctrl+C を押すか、ウィンドウを閉じます。
@@ -132,7 +132,7 @@ Usage
 2. Double-click Start GPUEnsemble.cmd. A window named "GPUEnsemble" opens; it inspects the GPUs
    and RAM, picks the best model this PC runs well, shows the download size and asks, then
    downloads the model and llama.cpp and starts the server.
-3. When it says "ready", the chat page (http://127.0.0.1:8080/) opens in the browser.
+3. When it says "ready", the chat page (http://127.0.0.1:8080/chat) opens in the browser.
    http://127.0.0.1:8080/v1 is an OpenAI-compatible API. The first start warms up the GPU
    kernels before "ready", which can take a few minutes.
 4. Press Ctrl+C in that window, or close it, to stop.
@@ -206,17 +206,19 @@ README_ENGINE = """
 --------------------
 engine フォルダは GPUEnsemble の独自エンジン（gpue-server）です。gpt-oss のモデルを
 NVIDIA のカードで動かし、エキスパートの多くを RAM に置くときに長いプロンプトを
-llama.cpp より速く読みます。使うときは、コマンドで
+llama.cpp より速く読みます。アプリでは、gpt-oss のモデルを選ぶとホームに「エンジン」の
+切り替えが出ます（最初は独自エンジン。動かせなかったときは自動で llama.cpp で起動します）。
+コマンドでは
   gpuensemble.cmd up --model gpt-oss-120b --engine auto
-と起動します（動かせないモデルや PC では、いつもの llama.cpp で起動します）。チャット画面は
-なく、http://127.0.0.1:8080/v1 の API で使います。アプリと Start GPUEnsemble.cmd は今までどおり
-llama.cpp で動かします。
+と起動します（動かせないモデルや PC では、いつもの llama.cpp で起動します）。チャット画面と
+長い会話の引き継ぎも使えます。Start GPUEnsemble.cmd は今までどおり llama.cpp で動かします。
 
 Our own engine (beta): the engine folder holds gpue-server, which runs gpt-oss models on NVIDIA
-cards and reads long prompts faster than llama.cpp when most experts stay in RAM. Start it with
-gpuensemble.cmd up --model gpt-oss-120b --engine auto (other models and PCs fall back to
-llama.cpp). It has no chat page: use the API at http://127.0.0.1:8080/v1. The app and
-Start GPUEnsemble.cmd keep using llama.cpp.
+cards and reads long prompts faster than llama.cpp when most experts stay in RAM. In the app, Home
+shows an Engine choice for gpt-oss models (the own engine at first; llama.cpp takes over when it
+does not start). On the command line: gpuensemble.cmd up --model gpt-oss-120b --engine auto
+(other models and PCs fall back to llama.cpp). It has a chat page, and long chats are carried on.
+Start GPUEnsemble.cmd keeps using llama.cpp.
 
 """
 

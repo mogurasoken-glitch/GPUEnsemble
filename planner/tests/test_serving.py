@@ -76,6 +76,15 @@ class RequestTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 serving.parse_request(bad)
 
+    def test_the_kind_of_model(self) -> None:
+        ok = {"gpuensemble": "serve", "v": 1, "model": "minimax-h3-flash", "ctx": 8192}
+        self.assertIsNone(serving.request_kind(ok))
+        self.assertEqual(serving.request_kind(dict(ok, kind="video")), "video")
+        self.assertEqual(serving.request_kind(dict(ok, kind="image")), "image")
+        for bad in ("audio", 1, "", ["video"]):
+            with self.subTest(kind=bad), self.assertRaises(ValueError):
+                serving.request_kind(dict(ok, kind=bad))
+
     def test_ports(self) -> None:
         self.assertEqual(serving.api_port(50052), 50054)
 
@@ -151,6 +160,33 @@ class ServingTest(Timed):
         # ... and the next request is taken.
         session, _ = self.ask(worker)
         self.assertEqual(len(worker.launched), 2)
+
+    def test_a_video_member_runs_there(self) -> None:
+        kinds = []
+        base = Worker(self)
+
+        def launch(model_id, ctx, port, log, stop, on_ready, kind=None):
+            kinds.append(kind)
+            return base.launch(model_id, ctx, port, log, stop, on_ready)
+        worker = Worker(self, launch)
+        worker.launched = base.launched
+        worker.stopped = base.stopped
+        session, _ = self.ask(worker, "minimax-h3-flash", kind="video")
+        self.assertEqual(kinds, ["video"])
+        self.assertEqual(session.port, worker.api)
+        self.assertFalse(session.see)
+        self.assertTrue(any("(its video member)" in line for line in worker.logs))
+        session.close()
+        self.assertTrue(base.stopped.wait(5))
+        # a language model is asked as before: no kind reaches launch
+        session, _ = self.ask(worker)
+        self.assertEqual(kinds, ["video", None])
+
+    def test_an_unknown_kind_is_refused(self) -> None:
+        worker = Worker(self)
+        with self.assertRaisesRegex(OSError, "kind of model"):
+            self.ask(worker, kind="audio")
+        self.assertEqual(worker.launched, [])
 
     def test_the_api_is_for_the_pc_that_asked_only(self) -> None:
         worker = Worker(self)
@@ -274,8 +310,12 @@ class LaunchTest(unittest.TestCase):
         self.stop = threading.Event()
         self.started: list[tuple] = []
         self.pulled: list[str] = []
+        # the RAM free right now on the PC running the tests does not matter, unless a test says so
+        free = mock.patch.object(serving, "available_ram_bytes", lambda: None)
+        free.start()
+        self.addCleanup(free.stop)
 
-    def launch(self, model_id="qwen3-32b", cards=None, local="/models/qwen.gguf", **kw) -> int:
+    def launch(self, model_id="qwen3-32b", cards=None, local="/models/qwen.gguf", load=lambda path: QWEN, **kw) -> int:
         def start(exe, command, path, extra, **options):
             self.started.append((exe, command, path, extra, options))
             return 0
@@ -289,7 +329,7 @@ class LaunchTest(unittest.TestCase):
         return serving.launch(model_id, 8192, 51234, self.log, self.stop, lambda host, port: None,
                               devices=lambda: cards, host_of=lambda ram: Host(int(24 * GIB), 20e9, 17e9, threads=36),
                               install=lambda log: Install("b1", "cuda", "/opt/llama"),
-                              find=lambda entry, base: local, pull=pull, load=lambda path: QWEN, start=start, **kw)
+                              find=lambda entry, base: local, pull=pull, load=load, start=start, **kw)
 
     def test_a_model_that_is_here_starts_on_this_pcs_cards(self) -> None:
         self.assertEqual(self.launch(), 0)
@@ -328,9 +368,127 @@ class LaunchTest(unittest.TestCase):
     def test_a_model_that_needs_the_cpu_too_is_left_to_the_main_pc(self) -> None:
         # The main PC planned with the room the card had; another program has taken some since.
         small = [Device("RTX 4090", 12 * GIB, 820e9, llama_device="CUDA0")]
-        with self.assertRaisesRegex(RuntimeError, "does not fit on this PC's GPUs alone"):
+        with self.assertRaisesRegex(RuntimeError, "does not fit on this PC"):
             self.launch(cards=small)
         self.assertEqual(self.started, [])
+
+    def test_moe_experts_may_stay_in_this_pcs_ram(self) -> None:
+        # a laptop with a 4 GB card and 64 GB of RAM (2026-12-02): experts in RAM, the rest on the card
+        gpt = ModelProfile.from_json_file(os.path.join(EXAMPLES, "gpt-oss-20b.json"))
+        card = [Device("RTX 3050 Laptop", int(3.8 * GIB), 144e9, llama_device="CUDA0")]
+        with mock.patch.object(serving, "available_ram_bytes", lambda: 60 * GIB):
+            self.assertEqual(self.launch("gpt-oss-20b", cards=card, load=lambda path: gpt), 0)
+        [(exe, command, path, extra, options)] = self.started
+        self.assertIn("-ot", command.args)
+        self.assertIn("GiB of experts in RAM", self.out.getvalue())
+
+    def test_little_free_ram_now_is_refused(self) -> None:
+        gpt = ModelProfile.from_json_file(os.path.join(EXAMPLES, "gpt-oss-20b.json"))
+        card = [Device("RTX 3050 Laptop", int(3.8 * GIB), 144e9, llama_device="CUDA0")]
+        with mock.patch.object(serving, "available_ram_bytes", lambda: 2 * GIB):
+            with self.assertRaises(Exception):
+                self.launch("gpt-oss-20b", cards=card, load=lambda path: gpt)
+        self.assertEqual(self.started, [])
+
+
+class RigEntriesTest(unittest.TestCase):
+    def test_a_serving_worker_tells_its_ram(self) -> None:
+        card = [Device("RTX 3050 Laptop", 4 * GIB, 144e9, llama_device="CUDA0")]
+        [entry] = worker.rig_entries(card, "100.64.0.30:50052", serve=True, pc_ram_bytes=int(51.2 * GIB), pc_threads=12)
+        [dev] = load_gpus([entry])
+        self.assertEqual((dev.pc_ram_bytes, dev.pc_threads), (int(51.2 * GIB), 12))
+        # an older worker, or one that does not run models itself: its RAM is not counted on
+        [old] = load_gpus([dict(entry, serve=False)])
+        self.assertIsNone(old.pc_ram_bytes)
+        [plain] = worker.rig_entries(card, "100.64.0.30:50052", pc_ram_bytes=int(51.2 * GIB))
+        self.assertNotIn("pc_ram_gib", plain)
+
+    def test_a_serving_worker_tells_its_models_once(self) -> None:
+        cards = [Device(f"RTX 2080 SUPER {i}", 8 * GIB, 448e9, llama_device=f"CUDA{i}") for i in (0, 1)]
+        entries = worker.rig_entries(cards, "100.64.0.30:50052", serve=True, pc_models=["qwen3.6-35b-a3b"])
+        self.assertEqual([e.get("pc_models") for e in entries], [["qwen3.6-35b-a3b"], None])
+        devs = load_gpus(entries)
+        self.assertEqual([d.pc_models for d in devs], [("qwen3.6-35b-a3b",), None])
+        many = worker.rig_entries(cards[:1], "x:1", serve=True, pc_models=[f"m{i}" for i in range(200)])
+        self.assertEqual(len(many[0]["pc_models"]), worker.MAX_TOLD_MODELS)
+        # an older main PC reads it as before; a worker that does not serve says nothing
+        self.assertNotIn("pc_models", worker.rig_entries(cards, "x:1", pc_models=["a"])[0])
+
+    def test_downloaded_models(self) -> None:
+        entries = [{"id": "a"}, {"id": "b"}, {"id": "c"}]
+        with mock.patch("gpuensemble_planner.recommend.load_catalog", return_value=entries):
+            self.assertEqual(worker.downloaded_models(find=lambda e: "/x" if e["id"] != "b" else None), ["a", "c"])
+
+
+class LaunchMediaTest(unittest.TestCase):
+    """A picture or video model run for a main PC's conductor-mode team (2026-12-02)."""
+
+    def cards(self):
+        return [Device("RTX 2080 SUPER", 8 * GIB, 362e9, llama_device="CUDA0"),
+                Device("RTX 4090", 24 * GIB, 820e9, llama_device="CUDA1"),
+                Device("RTX 3090", 24 * GIB, 760e9, llama_device="RPC0", rpc="10.0.0.2:50052")]
+
+    def run_it(self, answers=lambda url: True, serve=None, stop=None, model="minimax-h3-flash", kind="video"):
+        stop = stop or threading.Event()
+        prepared, ready, served = [], [], []
+
+        def prepare(model, card, cards, port, base, confirm, log):
+            prepared.append((model["id"], card.name, [c.name for c in cards], port))
+            self.assertTrue(confirm("download it?"))  # the main PC's user asked for the member
+            return ["sd-server", "--listen-port", str(port)]
+
+        def default_serve(argv, log, stop):
+            served.append(argv)
+            stop.wait(5)
+            return 130
+        log = LineLog(io.StringIO())
+        said = []
+        log.say = said.append
+        code_box = {}
+
+        def go():
+            code_box["code"] = serving.launch_media(model, kind, 4321, log, stop,
+                                                     lambda h, p, **kw: (ready.append(p), stop.set()),
+                                                     self.cards, prepare=prepare, serve=serve or default_serve,
+                                                     answers=answers, poll=0.01)
+        t = threading.Thread(target=go)
+        t.start()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        return code_box["code"], prepared, ready, served, said
+
+    def test_on_the_largest_card_of_this_pc(self) -> None:
+        code, prepared, ready, served, said = self.run_it()
+        # the 4090 of this PC; a card this PC borrows from another is not used
+        self.assertEqual(prepared, [("minimax-h3-flash", "RTX 4090", ["RTX 2080 SUPER", "RTX 4090"], 4321)])
+        self.assertEqual(ready, [4321])
+        self.assertEqual(served, [["sd-server", "--listen-port", "4321"]])
+        self.assertEqual(code, 130)
+        self.assertTrue(any("yes (asked by the main PC)" in line for line in said))
+
+    def test_a_server_that_ends_before_it_answers(self) -> None:
+        code, _, ready, _, _ = self.run_it(answers=lambda url: False, serve=lambda argv, log, stop: 3)
+        self.assertEqual((code, ready), (3, []))
+
+    def test_only_models_of_the_list(self) -> None:
+        with self.assertRaises(LookupError):
+            serving.launch_media("qwen3-32b", "video", 1, LineLog(io.StringIO()), threading.Event(),
+                                 lambda *a: None, self.cards)
+        with self.assertRaises(LookupError):  # a picture model is not a video model
+            serving.launch_media("z-image-turbo", "video", 1, LineLog(io.StringIO()), threading.Event(),
+                                 lambda *a: None, self.cards)
+
+    def test_no_card(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "no GPU"):
+            serving.launch_media("z-image-turbo", "image", 1, LineLog(io.StringIO()), threading.Event(),
+                                 lambda *a: None, lambda: [])
+
+    def test_launch_hands_a_media_kind_on(self) -> None:
+        got = []
+        code = serving.launch("minimax-h3-flash", 8192, 1, LineLog(io.StringIO()), threading.Event(),
+                              lambda *a: None, lambda: [], kind="video",
+                              media=lambda *a, **kw: got.append((a[:2], kw)) or 0)
+        self.assertEqual((code, got), (0, [(("minimax-h3-flash", "video"), {"base": None})]))
 
 
 class FakeInstall:

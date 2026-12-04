@@ -38,7 +38,7 @@ class StateTest(unittest.TestCase):
         self.assertIn("gpt-oss-120b", ids)
         for m in s["models"]:
             self.assertEqual(set(m), {"id", "name", "rank", "new", "mine", "tags", "hf_repo", "file_gib", "downloaded", "path", "fits", "speed",
-                                      "speed_empty", "there", "placement", "layout", "error", "cpu_layers", "stages"})
+                                      "speed_empty", "there", "own_engine", "placement", "layout", "error", "cpu_layers", "stages"})
             self.assertFalse(m["downloaded"])
             if m["fits"]:
                 self.assertGreater(m["speed"], 0)
@@ -64,9 +64,75 @@ class StateTest(unittest.TestCase):
         self.assertEqual(team["members"][0]["gpus"], ["RTX 2080 Ti 11GB"])  # the largest card
         for m in team["members"]:
             self.assertEqual(set(m), {"name", "role", "label", "conductor", "model", "model_name", "gpus", "here", "pc",
-                                      "speed", "think", "file_gib"})
+                                      "speed", "think", "file_gib", "download_gib"})
             self.assertTrue(set(m["gpus"]) <= gpus)
             self.assertGreater(m["speed"], 0)
+
+    @mock.patch.object(preview, "CONCERTO", True)
+    def test_the_team_with_a_video_member(self) -> None:
+        # the app's video member switch: `state --video auto` shows the team `up --video auto` runs
+        from gpuensemble_planner import imagegen
+        with mock.patch.object(imagegen, "auto_video", return_value=("minimax-h3", "runs it")):
+            code, s, err = state("--rig", RIG, "--video", "auto")
+        self.assertEqual(code, 0)
+        members = s["team"]["members"]
+        self.assertIsNone(s["team"]["error"])
+        video = [m for m in members if m["role"] == "video"]
+        self.assertEqual([(m["model"], m["gpus"]) for m in video], [("minimax-h3", ["RTX 2080 Ti 11GB"])])
+        self.assertEqual(members[0]["gpus"], ["RTX 2080 SUPER 8GB"])  # the conductor on the card left
+        self.assertIn("--video auto: MiniMax H3", err)
+        self.assertGreater(video[0]["download_gib"], 40)  # not downloaded: the app says so before the start
+        self.assertEqual(members[0]["download_gib"], 0.0)
+
+    @mock.patch.object(preview, "CONCERTO", True)
+    def test_the_team_with_a_picture_member(self) -> None:
+        # the app's picture member switch: `state --image auto`
+        code, s, _ = state("--rig", RIG, "--image", "auto")
+        self.assertEqual(code, 0)
+        members = s["team"]["members"]
+        self.assertIsNone(s["team"]["error"])
+        self.assertEqual([(m["model"], m["gpus"]) for m in members if m["role"] == "image"],
+                         [("z-image-turbo", ["RTX 2080 SUPER 8GB"])])  # this PC's smallest card
+        self.assertTrue(members[0]["conductor"])
+
+    @mock.patch.object(preview, "CONCERTO", True)
+    def test_team_check_follows_the_last_state_without_planning_the_list(self) -> None:
+        # the app checks the team chosen by hand after each change: `team-check` uses the cards `state` found
+        def run(*argv: str) -> tuple[int, dict | None, str]:
+            out, err = io.StringIO(), io.StringIO()
+            out.buffer = io.BytesIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(list(argv))
+            raw = out.buffer.getvalue()
+            return code, json.loads(raw.decode("utf-8")) if raw else None, err.getvalue()
+
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"GPUENSEMBLE_HOME": home}):
+            path = os.path.join(home, "concerto-team.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"defaults": "auto", "conductor": {"model": "gpt-oss-20b", "gpu": "RTX 2080 Ti 11GB"},
+                           "agents": [{"name": "code", "role": "code", "model": "qwen3-30b-a3b", "gpu": "RTX 2080 SUPER 8GB"}]}, f)
+            code, s, _ = run("state", "--rig", RIG, "--team", path)
+            self.assertEqual(code, 0)
+            # with nothing changed, the check says what state said
+            with mock.patch.object(cli, "evaluate", side_effect=AssertionError("the list is not planned again")), \
+                    mock.patch.object(cli, "_find", side_effect=AssertionError("other PCs are not looked for again")), \
+                    mock.patch.object(cli, "local_gpus", side_effect=AssertionError("cards are not looked for again")):
+                code, t, err = run("team-check", "--team", path)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(t["team"], s["team"])
+                # a change of model: checked on the same cards
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump({"defaults": "auto", "conductor": {"model": "gpt-oss-20b", "gpu": "RTX 2080 Ti 11GB"},
+                               "agents": [{"name": "code", "role": "code", "model": "qwen3-32b", "gpu": "RTX 2080 SUPER 8GB"}]}, f)
+                code, t, _ = run("team-check", "--team", path)
+                self.assertEqual(code, 0)
+                self.assertEqual(t["team"]["members"][1]["model"], "qwen3-32b")
+                self.assertEqual(set(t["team"]["choices"]), set(s["team"]["choices"]))
+                # another set of cards needs state again: the app reads it all
+                code, t, err = run("team-check", "--team", path, "--skip-gpu", "RTX 2080 Ti 11GB")
+                self.assertEqual(code, 2)
+                self.assertIsNone(t)
+                self.assertIn("other cards", err)
 
     @mock.patch.object(preview, "CONCERTO", False)
     def test_the_release_without_concerto_mode(self) -> None:
@@ -119,6 +185,50 @@ class StateTest(unittest.TestCase):
         for m in s["models"]:
             for st in m["stages"]:
                 self.assertIn(st["gpu"], names, m["id"])
+
+    def test_models_the_own_engine_may_run_are_marked_when_this_pc_has_it(self) -> None:
+        # (the app shows its engine choice for them; `up --engine auto` tries the own engine first)
+        code, s, _ = state("--rig", RIG)
+        self.assertEqual(code, 0)
+        self.assertFalse(any(m["own_engine"] for m in s["models"]))  # no gpue-server on this PC
+        with mock.patch.dict(os.environ, {"GPUENSEMBLE_ENGINE_EXE": "/opt/gpue/gpue-server"}):
+            code, s, _ = state("--rig", RIG)
+        self.assertEqual(code, 0)
+        marked = {m["id"] for m in s["models"] if m["own_engine"]}
+        self.assertTrue(marked)
+        self.assertTrue(all("gpt-oss" in i for i in marked), marked)
+        for m in s["models"]:
+            if "gpt-oss" in m["id"]:
+                self.assertEqual(m["own_engine"], m["fits"] and not m["there"], m["id"])
+
+    def test_a_gpu_left_out_is_listed_but_not_planned_on(self) -> None:
+        # (the app's manual choice of GPUs: up and state get --skip-gpu for each card not ticked)
+        code, s, err = state("--rig", RIG, "--skip-gpu", "rtx 2080 super 8gb")
+        self.assertEqual(code, 0)
+        self.assertEqual([(g["name"], g["used"]) for g in s["gpus"]],
+                         [("RTX 2080 Ti 11GB", True), ("RTX 2080 SUPER 8GB", False)])
+        for m in s["models"]:
+            self.assertEqual({st["gpu"] for st in m["stages"]} - {"RTX 2080 Ti 11GB"}, set(), m["id"])
+        self.assertIn("left out by choice: RTX 2080 SUPER 8GB", s["notes"])
+        code, s, _ = state("--rig", RIG)
+        self.assertTrue(all(g["used"] for g in s["gpus"]))
+
+    def test_plan_leaves_the_gpu_out_too(self) -> None:
+        # (up, plan, args, run and recommend get the cards from the same place)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["plan", os.path.join(EXAMPLES, "qwen3-32b-q4_k_m.json"), "--rig", RIG,
+                             "--skip-gpu", "RTX 2080 Ti 11GB"])
+        self.assertEqual(code, 0)
+        self.assertIn("RTX 2080 SUPER 8GB", out.getvalue())
+        self.assertNotIn("RTX 2080 Ti", out.getvalue())
+        self.assertIn("left out by choice: RTX 2080 Ti 11GB", err.getvalue())
+
+    def test_a_gpu_name_that_is_gone_is_only_noted(self) -> None:
+        code, s, _ = state("--rig", RIG, "--skip-gpu", "GPU5 RTX 3090")
+        self.assertEqual(code, 0)
+        self.assertTrue(all(g["used"] for g in s["gpus"]))
+        self.assertTrue(any("GPU5 RTX 3090" in n for n in s["notes"]))
 
     def test_downloaded_model_is_marked(self) -> None:
         with mock.patch.object(cli, "find_local", side_effect=lambda e, base=None:

@@ -14,8 +14,15 @@ and runs the recipe's own ``setup.py``, which adds its three node packs (ComfyUI
 ComfyUI-H3-X2-Stream, GPL-3.0) at the commits it pins. Spark-H3 has builds for RTX 30 (SM86), RTX 40
 (SM89) and RTX 50 (SM120) cards on Windows only, and CUDA 13.0 needs an R580 driver or newer.
 
-``command`` starts that ComfyUI on one card; ``make_video`` sends the recipe's graph without the
-first-frame picture (MiniMax H3 makes a clip from words alone as well) and returns the MP4.
+RTX 20 cards (SM75) have no Spark-H3 build. They run the same graph without the Spark node, on
+PyTorch's own attention: ``setup`` then adds the other two node packs itself, at the recipe's commits.
+On an RTX 2080 SUPER 8 GB (E5, 2026-12-01, driver 621) a 2 s clip took 57 s to sample and a 5 s clip
+213 s; with the first load of the weights each took about 330 s. The card peaked at 7.6 GiB.
+
+``command`` starts that ComfyUI on one card; ``make_video`` sends the recipe's graph and returns the MP4.
+The recipe makes a clip from a first-frame picture (image to video); with the user's picture the clip
+starts from it and keeps its character and style, without one the picture is taken out of the graph
+(MiniMax H3 makes a clip from words alone as well).
 """
 
 from __future__ import annotations
@@ -55,6 +62,16 @@ INSTALL_GIB = 13.0  # while installing: uv's download cache (4.5 GiB) too, remov
 
 # Spark-H3's builds, by the card's compute capability
 ARCH = {(8, 6): "sm86", (8, 9): "sm89", (12, 0): "sm120"}
+# Cards without a Spark-H3 build that run the graph without it (dense attention, PyTorch's own)
+DENSE = {(7, 5): "sm75"}
+DENSE_GRAPH = "sm86"  # whose graph a dense card uses, its Spark node taken out (``dense``)
+# The recipe's node packs other than Spark-H3, at the commits its setup.py pins (for a dense card,
+# which does not run that setup: it installs Spark-H3 for every card)
+NODE_PACKS = (
+    ("ComfyUI-H3-X2-Stream", "sepiablue-ai/ComfyUI-H3-X2-Stream", "e05e79ab3242abaafddd673e88e19c1824cd863c"),
+    ("ComfyUI-piFlow", "Lakonik/ComfyUI-piFlow", "e0ca46f7a7dcd080d8ab1d759719e8bc046617f0"),
+)
+SPARK_NODE = "MiniMaxH3SparkAttention"
 CUDA13_MIN_DRIVER = (580, 0)  # CUDA 13.0 runs on R580 drivers and newer
 
 # Where ComfyUI looks for each part of the model (``files`` of the model entry in imagegen.VIDEO_MODELS)
@@ -93,8 +110,35 @@ class Install:
         return os.path.join(self.comfy, "extra_model_paths.yaml")
 
     def workflow(self) -> str:
-        return os.path.join(self.recipe, "workflows", self.arch, "api",
-                            f"piH3_2step_dynamic_x2_5s_{self.arch}.api.json")
+        arch = DENSE_GRAPH if self.arch in DENSE.values() else self.arch
+        return os.path.join(self.recipe, "workflows", arch, "api", f"piH3_2step_dynamic_x2_5s_{arch}.api.json")
+
+    def template(self) -> dict:
+        """The graph for this card: the recipe's, without the Spark node on a dense card."""
+        with open(self.workflow(), encoding="utf-8") as f:
+            g = json.load(f)
+        return dense(g) if self.arch in DENSE.values() else g
+
+
+def dense(template: dict) -> dict:
+    """The graph with Spark-H3's attention node taken out: what used its model uses the model it was given."""
+    g = json.loads(json.dumps(template))
+    spark = {k: n for k, n in g.items() if str(n.get("class_type", "")).startswith(SPARK_NODE)}
+    for k in spark:
+        del g[k]
+    for n in g.values():
+        inputs = n.get("inputs") or {}
+        for name, v in list(inputs.items()):
+            seen = set()
+            while isinstance(v, list) and v and str(v[0]) in spark:
+                if str(v[0]) in seen:
+                    raise ValueError("the Spark nodes feed each other")
+                seen.add(str(v[0]))
+                v = (spark[str(v[0])].get("inputs") or {}).get("model")
+                if v is None:
+                    raise ValueError("a Spark node without a model input")
+            inputs[name] = v
+    return g
 
 
 # ---------------------------------------------------------------- can this card run it
@@ -128,7 +172,8 @@ def _bare(name: str) -> str:
 
 def check(card_name: str, platform: str, driver: tuple[int, ...] | None,
           cards: list[tuple[str, tuple[int, int] | None]]) -> str:
-    """The Spark-H3 build for this card ("sm89"), or LookupError saying why it cannot run here."""
+    """The card's generation as the install knows it: a Spark-H3 build ("sm89") or a dense card
+    ("sm75"); LookupError saying why it cannot run here."""
     if platform != "win32":
         raise LookupError("MiniMax H3 runs on Windows only (Spark-H3 publishes Windows builds)")
     if driver is None:
@@ -141,10 +186,12 @@ def check(card_name: str, platform: str, driver: tuple[int, ...] | None,
     if not caps:
         raise LookupError(f"nvidia-smi does not list the card {card_name!r}")
     cap = caps.pop()
+    if cap in DENSE:
+        return DENSE[cap]
     if cap not in ARCH:
         shown = f"SM{cap[0]}{cap[1]}" if cap else "an unknown generation"
-        raise LookupError(f"MiniMax H3 runs on RTX 30, 40 and 50 cards (Spark-H3 builds for SM86, SM89 and "
-                          f"SM120); {card_name} is {shown}")
+        raise LookupError(f"MiniMax H3 runs on RTX 20, 30, 40 and 50 cards (SM75 without Spark-H3; Spark-H3 builds "
+                          f"for SM86, SM89 and SM120); {card_name} is {shown}")
     return ARCH[cap]
 
 
@@ -187,6 +234,20 @@ def model_paths(files: dict[str, str]) -> str:
         lines.append(f"  {kind}: |")
         lines += [f"    {d}" for d in dirs]
     return "\n".join(lines) + "\n"
+
+
+SHARED_WORKFLOW = "gpuensemble-h3-workflow.json"
+
+
+def share_workflow(inst: Install) -> str:
+    """The recipe's graph for this PC's card, copied into ComfyUI's input folder, where ComfyUI itself
+    serves it (``/view?type=input``): a main PC whose video member runs on this PC (``serving``) reads
+    the graph from there, as it has no ComfyUI of its own, or one for another card."""
+    dest = os.path.join(inst.comfy, "input", SHARED_WORKFLOW)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest, "w", encoding="utf-8") as f:
+        json.dump(inst.template(), f, indent=1)
+    return dest
 
 
 def place_adapter(inst: Install, source: str) -> str:
@@ -289,13 +350,24 @@ def setup(files: dict[str, str], card_name: str, folder: str | None = None,
     with open(inst.paths, "w", encoding="utf-8") as f:
         f.write(model_paths(files))
     place_adapter(inst, files["adapter"])
-    # the recipe's own setup: its three node packs at the commits it pins, and Spark-H3 for this card
-    out = step([inst.python, "-X", "utf8", os.path.join(inst.recipe, "setup.py"), inst.comfy, inst.python,
-                "--install-dependencies", "--arch", arch], f"node packs (Spark-H3 {arch.upper()})")
-    found = re.search(r"\{\s*\"status\".*\}", out.stdout or "", re.DOTALL)
-    report = json.loads(found.group(0)) if found else {}
-    if report.get("status") != "installed" or not (report.get("routes_ready") or {}).get("dynamic"):
-        raise OSError("the node packs are in but the check did not pass:\n" + (out.stdout or "")[-2000:])
+    if arch in DENSE.values():
+        # no Spark-H3 for this card, and the recipe's setup installs it for every card: the other two packs
+        for name, repo, sha in NODE_PACKS:
+            pack = os.path.join(inst.comfy, "custom_nodes", name)
+            _unpack_repo(_fetch_zip(f"https://codeload.github.com/{repo}/zip/{sha}",
+                                    os.path.join(downloads, f"{name}.zip"), opener), pack)
+            reqs = os.path.join(pack, "requirements.txt")
+            if name == "ComfyUI-H3-X2-Stream" and os.path.exists(reqs):  # as the recipe's setup does
+                step([uv, "pip", "install", "--python", inst.python, "--no-deps", "-r", reqs], f"{name}'s packages")
+        log(f"MiniMax H3: {arch.upper()} has no Spark-H3 build; the graph runs without it (slower)")
+    else:
+        # the recipe's own setup: its three node packs at the commits it pins, and Spark-H3 for this card
+        out = step([inst.python, "-X", "utf8", os.path.join(inst.recipe, "setup.py"), inst.comfy, inst.python,
+                    "--install-dependencies", "--arch", arch], f"node packs (Spark-H3 {arch.upper()})")
+        found = re.search(r"\{\s*\"status\".*\}", out.stdout or "", re.DOTALL)
+        report = json.loads(found.group(0)) if found else {}
+        if report.get("status") != "installed" or not (report.get("routes_ready") or {}).get("dynamic"):
+            raise OSError("the node packs are in but the check did not pass:\n" + (out.stdout or "")[-2000:])
     with open(os.path.join(folder, "installed.json"), "w", encoding="utf-8") as f:
         json.dump({"arch": arch, "comfyui": COMFYUI[2], "recipe": RECIPE[1], "uv": UV[0]}, f, indent=2)
     for done in (downloads, env["UV_CACHE_DIR"]):
@@ -329,10 +401,36 @@ def _read(url: str, timeout: float = 120.0) -> bytes:
         return r.read()
 
 
+# How the recipe's own prompt ties the clip to its first-frame picture (MiniMax H3's multimodal prompt).
+FIRST_FRAME_PROMPT = ("For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is "
+                      "fully referenced.\n\nintegrated_multimodal_description: [Shot 1] Begin with the exact "
+                      "character, outfit, colours, art style and background shown in <Picture 1>, and keep them "
+                      "the same throughout. ")
+
+
 def graph(template: dict, prompt: str, width: int, height: int, frames: int, seed: int, prefix: str,
-          adapter: str) -> dict:
-    """The recipe's graph for one clip from a description: its first-frame picture taken out."""
+          adapter: str, first_frame: str | None = None) -> dict:
+    """The recipe's graph for one clip: from a description, its first-frame picture taken out; with
+    ``first_frame`` (a picture in ComfyUI's input folder, ``upload_picture``), starting from that picture."""
     g = json.loads(json.dumps(template))
+    if first_frame:
+        for n in g.values():
+            kind, inputs = n.get("class_type"), n.setdefault("inputs", {})
+            if kind == "LoadImage":
+                inputs["image"] = first_frame
+            elif kind == "ImageScale":
+                inputs.update(width=width, height=height, crop="center")
+            elif kind == "MiniMaxH3ImageToVideo":
+                if "first_frame" not in inputs:
+                    raise ValueError("the recipe's graph has no first-frame picture")
+                inputs.update(prompt=FIRST_FRAME_PROMPT + prompt, width=width, height=height, length=frames)
+            elif kind == "RandomNoise":
+                inputs["noise_seed"] = seed
+            elif kind == "Load LakonLab Adapter":
+                inputs["adapter_name"] = adapter
+            elif kind == "H3X2StreamSave":
+                inputs["filename_prefix"] = prefix
+        return g
     drop = {k for k, n in g.items() if n.get("class_type") in ("LoadImage", "ImageScale")}
     for k in drop:
         del g[k]
@@ -352,6 +450,38 @@ def graph(template: dict, prompt: str, width: int, height: int, frames: int, see
             if isinstance(v, list) and v and str(v[0]) in drop:
                 raise ValueError("the recipe's graph uses the first-frame picture elsewhere")
     return g
+
+
+def _multipart(fields: dict[str, str], name: str, filename: str, data: bytes, mime: str) -> tuple[bytes, str]:
+    boundary = uuid.uuid4().hex
+    parts = []
+    for k, v in fields.items():
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
+    parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n"
+                 f"Content-Type: {mime}\r\n\r\n".encode() + data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _upload(url: str, body: bytes, content_type: str, timeout: float = 60.0) -> dict:
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": content_type}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8") or "null")
+    except urllib.error.HTTPError as e:
+        raise OSError(f"ComfyUI: {e.code} {e.read().decode('utf-8', 'replace')[:500]}") from e
+
+
+def upload_picture(base: str, data: bytes, ext: str = "png", send: Callable = _upload) -> str:
+    """The user's picture into ComfyUI's input folder (``/upload/image``), as the name LoadImage takes. It
+    goes over the same address as the graph, so it reaches a ComfyUI on another PC as well."""
+    mime = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}.get(ext, "image/png")
+    body, content_type = _multipart({"type": "input", "subfolder": "GPUEnsemble", "overwrite": "true"}, "image",
+                                    f"first-{uuid.uuid4().hex[:12]}.{ext}", data, mime)
+    out = send(f"{base}/upload/image", body, content_type) or {}
+    if not out.get("name"):
+        raise OSError("ComfyUI did not keep the picture")
+    return f"{out['subfolder']}/{out['name']}" if out.get("subfolder") else str(out["name"])
 
 
 def _queue(base: str, prompt: dict, what: str, progress: Callable[[str], None], timeout: float,
@@ -391,21 +521,33 @@ def prepare_x2(base: str, progress: Callable[[str], None], fetch: Callable = _js
 def make_video(port: int, prompt: str, model: dict, shape: str = "landscape", seconds: float | None = None,
                progress: Callable[[str], None] = lambda s: None, timeout: float = 3600.0,
                fetch: Callable = _json, read: Callable = _read, sleep: Callable[[float], None] = time.sleep,
-               inst: Install | None = None):
-    """One clip with sound from the ComfyUI on ``port``; an imagegen.Video (MP4)."""
+               inst: Install | None = None, longest: float | None = None,
+               picture: tuple[bytes, str] | None = None, send: Callable = _upload):
+    """One clip with sound from the ComfyUI on ``port``; an imagegen.Video (MP4). ``picture`` (its bytes and
+    file type) is the clip's first frame."""
     from .imagegen import Video, video_frames, video_shape
 
-    inst = inst or installed()
-    if inst is None:
-        raise OSError("the ComfyUI for MiniMax H3 is not installed")
     base = f"http://127.0.0.1:{port}"
+    # The graph for the card ComfyUI runs on, as that ComfyUI shares it (share_workflow): the member may
+    # run on another PC (2026-12-02: E5 in charge, the RTX 4090 PC films). A ComfyUI started by an older
+    # version shares none; then this PC's own install, which is that ComfyUI's when the member is here.
+    try:
+        template = json.loads(read(f"{base}/view?" + urllib.parse.urlencode(
+            {"filename": SHARED_WORKFLOW, "type": "input"})))
+        if not isinstance(template, dict):
+            raise ValueError("not a graph")
+    except (OSError, ValueError):
+        inst = inst or installed()
+        if inst is None:
+            raise OSError("the ComfyUI for MiniMax H3 shares no graph and none is installed here")
+        template = inst.template()
+    inst = inst or installed()
     prepare_x2(base, progress, fetch, sleep)
-    with open(inst.workflow(), encoding="utf-8") as f:
-        template = json.load(f)
     width, height = video_shape(model, shape)
-    frames = video_frames(model, seconds)
+    frames = video_frames(model, seconds, longest)
     prefix = f"GPUEnsemble/{uuid.uuid4().hex[:12]}"
-    g = graph(template, prompt, width, height, frames, random.randrange(2**31), prefix, ADAPTER)
+    first = upload_picture(base, picture[0], picture[1], send) if picture else None
+    g = graph(template, prompt, width, height, frames, random.randrange(2**31), prefix, ADAPTER, first)
     h, took = _queue(base, g, "video", progress, timeout, fetch, sleep)
     for out in (h.get("outputs") or {}).values():
         for item in out.get("images") or []:
@@ -415,8 +557,10 @@ def make_video(port: int, prompt: str, model: dict, shape: str = "landscape", se
                                         "type": item.get("type", "output")})
             data = read(f"{base}/view?{q}")
             meta = item.get("metadata") or {}
-            with contextlib.suppress(OSError):  # the gateway keeps its own copy
-                os.remove(os.path.join(inst.comfy, "output", item.get("subfolder", ""), item["filename"]))
+            if inst is not None:
+                with contextlib.suppress(OSError):  # the gateway keeps its own copy (a ComfyUI on another
+                    # PC keeps its file: it has no call to remove one)
+                    os.remove(os.path.join(inst.comfy, "output", item.get("subfolder", ""), item["filename"]))
             return Video(data, "mp4", "video/mp4", took, int(meta.get("width") or width * 2),
                          int(meta.get("height") or height * 2), int(meta.get("frame_count") or frames),
                          int(round(meta.get("fps") or model.get("fps") or 24)))

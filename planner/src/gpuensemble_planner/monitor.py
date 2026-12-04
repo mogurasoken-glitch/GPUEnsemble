@@ -178,7 +178,8 @@ def run_info_own(placement, devices: list[Device], model: str, host: str, port: 
             "here": d is None or not d.is_remote,
             "index": _gpu_index(d) if d is not None and not d.is_remote else None,
             "rpc": d.rpc if d is not None and d.is_remote else None,
-            "llama_device": None,
+            # another PC's card is found among that PC's readings by its number there (as for llama.cpp)
+            "llama_device": d.llama_device if d is not None and d.is_remote else None,
             "first": share.layers[0] if share.layers else None,
             "last": share.layers[-1] if share.layers else None,
             "count": len(share.layers),

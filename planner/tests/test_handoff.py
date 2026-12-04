@@ -266,6 +266,29 @@ class FrontTest(unittest.TestCase):
             self.assertEqual(json.loads(r.read()), {"status": "ok", "backend": f"127.0.0.1:{self.llama.port}",
                                                     "handoff": True, "trigger_tokens": 1536})
 
+    def test_a_chat_page_of_its_own_for_a_server_without_one(self):
+        # gpue-server has no chat page: the proxy answers GET / itself, with or without the handoff
+        from gpuensemble_planner import enginepage
+        for h in (self.front.handoff, None):
+            front = Front(("127.0.0.1", 0), ("127.0.0.1", self.llama.port), h, page=enginepage.PAGE).start()
+            self.addCleanup(front.close)
+            url = f"http://127.0.0.1:{front.server_address[1]}"
+            for path in ("/", "/index.html", "/?x=1"):
+                with urllib.request.urlopen(url + path, timeout=5) as r:
+                    text = r.read().decode()
+                    self.assertEqual(r.headers["Content-Type"], "text/html; charset=utf-8")
+                self.assertIn("<title>GPUEnsemble Chat</title>", text)
+                self.assertIn("/v1/chat/completions", text)
+                self.assertNotIn("/conductor/", text)  # (the concerto page's look, not its team)
+                self.assertNotIn("__STYLE__", text)
+            # everything else still goes to the server behind
+            with urllib.request.urlopen(url + "/props", timeout=5) as r:
+                self.assertEqual(json.loads(r.read())["default_generation_settings"]["n_ctx"], self.llama.n_ctx)
+            req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps({"messages": chat(2)}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(json.loads(r.read())["choices"][0]["message"]["content"], "ok")
+
     def test_a_short_chat_goes_as_it_is(self):
         body = {"messages": chat(2)}
         headers, text = self.post(body)

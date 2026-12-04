@@ -15,7 +15,7 @@ from gpuensemble_planner import worker
 from gpuensemble_planner.cli import format_plan, main
 from gpuensemble_planner.devices import (DEFAULT_NETWORK_BANDWIDTH, GIB, REMOTE_FREE_MARGIN, RPC_GATE_OVERHEAD,
                                          RPC_LAN_OVERHEAD, RPC_LOOPBACK_OVERHEAD, Device, Host, is_loopback,
-                                         load_gpus, load_rig, logits_seconds)
+                                         leave_out, load_gpus, load_rig, logits_seconds)
 from gpuensemble_planner.llamabin import Install
 from gpuensemble_planner.llamacpp import llama_command, rpc_device_names
 from gpuensemble_planner.model import LayerProfile, ModelProfile
@@ -421,6 +421,43 @@ class RpcCommandTest(unittest.TestCase):
         cmd = llama_command(plan, self.model, devs, tool="bench")
         self.assertEqual(sorted(arg(cmd, "-dev").split("/")), ["CUDA0", "RPC1"])
 
+    def test_a_card_left_out_keeps_the_numbers_of_the_others(self) -> None:
+        # The server still offers the card the user left out (--skip-gpu): the one after it stays RPC1.
+        devs = load_gpus([
+            {"name": "ti", "vram_gib": 11, "bandwidth_gbs": 463},
+            {"name": "idle", "vram_gib": 8, "bandwidth_gbs": 463, "rpc": "10.0.0.2:50052"},
+            {"name": "busy", "vram_gib": 8, "bandwidth_gbs": 463, "rpc": "10.0.0.2:50052"},
+            {"name": "far", "vram_gib": 8, "bandwidth_gbs": 463, "rpc": "10.0.0.3:50052"},
+        ])
+        kept, out, _ = leave_out(devs, ["idle"])
+        self.assertEqual([d.name for d in out], ["idle"])
+        model = dense(60, 0.4)
+        plan = make_plan(model, kept, HOST, context=2048)
+        self.assertIn("busy", {s.device for s in plan.stages if s.n_layers})
+        servers, names = rpc_device_names(plan, kept)
+        self.assertEqual(names["busy"], "RPC1")
+        if "far" in names:
+            self.assertEqual(names["far"], "RPC2")
+        self.assertNotIn("RPC0", arg(llama_command(plan, model, kept), "-dev").split("/"))
+
+    def test_a_pc_with_a_card_left_out_does_not_run_models_itself(self) -> None:
+        devs = load_gpus([
+            {"name": "a", "vram_gib": 8, "bandwidth_gbs": 463, "rpc": "10.0.0.2:50052", "serve": True},
+            {"name": "b", "vram_gib": 8, "bandwidth_gbs": 463, "rpc": "10.0.0.2:50052", "serve": True},
+            {"name": "c", "vram_gib": 24, "bandwidth_gbs": 900, "rpc": "10.0.0.3:50052", "serve": True},
+        ])
+        kept, _, notes = leave_out(devs, ["A"])
+        self.assertEqual([(d.name, d.rpc_serve) for d in kept], [("b", False), ("c", True)])
+        self.assertTrue(devs[1].rpc_serve)  # (the list given is not changed)
+        self.assertEqual(notes, ["left out by choice: a"])
+
+    def test_a_card_of_this_pc_is_left_out_by_its_llama_name_too(self) -> None:
+        devs = [Device("GPU0 RTX 2080 SUPER", int(8 * GIB), 362e9, llama_device="CUDA0"),
+                Device("GPU1 RTX 2080 SUPER", int(8 * GIB), 362e9, llama_device="CUDA1")]
+        kept, out, _ = leave_out(devs, ["cuda1"])
+        self.assertEqual([d.name for d in kept], ["GPU0 RTX 2080 SUPER"])
+        self.assertEqual(leave_out(devs, None)[0], devs)
+
     def test_local_plan_has_no_rpc(self) -> None:
         devs = [Device("ti", int(11 * GIB), 463e9, llama_device="CUDA0"),
                 Device("super", int(8 * GIB), 362e9, llama_device="CUDA1")]
@@ -483,6 +520,10 @@ class WorkerTest(unittest.TestCase):
         # A server on this PC itself serves this PC's own cards: the same room.
         here = load_gpus([dict(e, rpc="127.0.0.1:50052") for e in entries])
         self.assertEqual([d.usable_bytes for d in here], [d.usable_bytes for d in detected()])
+        # Started on that PC itself, a model is planned there with the room that PC leaves.
+        from gpuensemble_planner.plan import other_pc_cards
+        there = other_pc_cards(back, "192.168.10.2:50052")
+        self.assertEqual([d.usable_bytes for d in there], [d.usable_bytes for d in detected()])
 
     def test_room_now_against_room_at_the_start(self) -> None:
         def cards(*gib):

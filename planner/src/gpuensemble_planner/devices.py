@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 GIB = 1024**3
@@ -41,6 +41,16 @@ class Device:
     rpc_serve: bool = False
     # Seconds for a question and its answer to that PC, when measured.
     rpc_rtt: float | None = None
+    # RAM that PC may fill with MoE experts of a model it runs itself, and its CPU threads, as its
+    # worker tells them (None: an older worker, which runs only models that fit on its cards).
+    pc_ram_bytes: int | None = None
+    pc_threads: int | None = None
+    # Catalog ids of the models that PC has downloaded, as its worker tells them (None: not told).
+    pc_models: tuple[str, ...] | None = None
+    # This card's place among the cards that server serves, and how many it serves (``load_gpus``):
+    # llama.cpp names a server's cards by them, also when the user leaves some out (``leave_out``).
+    rpc_slot: int | None = None
+    rpc_cards: int | None = None
 
     @property
     def usable_bytes(self) -> int:
@@ -215,6 +225,11 @@ def remote_device(d: dict, reserve: float, index: int) -> Device:
     dev.rpc_cache = bool(d.get("cache"))
     dev.rpc_fetch = bool(d.get("fetch"))
     dev.rpc_serve = bool(d.get("serve"))
+    if dev.rpc_serve and d.get("pc_ram_gib") is not None:
+        dev.pc_ram_bytes = int(float(d["pc_ram_gib"]) * GIB)
+        dev.pc_threads = int(d["pc_threads"]) if d.get("pc_threads") else None
+    if dev.rpc_serve and isinstance(d.get("pc_models"), list):
+        dev.pc_models = tuple(str(m) for m in d["pc_models"])
     rtt = d.get("rtt_ms")
     dev.rpc_rtt = float(rtt) / 1000 if rtt is not None else None
     return dev
@@ -256,11 +271,48 @@ def load_gpus(entries: list[dict], reserve: float = 1.0) -> list[Device]:
         if key is None:
             devices.append(_rig_device(d, reserve, d.get("llama_device", f"CUDA{index}")))
         else:
-            devices.append(remote_device(d, reserve, index))
+            dev = remote_device(d, reserve, index)
+            dev.rpc_slot = index
+            devices.append(dev)
+    for dev in devices:
+        if dev.rpc is not None:
+            dev.rpc_cards = counts[dev.rpc]
     names = [d.name for d in devices]
     if len(set(names)) != len(names):
         raise ValueError("every GPU in the rig needs its own name")
     return devices
+
+
+def leave_out(devices: list[Device], names: list[str] | None) -> tuple[list[Device], list[Device], list[str]]:
+    """The cards to use when the user leaves out ``names`` (``--skip-gpu``; the app's manual choice).
+
+    A name is a card's name as ``state`` lists it, or for a card of this PC also its llama.cpp
+    name (CUDA1), in any case. Returns the cards kept, the cards left out and notes.
+    Another PC with a card left out no longer runs whole models itself (``rpc_serve``): its worker
+    would start them on all the cards it lends.
+    """
+    wanted = [n.strip() for n in names or [] if n and n.strip()]
+    if not wanted:
+        return list(devices), [], []
+
+    def matches(d: Device, n: str) -> bool:
+        n = n.casefold()
+        return d.name.casefold() == n or (not d.is_remote and (d.llama_device or "").casefold() == n)
+
+    out = [d for d in devices if any(matches(d, n) for n in wanted)]
+    notes = [f"--skip-gpu {n}: no GPU of that name now; going on without it"
+             for n in wanted if not any(matches(d, n) for d in devices)]
+    lent = {d.rpc for d in out if d.is_remote}
+    kept = []
+    for d in devices:
+        if d in out:
+            continue
+        if d.rpc in lent and d.rpc_serve:
+            d = replace(d, rpc_serve=False)
+        kept.append(d)
+    if out:
+        notes.append("left out by choice: " + ", ".join(d.name for d in out))
+    return kept, out, notes
 
 
 def load_rig(path: str) -> tuple[list[Device], Host]:

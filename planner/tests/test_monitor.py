@@ -435,9 +435,14 @@ class OwnEngineTest(unittest.TestCase):
         from gpuensemble_planner.ownengine import engine_placement
         examples = os.path.join(os.path.dirname(__file__), "..", "examples")
         devs, _ = load_rig(os.path.join(examples, "rig-e5-turing.json"))
-        devs.append(Device("RTX 4090 24GB", 24 * GIB, 820e9, reserve_bytes=2 * GIB, rpc="192.0.2.7:50052"))
+        devs.append(Device("RTX 4090 24GB", 24 * GIB, 820e9, reserve_bytes=2 * GIB, rpc="192.0.2.7:50052",
+                           llama_device="CUDA0"))
         model = ModelProfile.from_json_file(os.path.join(examples, "gpt-oss-120b.json"))
         info = monitor.run_info_own(engine_placement(model, devs, 12288), devs, "gpt-oss-120b", "0.0.0.0", 8080)
+        # Home shows the other PC's card with its layers (they were missing: the E5 and the 4090, 2026-12-04)
+        far_card = dict(monitor.parse_gpus(SMI)[0], rpc="192.0.2.7:50052", index=0, pc="other")
+        snap = monitor.snapshot(ready(dict(info)), [far_card], None, monitor.Rates())
+        self.assertEqual(snap["gpus"][0]["layers"], "0-11")
         far, small, large = info["stages"]
         self.assertEqual((far["here"], far["rpc"], far["index"], far["first"], far["last"], far["count"], far["ram_experts"]),
                          (False, "192.0.2.7:50052", None, 0, 11, 12, 0))

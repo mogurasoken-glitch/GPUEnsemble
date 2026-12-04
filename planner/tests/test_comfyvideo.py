@@ -51,10 +51,11 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(comfyvideo.check("GPU0 NVIDIA GeForce RTX 4090", "win32", (610, 88), cards), "sm89")
         self.assertEqual(comfyvideo.check("GPU0 NVIDIA GeForce RTX 4090 (bandwidth guessed)", "win32", (610, 88),
                                           cards), "sm89")
-        with self.assertRaisesRegex(LookupError, "SM75"):
-            comfyvideo.check("GPU1 NVIDIA GeForce RTX 2080 SUPER", "win32", (610, 88), cards)
-        with self.assertRaisesRegex(LookupError, "SM75"):
-            comfyvideo.check("NVIDIA GeForce RTX 2080 SUPER", "win32", (610, 88), cards)
+        # RTX 20: no Spark-H3 build, the graph without it (E5, 2026-12-01)
+        self.assertEqual(comfyvideo.check("GPU1 NVIDIA GeForce RTX 2080 SUPER", "win32", (621, 40), cards), "sm75")
+        self.assertEqual(comfyvideo.check("NVIDIA GeForce RTX 2080 SUPER", "win32", (621, 40), cards), "sm75")
+        with self.assertRaisesRegex(LookupError, "SM61"):
+            comfyvideo.check("GTX 1070", "win32", (621, 40), [("NVIDIA GeForce GTX 1070", (6, 1))])
         with self.assertRaisesRegex(LookupError, "560.94"):  # the E5's driver: no CUDA 13.0
             comfyvideo.check("NVIDIA GeForce RTX 4090", "win32", (560, 94), cards)
         with self.assertRaisesRegex(LookupError, "Windows"):
@@ -114,11 +115,91 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(g["15"]["inputs"]["filename_prefix"], "GPUEnsemble/abc")
         self.assertIn("first_frame", TEMPLATE["6"]["inputs"])  # the template is left as it was
 
+    def test_from_the_users_picture(self):
+        g = comfyvideo.graph(TEMPLATE, "she opens her umbrella and smiles", 544, 960, 124, 7, "GPUEnsemble/abc",
+                             comfyvideo.ADAPTER, first_frame="GPUEnsemble/first-abc.png")
+        self.assertEqual(g["21"]["inputs"]["image"], "GPUEnsemble/first-abc.png")
+        self.assertEqual((g["23"]["inputs"]["width"], g["23"]["inputs"]["height"]), (544, 960))
+        i2v = g["6"]["inputs"]
+        self.assertEqual(i2v["first_frame"], ["23", 0])
+        self.assertTrue(i2v["prompt"].startswith("For the target video, at 0.00 seconds"))
+        self.assertIn("<Picture 1>", i2v["prompt"])
+        self.assertTrue(i2v["prompt"].endswith("she opens her umbrella and smiles"))
+        self.assertEqual((i2v["width"], i2v["height"], i2v["length"]), (544, 960, 124))
+        self.assertEqual(TEMPLATE["21"]["inputs"]["image"], "fl2va_case01_no_text_948x1659.png")
+
+    def test_the_picture_goes_up_first(self):
+        model = next(m for m in imagegen.MEDIA_MODELS if m["id"] == "minimax-h3")
+        uploads, sent = [], []
+
+        def send(url, body, content_type):
+            uploads.append((url, body, content_type))
+            return {"name": "first-1.png", "subfolder": "GPUEnsemble", "type": "input"}
+
+        def fetch(url, body):
+            if url.endswith("/models/vae"):
+                return [comfyvideo.X2_INT8]
+            if url.endswith("/prompt"):
+                sent.append(body["prompt"])
+                return {"prompt_id": "p1"}
+            return {"p1": {"status": {"completed": True, "status_str": "success", "messages": []},
+                           "outputs": {"15": {"images": [{"filename": "x.mp4", "subfolder": "", "type": "output"}]}}}}
+
+        def read(url):
+            if "type=input" in url:
+                return json.dumps(TEMPLATE).encode("utf-8")
+            return b"mp4data"
+        with mock.patch.object(comfyvideo, "installed", return_value=None):
+            clip = comfyvideo.make_video(8100, "she waves", model, "portrait", None, fetch=fetch, read=read,
+                                         sleep=lambda s: None, picture=(b"\x89PNGfake", "png"), send=send)
+        self.assertEqual(clip.data, b"mp4data")
+        [(url, body, content_type)] = uploads
+        self.assertEqual(url, "http://127.0.0.1:8100/upload/image")
+        self.assertTrue(content_type.startswith("multipart/form-data; boundary="))
+        self.assertIn(b"\x89PNGfake", body)
+        self.assertIn(b'name="image"; filename="first-', body)
+        self.assertEqual(sent[0]["21"]["inputs"]["image"], "GPUEnsemble/first-1.png")
+        self.assertEqual((sent[0]["6"]["inputs"]["width"], sent[0]["6"]["inputs"]["height"]), (544, 960))
+
     def test_picture_used_elsewhere(self):
         t = json.loads(json.dumps(TEMPLATE))
         t["99"] = {"class_type": "PreviewImage", "inputs": {"images": ["23", 0]}}
         with self.assertRaises(ValueError):
             comfyvideo.graph(t, "x", 960, 544, 124, 1, "p", "a")
+
+
+# The Spark node as the recipe's graph has it, between the sigma shift and the feed-forward chunking
+SPARK = {
+    "19": {"class_type": "MiniMaxH3SigmaShift", "inputs": {"model": ["2", 0], "shift_video": 12.0}},
+    "20": {"class_type": "MiniMaxH3SparkAttentionSM86", "inputs": {"model": ["19", 0], "mode": "speed"}},
+    "30": {"class_type": "H3X2ChunkFeedForward", "inputs": {"model": ["20", 0], "chunks": 0}},
+    "9": {"class_type": "BasicGuider", "inputs": {"model": ["30", 0], "conditioning": ["6", 0]}},
+}
+
+
+class DenseTest(unittest.TestCase):
+    def test_spark_node_taken_out(self):
+        t = dict(TEMPLATE, **SPARK)
+        g = comfyvideo.dense(t)
+        self.assertNotIn("20", g)
+        self.assertEqual(g["30"]["inputs"]["model"], ["19", 0])
+        self.assertEqual(g["9"]["inputs"]["model"], ["30", 0])
+        self.assertIn("20", t)  # the template is left as it was
+        self.assertEqual(comfyvideo.dense(TEMPLATE), TEMPLATE)
+
+    def test_install_on_a_dense_card(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = comfyvideo.Install(tmp, "sm75")
+            self.assertIn(os.path.join("workflows", "sm86", "api"), inst.workflow())
+            os.makedirs(os.path.dirname(inst.workflow()))
+            with open(inst.workflow(), "w", encoding="utf-8") as f:
+                json.dump(dict(TEMPLATE, **SPARK), f)
+            with open(comfyvideo.share_workflow(inst), encoding="utf-8") as f:
+                shared = json.load(f)
+            self.assertNotIn("20", shared)
+            self.assertEqual(shared["30"]["inputs"]["model"], ["19", 0])
+            spark = comfyvideo.Install(tmp, "sm86")
+            self.assertIn("20", spark.template())  # a Spark card keeps the node
 
 
 class MakeVideoTest(unittest.TestCase):
@@ -132,7 +213,8 @@ class MakeVideoTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_one(self, vae_list):
+    def run_one(self, vae_list, shared=False, inst="here"):
+        inst = self.inst if inst == "here" else inst
         sent = []
 
         def fetch(url, body):
@@ -151,9 +233,17 @@ class MakeVideoTest(unittest.TestCase):
                           "outputs": outputs}}
 
         reads = []
-        clip = comfyvideo.make_video(8100, "a cat", imagegen.find_model("minimax-h3"), "landscape", None,
-                                     fetch=fetch, read=lambda url: reads.append(url) or b"mp4data",
-                                     sleep=lambda s: None, inst=self.inst)
+
+        def read(url):
+            if "type=input" in url:  # a ComfyUI that shares the graph (share_workflow), when asked to
+                if not shared:
+                    raise OSError("404")
+                return json.dumps(TEMPLATE).encode("utf-8")
+            reads.append(url)
+            return b"mp4data"
+        with mock.patch.object(comfyvideo, "installed", return_value=None):
+            clip = comfyvideo.make_video(8100, "a cat", imagegen.find_model("minimax-h3"), "landscape", None,
+                                         fetch=fetch, read=read, sleep=lambda s: None, inst=inst)
         return clip, sent, reads
 
     def test_clip(self):
@@ -163,6 +253,27 @@ class MakeVideoTest(unittest.TestCase):
         self.assertEqual((clip.width, clip.height, clip.frames, clip.fps, clip.seconds), (1920, 1088, 124, 24, 16.0))
         self.assertIn("filename=x_00001_.mp4", reads[0])
         self.assertIn("subfolder=GPUEnsemble", reads[0])
+
+    def test_the_member_on_another_pc(self):
+        # no ComfyUI on this PC (2026-12-02: the E5 in charge, the 4090 PC films): the graph comes from
+        # the ComfyUI that makes the clip
+        clip, sent, reads = self.run_one([comfyvideo.X2_INT8], shared=True, inst=None)
+        self.assertEqual(clip.data, b"mp4data")
+        [node] = [n for n in sent[0].values() if n["class_type"] == "MiniMaxH3ImageToVideo"]
+        self.assertEqual(node["inputs"]["prompt"], "a cat")
+        with self.assertRaisesRegex(OSError, "shares no graph"):
+            self.run_one([comfyvideo.X2_INT8], shared=False, inst=None)
+
+    def test_shared_graph(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = comfyvideo.Install(tmp, "sm89")
+            os.makedirs(os.path.dirname(inst.workflow()))
+            with open(inst.workflow(), "w", encoding="utf-8") as f:
+                json.dump(TEMPLATE, f)
+            dest = comfyvideo.share_workflow(inst)
+            self.assertEqual(dest, os.path.join(inst.comfy, "input", comfyvideo.SHARED_WORKFLOW))
+            with open(dest, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), TEMPLATE)
 
     def test_x2_prepared_first(self):
         clip, sent, _ = self.run_one(["a.safetensors"])
@@ -215,6 +326,47 @@ class SetupTest(unittest.TestCase):
                 json.dump({"arch": "sm89", "comfyui": "old", "recipe": comfyvideo.RECIPE[1], "uv": comfyvideo.UV[0]}, f)
             self.assertIsNone(comfyvideo.installed(tmp))  # another ComfyUI version: made again
 
+    def test_dense_card_without_the_recipe_setup(self):
+        import io
+        import zipfile
+
+        def opener(req, timeout=None):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                z.writestr("top/requirements.txt", "av\n")
+                z.writestr("top/main.py", "")
+            return io.BytesIO(buf.getvalue())
+
+        ran = []
+
+        def run(argv, **kw):
+            ran.append(argv)
+            if argv[:1] == ["nvidia-smi"]:
+                return subprocess.CompletedProcess(argv, 0, "NVIDIA GeForce RTX 2080 SUPER, 7.5\n", "")
+            if len(argv) > 2 and argv[1:3] == ["venv", "--python"]:  # uv makes the venv: its Python appears
+                inst = comfyvideo.Install(tmp, "sm75")
+                os.makedirs(os.path.dirname(inst.python), exist_ok=True)
+                open(inst.python, "w").close()
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = os.path.join(tmp, "a.safetensors")
+            with open(adapter, "wb") as f:
+                f.write(b"adapter")
+            with mock.patch("gpuensemble_planner.llamabin.nvidia_driver", return_value=(621, 40)), \
+                    mock.patch("gpuensemble_planner.llamabin._extract"), \
+                    mock.patch.object(comfyvideo.hub, "download", return_value="uv.zip"), \
+                    mock.patch.object(comfyvideo.shutil, "disk_usage", return_value=mock.Mock(free=100 * 1024**3)):
+                inst = comfyvideo.setup({"adapter": adapter}, "GPU1 NVIDIA GeForce RTX 2080 SUPER", tmp,
+                                        opener=opener, run=run, platform="win32", log=lambda s: None)
+            self.assertEqual(inst.arch, "sm75")
+            self.assertFalse(any("setup.py" in str(a) for argv in ran for a in argv))  # Spark-H3 for every card
+            for name, _, _ in comfyvideo.NODE_PACKS:
+                self.assertTrue(os.path.exists(os.path.join(inst.comfy, "custom_nodes", name, "main.py")))
+            self.assertTrue(any("--no-deps" in argv and any("ComfyUI-H3-X2-Stream" in a for a in argv) for argv in ran))
+            with open(os.path.join(tmp, "installed.json"), encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["arch"], "sm75")
+
     def test_command(self):
         inst = comfyvideo.Install(os.path.join("h", "comfyui-h3"), "sm89")
         argv = comfyvideo.command(inst, 8100, 1)
@@ -252,7 +404,7 @@ class CommandsTest(unittest.TestCase):
             "conductor": {"model": "qwen3.8-27b", "gpu": "CUDA0"},
             "agents": [{"name": "video", "role": "video", "model": "minimax-h3", "gpu": card.llama_device}]},
             base_port=9000)
-        return mock.Mock(device=card, member=team.agents[0])
+        return mock.Mock(device=card, member=team.agents[0], remote=False)
 
     def test_refused_before_any_download(self):
         from gpuensemble_planner import cli

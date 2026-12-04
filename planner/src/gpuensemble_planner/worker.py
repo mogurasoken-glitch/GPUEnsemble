@@ -32,7 +32,8 @@ import functools
 
 from . import firewall, fnv, homelan, hub, serving, tailscale
 from .childproc import spawn
-from .devices import GIB, Device, check_endpoint, is_loopback
+from .devices import (GIB, Device, available_ram_bytes, check_endpoint, is_loopback, physical_ram_bytes,
+                      ram_for_weights, ram_for_weights_now)
 from .discovery import (Approvals, Responder, discovery_port, load_approved, load_denied, local_ipv4, save_approved,
                         save_denied)
 from .fetch import FetchServer
@@ -95,15 +96,43 @@ def pick_devices(detected: list[Device], wanted: list[str] | None) -> list[Devic
     return [by_name[w] for w in wanted]
 
 
+# Downloaded models a worker tells main PCs about: a query's answer is one UDP packet (discovery.MAX_PACKET).
+MAX_TOLD_MODELS = 60
+
+
+def downloaded_models(catalog: str | None = None, find: Callable = hub.find_local) -> list[str]:
+    """Catalog ids of the models downloaded completely on this PC (``serving`` runs them without a download)."""
+    from .recommend import load_catalog
+    try:
+        entries = load_catalog(catalog)
+    except (OSError, ValueError):
+        return []
+    found = []
+    for e in entries:
+        try:
+            if find(e) is not None:
+                found.append(e["id"])
+        except (OSError, ValueError, KeyError):
+            continue
+    return found
+
+
 def rig_entries(devices: list[Device], endpoint: str, gate: bool = False, cache: bool = False,
-                fetch: bool = False, serve: bool = False) -> list[dict]:
+                fetch: bool = False, serve: bool = False, pc_ram_bytes: int | None = None,
+                pc_threads: int | None = None, pc_models: list[str] | None = None) -> list[dict]:
     """The cards as the main PC's rig file lists them, in the server's ``-d`` order.
 
     ``gate`` tells the planner that the connection passes the gate, which adds
     to the time per token (``devices.RPC_GATE_OVERHEAD``); ``cache`` that the
     server keeps the weights it receives, so only the first load sends them;
     ``fetch`` that this PC downloads its share of them itself when asked;
-    ``serve`` that it runs a whole model itself when asked (``serving``).
+    ``serve`` that it runs a whole model itself when asked (``serving``); with it,
+    ``pc_ram_bytes`` and ``pc_threads`` tell how much RAM this PC may fill with the
+    MoE experts of such a model, and its CPU threads (a laptop with a 4 GB card and
+    64 GB of RAM runs a 20B MoE that way, decided 2026-12-02), and ``pc_models`` the
+    catalog ids of the models already downloaded here, so that a main PC's team picks
+    them before ones this PC would download (decided 2026-12-02). The list goes in the
+    first entry only (the answer to a query is one UDP packet), at most ``MAX_TOLD_MODELS``.
     """
     where = endpoint.rsplit(":", 1)[0]
     entries = []
@@ -124,6 +153,12 @@ def rig_entries(devices: list[Device], endpoint: str, gate: bool = False, cache:
             entry["fetch"] = True
         if serve:
             entry["serve"] = True
+            if pc_ram_bytes is not None:
+                entry["pc_ram_gib"] = round(pc_ram_bytes / GIB, 2)
+                if pc_threads:
+                    entry["pc_threads"] = int(pc_threads)
+            if pc_models is not None and not entries:
+                entry["pc_models"] = list(pc_models)[:MAX_TOLD_MODELS]
         entries.append(entry)
     return entries
 
@@ -414,8 +449,16 @@ def start(host: str, port: int, wanted: list[str] | None, cache: bool,
 
     def entries_of(cards: list[Device]) -> list[dict]:
         # One description of this worker, for the entries printed at the start and for every main PC that asks.
-        return rig_entries(cards, endpoint, gate=nets is not None, cache=cache, fetch=fetch, serve=serve)
+        # The RAM told is what other programs leave free now, as `serving.launch` reckons it when the main PC
+        # asks for a model: told the share of the whole RAM, a main PC gave the laptop (64 GB) a code member
+        # of 45.2 GiB, which it then refused with 45.5 GiB of cards and RAM free (2026-12-04).
+        ram = ram_for_weights_now(pc_ram, available_ram_bytes()) if pc_ram is not None else None
+        return rig_entries(cards, endpoint, gate=nets is not None, cache=cache, fetch=fetch, serve=serve,
+                           pc_ram_bytes=ram, pc_threads=os.cpu_count(),
+                           pc_models=downloaded_models() if serve else None)
 
+    total = physical_ram_bytes() if serve else None
+    pc_ram = ram_for_weights(total) if total else None
     entries = entries_of(devices)
     if lan:
         log(f"main PCs on the LAN find these GPUs with `{os.environ.get('GPUENSEMBLE_PROG') or 'gpuensemble'} "

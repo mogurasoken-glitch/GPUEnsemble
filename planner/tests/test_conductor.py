@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 import socket
@@ -339,6 +340,27 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def free_ports_from(span: int = 12) -> int:
+    """A gateway port whose members' ports (port + 1 .. port + span) can be bound too. Windows keeps ranges
+    of ports for itself (Hyper-V, WinNAT): on the 4090 PC's Local CI (2026-12-04) port + 10 was one of them
+    and binding it failed with WinError 10013."""
+    for _ in range(50):
+        base = free_port()
+        socks = []
+        try:
+            for p in range(base, base + span + 1):
+                s = socket.socket()
+                socks.append(s)
+                s.bind(("127.0.0.1", p))
+            return base
+        except OSError:
+            continue
+        finally:
+            for s in socks:
+                s.close()
+    raise OSError("no run of free ports")
+
+
 class GatewayTest(unittest.TestCase):
     def setUp(self):
         self.ready = [True]
@@ -596,7 +618,7 @@ class UpConductorTest(unittest.TestCase):
         for fake in (boss, far):
             fake.server.RequestHandlerClass.do_GET = Health.do_GET
 
-        gport = free_port()
+        gport = free_ports_from()
         cport, aport = gport + 10, gport + 11
         with tempfile_team({"conductor": {"model": "qwen3.5-9b", "gpu": "CUDA0"},
                             "agents": [{"name": "far", "role": "general", "model": "qwen3.8-27b",
@@ -679,6 +701,123 @@ class UpConductorTest(unittest.TestCase):
         self.assertEqual(asked[0][:4], ("127.0.0.1", 50053, "qwen3.8-27b", 8192))  # the worker's request port
         th.join(timeout=10)  # the session ended, so the team stops
         self.assertEqual(result.get("code"), 1)
+
+
+class UpConductorRefusedMemberTest(unittest.TestCase):
+    """An agent whose PC refuses to start it (the laptop on 2026-12-04: "Qwen3-Coder-Next does not fit")
+    no longer stops the team: the others answer, and the run file leaves it out."""
+
+    def test_team_goes_on_without_a_refused_agent(self):
+        import argparse
+        from unittest import mock
+        from gpuensemble_planner import cli, monitor
+        from gpuensemble_planner.llamacpp import LineLog
+
+        boss = FakeLlamaServer(lambda body: [{"tool_calls": [{"index": 0, "id": "t", "function": {
+            "name": "ask_far", "arguments": '{"task": "x", "hand_over": true}'}}]}])
+        far = FakeLlamaServer(lambda body: [{"content": "from the 4090"}])
+
+        class Health(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        for fake in (boss, far):
+            fake.server.RequestHandlerClass.do_GET = Health.do_GET
+
+        gport = free_ports_from()
+        with tempfile_team({"conductor": {"model": "qwen3.5-9b", "gpu": "CUDA0"},
+                            "agents": [{"name": "code", "role": "code", "model": "qwen3-coder-next",
+                                        "gpu": "127.0.0.2:50052"},
+                                       {"name": "far", "role": "general", "model": "qwen3.8-27b",
+                                        "gpu": "127.0.0.1:50052"}]}) as path:
+            stop_all = threading.Event()
+
+            def fake_run(exe, command, model_path, extra, warmup=False, log=None, stop=None):
+                relay = Forward(int(extra[extra.index("--port") + 1]), boss.port)
+                stop.wait()
+                relay.close()
+                return 130
+
+            class FakeSession:
+                port = far.port
+                see = False
+
+                def wait(self, say):
+                    stop_all.wait()
+                    return 0
+
+                def close(self):
+                    stop_all.set()
+
+            def ask(address, port, model, ctx, say, **kw):
+                if model == "qwen3-coder-next":
+                    raise OSError("Qwen3-Coder-Next does not fit: it needs about 45.2 GiB of weights plus KV "
+                                  "cache, and the GPUs and RAM offer 45.5 GiB")
+                return FakeSession()
+
+            class FakeRelay:
+                def __init__(self, listen, target, say):
+                    self.f = Forward(listen[1], target[1])
+
+                def start(self):
+                    pass
+
+                def close(self):
+                    self.f.close()
+
+            local = Device("2080 SUPER", 7 * GIB, 362e9, llama_device="CUDA0")
+            laptop = Device("RTX 3050 Laptop", 3 * GIB, 144e9, llama_device="CUDA0", rpc="127.0.0.2:50052",
+                            rpc_serve=True)
+            remote = Device("RTX 4090", 22 * GIB, 820e9, llama_device="CUDA0", rpc="127.0.0.1:50052", rpc_serve=True)
+            host = Host(ram_bytes=40 * GIB, cpu_bandwidth=36e9, expert_bandwidth=9e9, threads=8)
+            moe = ModelProfile.from_json_file(os.path.join(EXAMPLES, "qwen3-30b-a3b-q4_k_m.json"))
+            said = []
+            shared = io.StringIO()
+            args = argparse.Namespace(mode="conductor", team=path, port=gport, host="127.0.0.1", ctx=8192, kv="auto",
+                                      threads=None, catalog=None, dir=None, yes=True, exe="/fake/llama-server",
+                                      extra=[], rig=None, ram_gib=None, remote=None, no_handoff=True)
+            with mock.patch.object(cli, "_hardware", return_value=([local, laptop, remote], host)), \
+                    mock.patch.object(cli, "_find_entry", return_value={"id": "qwen3.5-9b", "name": "Qwen3.5 9B"}), \
+                    mock.patch.object(cli, "find_local", return_value="/m/q.gguf"), \
+                    mock.patch.object(cli, "_load_model", return_value=moe), \
+                    mock.patch.object(cli, "run", side_effect=fake_run), \
+                    mock.patch.object(cli.serving, "ask", side_effect=ask), \
+                    mock.patch.object(cli.serving, "Relay", FakeRelay), \
+                    mock.patch.object(cli, "LineLog", lambda: LineLog(shared)), \
+                    tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"GPUENSEMBLE_HOME": home}):
+                result = {}
+                th = threading.Thread(target=lambda: result.update(code=cli._up_conductor(args, said.append)),
+                                      daemon=True)
+                th.start()
+                answer = None
+                for _ in range(100):
+                    try:
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{gport}/v1/chat/completions",
+                            data=json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode(),
+                            headers={"Content-Type": "application/json"})
+                        with urllib.request.urlopen(req, timeout=5) as r:
+                            answer = json.loads(r.read())
+                        break
+                    except (OSError, urllib.error.HTTPError):
+                        time.sleep(0.1)
+                running = monitor.read_run()
+                stop_all.set()
+                th.join(timeout=30)
+        boss.close()
+        far.close()
+        self.assertIsNotNone(answer, (said, shared.getvalue()))  # the team answered without the code agent
+        self.assertEqual(answer["x_conductor"]["handed_to"], "far")
+        self.assertEqual([m["name"] for m in running["members"]], ["conductor", "far"])
+        self.assertTrue(running.get("ready"))
+        out = shared.getvalue()
+        self.assertIn("[code@127.0.0.2] error: the other PC did not start it (Qwen3-Coder-Next does not fit", out)
+        self.assertIn("note: code stopped; the team goes on without it (far left)", out)
+        self.assertEqual(result.get("code"), 1)  # far's session ended last: no agent left, the team stops
 
 
 class Forward:
@@ -774,6 +913,25 @@ class PickTeamTest(unittest.TestCase):
         self.assertTrue(conductor.can_conduct({"id": "qwen3.8-27b"}))
         self.assertFalse(conductor.can_conduct({"id": "llama-70b"}))
 
+    def test_the_conductor_on_joined_cards_when_the_4090_makes_videos(self):
+        # 2026-12-03: the E5's two 2080 SUPERs joined conduct, the RTX 4090 makes the videos
+        devices, host = _e5(far=True)
+        devices[0] = Device("RTX 2080 SUPER", 7 * GIB, 362e9, llama_device="CUDA0")
+        video = [{"model": "wan2.2-ti2v-5b", "gpu": "100.64.0.20", "role": "video"}]
+        team, picks = conductor.pick_team(ENTRIES, devices, host, 8192, _profile, _plan, painters=video)
+        self.assertEqual(team.conductor.gpu, "CUDA0+CUDA1")
+        self.assertEqual([(a.role, a.gpu) for a in team.agents], [("video", "100.64.0.20")])
+        self.assertEqual(len(picks[0].seat), 2)
+        # without the video member the 4090 conducts and each 2080 SUPER has an agent, as before
+        team, _ = conductor.pick_team(ENTRIES, devices, host, 8192, _profile, _plan)
+        self.assertEqual(team.conductor.gpu, "100.64.0.20")
+        self.assertEqual([a.gpu for a in team.agents], ["CUDA0", "CUDA1"])
+        # the E5 alone: joining both cards would leave nobody to direct
+        devices, host = _e5()
+        team, _ = conductor.pick_team(ENTRIES, devices, host, 8192, _profile, _plan)
+        self.assertEqual(len(team.agents), 1)
+        self.assertNotIn("+", team.conductor.gpu)
+
     def test_e5_and_the_4090(self):
         devices, host = _e5(far=True)
         team, picks = conductor.pick_team(ENTRIES, devices, host, 8192, _profile, _plan)
@@ -838,6 +996,17 @@ class PickTeamTest(unittest.TestCase):
                                        lambda e: profiles[e["id"]], _plan, min_params_b=0)
         self.assertIn("qwen-tiny-coder-4b", [a.model for a in small.agents])
 
+    def test_an_uncensored_model_is_never_put_in_the_team_by_itself(self):
+        devices, host = _e5(far=True)
+        # ranked first and downloaded, but tagged (or named) uncensored: the user chooses it by hand only
+        tagged = {"id": "qwen-chat-30b", "rank": 0.5, "params_b": 30.5, "tags": ["uncensored"]}
+        named = {"id": "gpt-oss-20b-heretic", "rank": 0.6, "params_b": 21}
+        profiles = dict(_profiles(), **{tagged["id"]: _profiles()["qwen3-30b-a3b"],
+                                        named["id"]: _profiles()["gpt-oss-20b"]})
+        team, _ = conductor.pick_team([tagged, named, *ENTRIES], devices, host, 8192, lambda e: profiles[e["id"]],
+                                      _plan, have=lambda e: e["id"] in (tagged["id"], named["id"]))
+        self.assertFalse({m.model for m in team.members} & {tagged["id"], named["id"]})
+
     def test_a_card_left_over_joins_another(self):
         devices, host = _e5(far=True)
         # nothing of 25B or more fits the SUPER alone: it joins the 2080 Ti, and the two run one model
@@ -861,6 +1030,85 @@ class PickTeamTest(unittest.TestCase):
         # nothing downloaded that fits: the list's choice, a model per card
         team, _ = conductor.pick_team(ENTRIES, devices, host, 8192, _profile, _plan, have=lambda e: False)
         self.assertEqual([a.gpu for a in team.agents], ["CUDA0", "CUDA1"])
+
+    def test_a_laptop_with_much_ram_runs_a_moe_agent_itself(self):
+        # a test laptop (2026-12-02): RTX 3050 Laptop 4 GB, 64 GB RAM, its worker tells the RAM it may use
+        devices, host = _e5(far=True)
+        # the other PC's CPU is planned at this PC's rates: those of detect_host here
+        host = dataclasses.replace(host, expert_bandwidth=23.5e9)
+        laptop = Device("RTX 3050 Laptop", int(3.8 * GIB), 144e9, llama_device="CUDA0", rpc="100.64.0.30:50052",
+                        rpc_serve=True, pc_ram_bytes=int(51.2 * GIB), pc_threads=12)
+        team, picks = conductor.pick_team(ENTRIES, [*devices, laptop], host, 8192, _profile, _plan)
+        [(agent, pick)] = [(a, p) for a, p in zip(team.agents, picks[1:]) if a.gpu == "100.64.0.30"]
+        self.assertGreaterEqual(float(pick.entry["params_b"]), conductor.AGENT_MIN_PARAMS_B)
+        there = pick.plan.on_other_pc
+        self.assertGreater(there.expert_ram_bytes, 0)  # experts in the laptop's RAM
+        self.assertEqual(there.cpu_layers, 0)
+        self.assertGreaterEqual(pick.speed, conductor.AGENT_MIN_SPEED)
+        self.assertEqual(pick.speed, pick.plan.tokens_per_second_on_other_pc)
+
+    def test_the_laptop_is_planned_with_the_room_it_leaves_itself(self):
+        # r3 on 2026-12-03: read from its worker's entry, the laptop's card had 1 GiB more kept free for
+        # an RPC plan (REMOTE_FREE_MARGIN); its own model was then planned with layers on its CPU and the
+        # laptop got no seat, while started there it ran all layers on the card
+        from gpuensemble_planner.devices import load_gpus
+        from gpuensemble_planner.worker import rig_entries
+        devices, host = _e5(far=True)
+        host = dataclasses.replace(host, expert_bandwidth=23.5e9)
+        card = Device("RTX 3050 Laptop", int(3.8 * GIB), 144e9, llama_device="CUDA0")
+        entries = rig_entries([card], "100.64.0.30:50052", serve=True, pc_ram_bytes=int(51.2 * GIB),
+                              pc_threads=12, pc_models=["qwen3-30b-a3b"])
+        [laptop] = load_gpus(entries)
+        self.assertLess(laptop.usable_bytes, card.usable_bytes)  # an RPC plan still keeps the margin
+        team, picks = conductor.pick_team(ENTRIES, [*devices, laptop], host, 8192, _profile, _plan,
+                                          have=lambda e: False)
+        [(agent, pick)] = [(a, p) for a, p in zip(team.agents, picks[1:]) if a.gpu == "100.64.0.30"]
+        self.assertEqual(agent.model, "qwen3-30b-a3b")
+        self.assertEqual(pick.plan.on_other_pc.cpu_layers, 0)
+
+    def test_ram_used_here_does_not_keep_the_laptop_out(self):
+        # r4 on 2026-12-03: the E5's members took its RAM first, and the laptop's own model was then
+        # planned with what was left here, failed, and the laptop got no seat
+        devices, host = _e5(far=True)
+        host = dataclasses.replace(host, expert_bandwidth=23.5e9, ram_bytes=20 * GIB)
+        laptop = Device("RTX 3050 Laptop", int(3.8 * GIB), 144e9, llama_device="CUDA0", rpc="100.64.0.30:50052",
+                        rpc_serve=True, pc_ram_bytes=int(51.2 * GIB), pc_threads=12, pc_models=("qwen3-30b-a3b",))
+        team, picks = conductor.pick_team(ENTRIES, [*devices, laptop], host, 8192, _profile, _plan,
+                                          have=lambda e: False)
+        here = sum(getattr(p.plan, "cpu_bytes", 0) for p in picks[1:] if not p.seat[0].is_remote)
+        self.assertGreater(here, 10 * GIB)  # the E5's members leave too little for the laptop's model here
+        [agent] = [a for a in team.agents if a.gpu == "100.64.0.30"]
+        self.assertEqual(agent.model, "qwen3-30b-a3b")
+
+    def test_a_model_the_other_pc_has_comes_first(self):
+        # r1/r2 on 2026-12-02: the team asked the laptop for gpt-oss-20b (ranked higher, not there) while its
+        # own Qwen3-30B-class model fit; the worker now tells what it has
+        devices, host = _e5(far=True)
+        host = dataclasses.replace(host, expert_bandwidth=23.5e9)
+
+        def laptop(models):
+            return Device("RTX 3050 Laptop", int(3.8 * GIB), 144e9, llama_device="CUDA0", rpc="100.64.0.30:50052",
+                          rpc_serve=True, pc_ram_bytes=int(51.2 * GIB), pc_threads=12, pc_models=models)
+
+        def agent_there(models, have=lambda e: False):
+            team, _ = conductor.pick_team(ENTRIES, [*devices, laptop(models)], host, 8192, _profile, _plan, have=have)
+            return [a.model for a in team.agents if a.gpu == "100.64.0.30"]
+
+        ranked = agent_there(None)  # an older worker: by rank, as before
+        self.assertEqual(ranked, ["qwen3-30b-a3b"])
+        self.assertEqual(agent_there(("gpt-oss-20b",)), ["gpt-oss-20b"])
+        # nothing it has fits: by rank
+        self.assertEqual(agent_there(("llama-70b",)), ranked)
+        # --best (no have): by rank, whatever it has
+        team, _ = conductor.pick_team(ENTRIES, [*devices, laptop(("gpt-oss-20b",))], host, 8192, _profile, _plan)
+        self.assertEqual([a.model for a in team.agents if a.gpu == "100.64.0.30"], ranked)
+
+    def test_a_pc_that_runs_its_member_itself_gets_none_that_does_not_fit_there(self):
+        devices, host = _e5(far=True)
+        tiny = Device("RTX 3050 Laptop", int(3.8 * GIB), 144e9, llama_device="CUDA0", rpc="100.64.0.30:50052",
+                      rpc_serve=True, pc_ram_bytes=1 * GIB, pc_threads=12)
+        team, _ = conductor.pick_team(ENTRIES, [*devices, tiny], host, 8192, _profile, _plan)
+        self.assertNotIn("100.64.0.30", [a.gpu for a in team.agents])
 
     def test_only_bounded_thinkers_think(self):
         devices, host = _e5(far=True)

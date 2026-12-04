@@ -1,6 +1,6 @@
 {
   "_comment": "Models GPUEnsemble chooses from, checked by hand. rank is a rough quality order (1 = best) as of 2026-11; edit it or add entries freely. An entry needs id, name, rank, hf_repo and hf_quant; `profile` is optional: without it, `catalog --update` reads the header of the file on Hugging Face (a few MB) and keeps the profile it builds. `pull` downloads the .gguf whose name has hf_quant as a whole word from the hf_repo repository on Hugging Face (all split parts). The app fetches the newest copy of this file from the repository; it uses it when its `updated` date is later than the installed one.",
-  "updated": "2026-12-01",
+  "updated": "2026-12-04",
   "models": [
     {
       "id": "deepseek-v4-flash",
@@ -585,9 +585,24 @@
       "_source": "size from the Hugging Face file list (2026-11-16); the profile is read from the start of the file by `catalog --update`"
     },
     {
+      "id": "gemma-4-12b-heretic",
+      "name": "Gemma-4-12B Heretic Q4_K_M (igorls)",
+      "rank": 46,
+      "params_b": 12,
+      "active_b": 12,
+      "file_gib": 6.87,
+      "hf_repo": "igorls/gemma-4-12B-it-heretic-GGUF",
+      "hf_quant": "Q4_K_M",
+      "tags": [
+        "uncensored"
+      ],
+      "vision": false,
+      "_source": "Gemma-4-12B changed so that it does not refuse (Heretic). Its page says license \"gemma\" and points to the Gemma terms, while google/gemma-4-12b-it itself is Apache-2.0: GPUEnsemble only lists it, the user downloads it from Hugging Face; the repository has no projector, so it does not read pictures. Tagged uncensored: listed (shown with the app's \"Uncensored\" button) and can be chosen by hand, never recommended or put in a concerto team by itself. Not yet checked on our cards: tool calls (a conductor needs them) and Japanese. Size from the Hugging Face file list (2026-12-04); the profile is read from the start of the file by `catalog --update`"
+    },
+    {
       "id": "ministral-3-14b",
       "name": "Ministral-3-14B Q4_K_M",
-      "rank": 46,
+      "rank": 47,
       "params_b": 13.9,
       "active_b": 13.9,
       "file_gib": 7.67,
@@ -598,7 +613,7 @@
     {
       "id": "phi-4",
       "name": "Phi-4 14B Q4_K_M",
-      "rank": 47,
+      "rank": 48,
       "params_b": 14.7,
       "active_b": 14.7,
       "file_gib": 8.28,
@@ -609,7 +624,7 @@
     {
       "id": "qwen3.5-9b",
       "name": "Qwen3.5-9B Q4_K_M",
-      "rank": 48,
+      "rank": 49,
       "params_b": 9.7,
       "active_b": 9.7,
       "file_gib": 5.29,
@@ -618,9 +633,23 @@
       "_source": "size from the Hugging Face file list (2026-11-16); the profile is read from the start of the file by `catalog --update`"
     },
     {
+      "id": "qwen3.5-9b-uncensored-hauhaucs",
+      "name": "Qwen3.5-9B Uncensored Aggressive Q4_K_M (HauhauCS)",
+      "rank": 50,
+      "params_b": 9.7,
+      "active_b": 9.7,
+      "file_gib": 5.24,
+      "hf_repo": "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive",
+      "hf_quant": "Q4_K_M",
+      "tags": [
+        "uncensored"
+      ],
+      "_source": "Qwen3.5-9B changed so that it does not refuse, Apache-2.0 like the original; thinks before answering unless told not to; the projector (mmproj, 0.86 GiB) lets it read pictures. Tagged uncensored: listed (shown with the app's \"Uncensored\" button) and can be chosen by hand, never recommended or put in a concerto team by itself. Not yet checked on our cards: tool calls (a conductor needs them) and Japanese. Size from the Hugging Face file list (2026-12-04); the profile is read from the start of the file by `catalog --update`"
+    },
+    {
       "id": "granite-4.2-8b",
       "name": "Granite-4.2-8B Q4_K_M",
-      "rank": 49,
+      "rank": 51,
       "params_b": 8.8,
       "active_b": 8.8,
       "file_gib": 5.16,
@@ -631,7 +660,7 @@
     {
       "id": "ministral-3-8b",
       "name": "Ministral-3-8B Q4_K_M",
-      "rank": 50,
+      "rank": 52,
       "params_b": 8.9,
       "active_b": 8.9,
       "file_gib": 4.84,
@@ -642,7 +671,7 @@
     {
       "id": "qwen3-8b",
       "name": "Qwen3-8B Q4_K_M",
-      "rank": 51,
+      "rank": 53,
       "params_b": 8.2,
       "active_b": 8.2,
       "file_gib": 4.68,
@@ -665,7 +694,7 @@
     {
       "id": "gemma-4-e4b",
       "name": "Gemma-4-E4B Q4_0",
-      "rank": 52,
+      "rank": 54,
       "params_b": 8,
       "active_b": 4,
       "file_gib": 4.27,
@@ -674,15 +703,43 @@
       "_source": "size from the Hugging Face file list (2026-11-16); the profile is read from the start of the file by `catalog --update`"
     },
     {
+      "id": "gemma-4-e4b-uncensored-heretic",
+      "name": "Gemma-4-E4B Ultra Uncensored Heretic Q4_K_M (llmfan46)",
+      "rank": 55,
+      "params_b": 8,
+      "active_b": 4,
+      "file_gib": 4.97,
+      "hf_repo": "llmfan46/gemma-4-E4B-it-ultra-uncensored-heretic-GGUF",
+      "hf_quant": "Q4_K_M",
+      "tags": [
+        "uncensored"
+      ],
+      "_source": "Gemma-4-E4B changed so that it does not refuse (Heretic), Apache-2.0 like the original; the projector (gemma-4-E4B-it-mmproj-BF16.gguf, 0.92 GiB) lets it read pictures. Tagged uncensored: listed (shown with the app's \"Uncensored\" button) and can be chosen by hand, never recommended or put in a concerto team by itself. Not yet checked on our cards: tool calls (a conductor needs them) and Japanese. Size from the Hugging Face file list (2026-12-04); the profile is read from the start of the file by `catalog --update`"
+    },
+    {
       "id": "qwen3.5-4b",
       "name": "Qwen3.5-4B Q4_K_M",
-      "rank": 53,
+      "rank": 56,
       "params_b": 4.7,
       "active_b": 4.7,
       "file_gib": 2.55,
       "hf_repo": "unsloth/Qwen3.5-4B-GGUF",
       "hf_quant": "Q4_K_M",
       "_source": "size from the Hugging Face file list (2026-11-16); the profile is read from the start of the file by `catalog --update`"
+    },
+    {
+      "id": "qwen3.5-4b-uncensored-hauhaucs",
+      "name": "Qwen3.5-4B Uncensored Aggressive Q4_K_M (HauhauCS)",
+      "rank": 57,
+      "params_b": 4.7,
+      "active_b": 4.7,
+      "file_gib": 2.52,
+      "hf_repo": "HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive",
+      "hf_quant": "Q4_K_M",
+      "tags": [
+        "uncensored"
+      ],
+      "_source": "Qwen3.5-4B changed so that it does not refuse, Apache-2.0 like the original; the projector (mmproj, 0.63 GiB) lets it read pictures. Tagged uncensored: listed (shown with the app's \"Uncensored\" button) and can be chosen by hand, never recommended or put in a concerto team by itself. Not yet checked on our cards: tool calls (a conductor needs them) and Japanese. Size from the Hugging Face file list (2026-12-04); the profile is read from the start of the file by `catalog --update`"
     }
   ]
 }

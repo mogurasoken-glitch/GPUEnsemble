@@ -436,6 +436,8 @@ outcome run_tokens(engine & e, const std::vector<int32_t> & prompt, chooser & ch
         same++;
     }
     same = std::min(same, prompt.size() - 1);
+    // (a model with recurrent layers goes back only to the end of the last prompt, or to the start)
+    same = (size_t) e.pipe->can_rewind((int) same);
     out.n_cached = (int) same;
 
     e.busy_now++;
@@ -449,6 +451,20 @@ outcome run_tokens(engine & e, const std::vector<int32_t> & prompt, chooser & ch
     try {
         e.pipe->rewind((int) same);
         e.read.resize(same);
+        // A model with recurrent layers (Qwen3.5) cannot go back to any position, only to one whose state
+        // it kept. The next request of a chat repeats this prompt up to the last tokens (the template's
+        // start of the answer, which an earlier answer is not always written with) and goes on differently
+        // from there, so the state a few tokens before the prompt's end is the one kept.
+        const size_t mark = e.pipe->recurrent() ? prompt.size() - std::min<size_t>(prompt.size(), 9) : prompt.size();
+        if (mark > same && mark < prompt.size()) {
+            e.compute.run([&] {
+                return e.pipe->decode(std::vector<int32_t>(prompt.begin() + same, prompt.begin() + mark), e.chunk, false);
+            });
+            same = mark;
+        }
+        if (mark == same) {
+            e.pipe->remember();
+        }
         std::vector<float> logits = e.compute.run([&] {
             return e.pipe->decode(std::vector<int32_t>(prompt.begin() + same, prompt.end()), e.chunk, false);
         });
@@ -798,7 +814,9 @@ int main(int argc, char ** argv) {
         else if (a == "--alternate") alternate = true;
         else if (a == "--features") {
             // what this build can do, for the launcher (`up --engine auto`): one line of words
-            printf("gpue-server features: park gen-threads"
+            // (count: /props, /apply-template and /tokenize, which the handoff proxy needs; qwen3: reads the
+            // qwen3 and qwen3moe architectures beside gpt-oss; qwen35: and qwen35 and qwen35moe)
+            printf("gpue-server features: park gen-threads count qwen3 qwen35"
 #ifdef GGML_USE_RPC
                    " rpc"
 #endif
@@ -980,6 +998,51 @@ int main(int argc, char ** argv) {
                      (long long) e.prompt_tokens.load(), e.prompt_us.load() / 1e6,
                      (long long) e.made_tokens.load(), e.made_us.load() / 1e6, e.busy_now.load());
             res.set_content(text, "text/plain; version=0.0.4; charset=utf-8");
+        });
+        // llama-server's /props, /apply-template and /tokenize, as far as GPUEnsemble's handoff proxy uses them: it
+        // counts the tokens of a chat before it sends it, to summarize the older part of one that has grown too long.
+        // They read the template and the vocabulary only, so they do not wait for a request that is being answered.
+        srv.Get("/props", [&](const httplib::Request &, httplib::Response & res) {
+            send(res, 200, json{{"default_generation_settings", {{"n_ctx", e.n_ctx}}}, {"total_slots", 1},
+                                {"model_alias", e.name}, {"engine", "gpuensemble"}});
+        });
+        srv.Post("/apply-template", [&](const httplib::Request & req, httplib::Response & res) {
+            const json body = json::parse_no_throw(req.body);
+            if (body.is_discarded() || !body.is_object() || !body.contains("messages")) {
+                send(res, 400, error_json("the request needs \"messages\"", "invalid_request_error"));
+                return;
+            }
+            try {
+                const common_chat_templates_inputs in = read_chat(e, body);
+                std::unique_ptr<common_chat_session> made;
+                try {
+                    made.reset(new common_chat_session(e.tmpls.get(), e.vocab, in));
+                } catch (const std::exception & err) {
+                    throw request_error(400, err.what());
+                }
+                send(res, 200, json{{"prompt", made->prompt().str()}});
+            } catch (const request_error & err) {
+                send(res, err.status, error_json(err.what(), "invalid_request_error"));
+            } catch (const std::exception & err) {
+                send(res, 500, error_json(err.what(), "server_error"));
+            }
+        });
+        srv.Post("/tokenize", [&](const httplib::Request & req, httplib::Response & res) {
+            const json body = json::parse_no_throw(req.body);
+            if (body.is_discarded() || !body.is_object() || !body.contains("content") || !body.at("content").is_string()) {
+                send(res, 400, error_json("the request needs a \"content\" text", "invalid_request_error"));
+                return;
+            }
+            const auto flag = [&](const char * key, bool def) {
+                return body.contains(key) && body.at(key).is_boolean() ? body.at(key).get<bool>() : def;
+            };
+            try {
+                const std::vector<llama_token> toks = common_tokenize(e.vocab, body.at("content").get<std::string>(),
+                                                                      flag("add_special", false), flag("parse_special", true));
+                send(res, 200, json{{"tokens", toks}});
+            } catch (const std::exception & err) {
+                send(res, 500, error_json(err.what(), "server_error"));
+            }
         });
         // llama-server's own plain completion, as far as GPUEnsemble's launcher uses it (the warm-up)
         srv.Post("/completion", [&](const httplib::Request & req, httplib::Response & res) {

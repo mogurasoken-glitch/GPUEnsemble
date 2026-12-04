@@ -35,7 +35,8 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from .devices import Device, Host
+from . import catalogs, web
+from .devices import GIB, Device, Host
 from .imagegen import SIZES, VIDEO_SHAPES
 
 # Roles a team file can name instead of writing its own description and instructions.
@@ -78,7 +79,14 @@ ROLES: dict[str, dict[str, str]] = {
 }
 
 CONDUCTOR_PROMPT = (
-    "You are the conductor of a team of AI agents, each running on its own GPU. "
+    "You are the conductor of a team of AI agents, each running on its own GPU: GPUEnsemble links the GPUs of "
+    "this PC (and of other PCs on its network) and gives each agent a field. You are not one of the agents and "
+    "have no field of your own: your job is to pass each request to the agents whose fields cover it and to "
+    "give the user the result. Never answer that a request is outside your field or your role: when an "
+    "agent's field covers it, ask that agent. Greetings, small talk and everyday questions that no agent's "
+    "field covers you answer yourself, briefly: never turn them down. Say that something cannot be done only "
+    "when it is work no agent can do and you cannot answer in words (a picture without a picture agent), and "
+    "then say in one sentence what this team can do instead. "
     "Give the whole question to one agent with hand_over=true when one agent's field covers it, "
     "so that its answer goes to the user as it is; or split the work into parts, ask several agents "
     "at the same time (one tool call each, in one turn), then write the final answer from their results. "
@@ -91,7 +99,12 @@ CONDUCTOR_PROMPT = (
     "Pictures (photos, illustrations, paintings): when an agent makes pictures, give it a detailed description "
     "in English; the picture is shown to the user under your answer, so do not draw it again. "
     "Videos: when an agent makes videos, give it a detailed English description of the clip (subject, motion, "
-    "camera, style, light); the video is shown to the user under your answer."
+    "camera, style, light); the video is shown to the user under your answer. "
+    "Picture agents make them from your description alone; they cannot see the user's pictures. A video agent "
+    "that starts from a picture gets the user's latest picture as the clip's first frame (its tool says so): "
+    "then describe what happens and how it moves, not what the picture already shows. "
+    "At most 4 pictures or videos are made in one answer: when the user asks for more, make 4 "
+    "different ones now and say that the rest can be made by asking again."
 )
 
 # How readily the conductor asks: the E5's first run (2026-11-26) showed a 9B conductor answering
@@ -106,6 +119,9 @@ DELEGATE = {
 }
 
 MAX_ROUNDS = 4  # rounds of agent calls before the conductor must answer
+# Pictures and videos one answer may make: on the E5 (2026-12-04) a conductor asked for ten pictures at once in
+# one round, and the picture member spent three minutes on them.
+MAX_MEDIA_JOBS = 4
 AGENT_TIMEOUT = 900.0  # seconds one agent may take for one task
 NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
@@ -126,6 +142,12 @@ class Member:
     think: bool | None = None
     # True: the model reads pictures the user attaches (llama-server started with its projector, --mmproj)
     see: bool = False
+    # a video member's clip size ("832x480", the landscape shape), when not the model's own: set by the team
+    # file, or by ``seat_team`` for a card smaller than the model wants (``small_size`` in imagegen)
+    size: str = ""
+    # a video member's longest clip in seconds, when the user chose one (``up --video-seconds``, the app's
+    # choice of 5/10/15 s, a team file's "seconds"); 0: the model's own cap (MiniMax H3 5 s)
+    seconds: float = 0.0
 
     @property
     def template(self) -> dict:
@@ -160,6 +182,22 @@ class Team:
     @property
     def members(self) -> list[Member]:
         return [self.conductor, *self.agents]
+
+
+LONGEST_SECONDS = 60.0  # the longest clip a user may choose (MiniMax H3's recipe was tried at 5 and 14 s)
+
+
+def _seconds(value, name: str) -> float:
+    """A team file's "seconds" (a video member's longest clip): 0 when not given."""
+    if value in (None, "", 0):
+        return 0.0
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name}: \"seconds\" is a number of seconds") from None
+    if not 0 < seconds <= LONGEST_SECONDS:
+        raise ValueError(f"{name}: \"seconds\" is more than 0 and at most {LONGEST_SECONDS:.0f}")
+    return seconds
 
 
 def parse_team(data: dict, base_port: int = 8090) -> Team:
@@ -198,7 +236,7 @@ def parse_team(data: dict, base_port: int = 8090) -> Team:
                       prompt=str(d.get("prompt") or (CONDUCTOR_PROMPT if conductor else preset.get("prompt", ""))),
                       port=int(d.get("port") or base_port + i), conductor=conductor,
                       think=None if d.get("think") is None else bool(d["think"]),
-                      see=bool(d.get("see")))
+                      see=bool(d.get("see")), size=str(d.get("size") or ""), seconds=_seconds(d.get("seconds"), name))
 
     delegate = str(data.get("delegate") or "prefer")
     if delegate not in DELEGATE:
@@ -290,6 +328,23 @@ class Seat:
 PROJECTOR_WORK_BYTES = 512 * 1024**2
 
 
+def plan_with_projector(plan_on: Callable[[list[Device]], object], cards: list[Device], room: int):
+    """(plan, cards) for a model that reads pictures: ``room`` bytes kept for its projector on the card llama.cpp
+    loads it on, the first of ``-dev`` (``--mmproj-device`` follows ``--device``), which is the plan's first stage.
+    The planner may order the cards differently from the seat: on the E5 the conductor on both 2080 SUPERs was
+    planned with GPU1 first while the room was kept on GPU0, and the projector (885 MiB) did not fit on GPU1
+    (2026-12-04). The room goes to the plan's first card, planned again until that card has it."""
+    reserved = {cards[0].name}
+    while True:
+        group = [replace(d, reserve_bytes=d.reserve_bytes + room) if d.name in reserved else d for d in cards]
+        plan = plan_on(group)
+        stages = getattr(plan, "stages", None)
+        first = next((st.device for st in stages if st.n_layers), None) if isinstance(stages, (list, tuple)) else None
+        if first is None or first in reserved or first not in {d.name for d in cards}:
+            return plan, group
+        reserved.add(first)
+
+
 def seat_team(team: Team, devices: list[Device], host: Host, context: int,
               resolve: Callable[[str], tuple], make_plan: Callable,
               projector: Callable[[str], str] | None = None) -> list[Seat]:
@@ -316,13 +371,20 @@ def seat_team(team: Team, devices: list[Device], host: Host, context: int,
     for m, group in zip(team.members, groups):
         if m.is_media:
             what = "picture" if m.is_image else "video"
-            if group[0].is_remote:
-                raise ValueError(f"{m.name}: a {what} member runs on a card of this PC")
+            # on another PC: that PC's worker runs it on its largest card (serving.launch_media)
             if len(group) > 1:
                 raise ValueError(f"{m.name}: a {what} member runs on one card")
-            from .imagegen import find_model
-            find_model(m.model, "image" if m.is_image else "video")  # a model in the list (raises otherwise)
-            seats.append(Seat(m, group, None, None, None))  # sd-server: no llama.cpp plan
+            from .imagegen import find_model, parse_size
+            media = find_model(m.model, "image" if m.is_image else "video")  # in the list (raises otherwise)
+            notes = []
+            if m.is_video:
+                parse_size(m.size)  # a size the team file gives must read (raises otherwise)
+                small = media.get("small_size")
+                if not m.size and small and group[0].usable_bytes < float(media.get("vram_gib") or 0) * GIB:
+                    m.size = f"{small[0]}x{small[1]}"
+                    notes.append(f"clips at {m.size}: the card has {group[0].usable_bytes / GIB:.1f} GiB and "
+                                 f"{media['name']} wants about {media['vram_gib']:.0f} GiB at its own size")
+            seats.append(Seat(m, group, None, None, None, None, notes))  # sd-server: no llama.cpp plan
             continue
         if group[0].is_remote:
             # that PC finds the projector itself; whether it reads pictures is known once it is ready
@@ -338,11 +400,12 @@ def seat_team(team: Team, devices: list[Device], host: Host, context: int,
             except (LookupError, OSError) as e:
                 m.see = False
                 notes.append(f"runs without reading pictures ({e})")
+        share = replace(host, ram_bytes=max(0, ram))
         if mmproj:
             room = os.path.getsize(mmproj) + PROJECTOR_WORK_BYTES
-            group = [replace(group[0], reserve_bytes=group[0].reserve_bytes + room), *group[1:]]
-        share = replace(host, ram_bytes=max(0, ram))
-        plan = make_plan(model, group, share, context=context)
+            plan, group = plan_with_projector(lambda g: make_plan(model, g, share, context=context), group, room)
+        else:
+            plan = make_plan(model, group, share, context=context)
         ram -= plan.cpu_bytes
         seats.append(Seat(m, group, plan, model, path, mmproj, notes))
     return seats
@@ -351,9 +414,66 @@ def seat_team(team: Team, devices: list[Device], host: Host, context: int,
 # ---------------------------------------------------------------- the conductor's work
 
 
+def _longest_seconds(agent: Member) -> float | None:
+    """The longest clip a video member's model makes, in seconds (None for a model not in the list)."""
+    from . import imagegen
+
+    try:
+        return imagegen.longest_seconds(imagegen.find_model(agent.model, "video"), agent.seconds or None)
+    except (LookupError, KeyError, ValueError, TypeError):
+        return None
+
+
+def takes_picture(agent: Member) -> bool:
+    """Whether a video member starts a clip from a picture (MiniMax H3's recipe is image to video)."""
+    from . import imagegen
+
+    if not agent.is_video:
+        return False
+    model = next((m for m in imagegen.MEDIA_MODELS if m["id"] == agent.model.lower()), None)
+    return model is not None and imagegen.engine_of(model) == "comfyui"
+
+
 def tools_for(agents: list[Member]) -> list[dict]:
     tools = []
     for a in agents:
+        # the length the member can make goes into the description: asked for 10 s, MiniMax H3 made its
+        # 5 s cap without a word, and the user only saw that every clip was 5 s (2026-12-04)
+        seconds_note = "Length in seconds, when the user asked for one."
+        longest = _longest_seconds(a) if a.is_video else None
+        if longest:
+            seconds_note += (f" This agent makes clips of at most {longest:.1f} s; for a longer one it makes "
+                             f"{longest:.1f} s, so tell the user that before asking.")
+        if a.is_video and takes_picture(a):
+            tools.append({
+                "type": "function",
+                "function": {
+                    "name": f"ask_{a.name}",
+                    "description": f"Make a short video with the {a.name} agent. Its field: {a.description} "
+                                   "When the user attached a picture (now or earlier in this conversation), the "
+                                   "clip starts from the latest one as its first frame and keeps its character, "
+                                   "outfit and style: describe what happens and how it moves.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "task": {"type": "string",
+                                     "description": "A detailed description of the clip in English: what moves "
+                                                    "and how, camera, speech or sounds; with a picture, what "
+                                                    "happens to what it shows."},
+                            "from_picture": {"type": "boolean",
+                                             "description": "Start from the user's latest picture (default true "
+                                                            "when there is one); false for a clip of something "
+                                                            "else."},
+                            "shape": {"type": "string", "enum": list(VIDEO_SHAPES),
+                                      "description": "The shape of the video (default: the picture's shape, "
+                                                     "else landscape)."},
+                            "seconds": {"type": "number", "description": seconds_note},
+                        },
+                        "required": ["task"],
+                    },
+                },
+            })
+            continue
         if a.is_video:
             tools.append({
                 "type": "function",
@@ -368,8 +488,7 @@ def tools_for(agents: list[Member]) -> list[dict]:
                                                     "moves and how, camera, style, colours, light."},
                             "shape": {"type": "string", "enum": list(VIDEO_SHAPES),
                                       "description": "The shape of the video (default landscape)."},
-                            "seconds": {"type": "number",
-                                        "description": "Length in seconds, when the user asked for one."},
+                            "seconds": {"type": "number", "description": seconds_note},
                         },
                         "required": ["task"],
                     },
@@ -416,6 +535,44 @@ def tools_for(agents: list[Member]) -> list[dict]:
             },
         })
     return tools
+
+
+def _where(m: Member) -> str:
+    return "on another PC" if m.gpu == "remote" or "." in m.gpu or ":" in m.gpu else f"on {m.gpu} of this PC"
+
+
+def team_briefing(team: Team) -> str:
+    """What the conductor is told about its team when concerto mode starts: who it is, each agent's field,
+    model and place, and how to ask it. On the E5 (2026-12-04) a conductor that knew its agents only from the
+    tool list answered a video request itself, as if it were one of the agents, and said that it was outside
+    its field."""
+    c = team.conductor
+    lines = ["Your team (concerto mode of GPUEnsemble, set when it started):",
+             f"- You: the conductor, model {c.model}, {_where(c)}"
+             + (", you see the pictures the user attaches" if c.see else "") + ". You have no field of your own."]
+    for a in team.agents:
+        if a.is_video:
+            how = f"call ask_{a.name} with an English description of one clip; one call = one clip"
+            if takes_picture(a):
+                how += ("; when the user attached a picture, the clip starts from it (first frame) and keeps its "
+                        "character and style")
+        elif a.is_image:
+            how = f"call ask_{a.name} with an English description of one picture; one call = one picture"
+        else:
+            how = (f"call ask_{a.name} with a self-contained task"
+                   + ("; it sees the pictures the user attaches" if a.see else ""))
+        lines.append(f"- {a.name} ({a.label}): model {a.model}, {_where(a)}. Field: {a.description} "
+                     f"How to ask: {how}.")
+    # (the E5, 2026-12-04: a gpt-oss-20b conductor with code, picture and video agents turned down a chat about
+    # cats, as no agent's field covered it)
+    lines.append("Every request goes to the agent whose field covers it; you put the results together. Greetings, "
+                 "small talk and everyday questions that no field covers you answer yourself.")
+    lines.append("An agent works only when you call its tool: writing that you sent or asked something does not "
+                 "send it. Pictures and videos are made while you answer: when your answer ends, each one you asked "
+                 "for is shown under it (or failed), and nothing goes on running between messages. When the user asks "
+                 "whether one is still being made, say that; when they want one again or changed, call the tool "
+                 "again with a new, complete description.")
+    return "\n".join(lines)
 
 
 def post_json(port: int, body: dict, timeout: float = AGENT_TIMEOUT) -> dict:
@@ -510,6 +667,12 @@ VIDEO_WORDS = re.compile(
     r"\b(?:video|movie|clip|animation|animated)s?\b", re.IGNORECASE)
 
 
+# Words that ask for an attached picture to move: a video of it, though the word "video" is not said.
+ANIMATE_WORDS = re.compile(
+    r"動かして|動かす|動かせ|動かしたい|動き出|動くように|動いて|アニメにして|アニメ化|"
+    r"\b(?:animate|bring (?:it|this|her|him|them) to life|make (?:it|this) move)", re.IGNORECASE)
+
+
 def _last_user_text(messages: list[dict]) -> str:
     for m in reversed(messages):
         if m.get("role") == "user":
@@ -520,6 +683,9 @@ def _last_user_text(messages: list[dict]) -> str:
     return ""
 
 
+CLAIM_NOTE = ("(Gateway: your answer says that you asked or sent something to an agent, but you called no tool, "
+              "so nothing was sent and nothing is being made. Call the agent's tool now with the complete task.)")
+
 CHECK_NOTE = ("\n\n(Check this calculation step by step before you use it: redo each addition and "
               "multiplication yourself, and give the corrected result if it is wrong.)")
 
@@ -529,14 +695,68 @@ def is_drawing(messages: list[dict]) -> bool:
     return bool(DRAWING_WORDS.search(_last_user_text(messages)))
 
 
+# A question about work already asked for ("動画はいつごろできる？"), not a request for new work: on the E5
+# (2026-12-04) such questions were forced to the video member and started new clips.
+STATUS_WORDS = re.compile(
+    r"いつ(?:ごろ|頃)?|まだ|進捗|状況|作業中|始まって|負荷|大丈夫|だいじょうぶ|確認して|届いて|送られて|"
+    r"できた[？?]|できましたか|終わった|\b(?:how long|status|progress|done yet|is it ready|still)\b",
+    re.IGNORECASE)
+MAKE_WORDS = re.compile(
+    r"作って|作成して|作製|生成して|にして|作り直|やり直|やりなお|もう一度|もう一回|もう\s*(?:\d+|一|1|１)\s*本|"
+    r"\b(?:make|create|generate|render|redo|another)\b", re.IGNORECASE)
+# A follow-up that asks for the last clip again or changed ("やりなおし", "元の画像をよく分析して反映して",
+# "プロンプトを整備してから送ってね"): it names no video, so the conductor chose by itself and wrote
+# 「送信しました」 without asking anyone (the E5, 2026-12-04).
+REDO_WORDS = re.compile(
+    r"やり直|やりなお|もう一度|もう一回|もう\s*(?:\d+|一|1|１)\s*本|別の|反映|直して|変えて|修正|送って|作り直|"
+    r"再生成|違う|ちがう|\b(?:redo|again|another|retry|regenerate|fix)\b", re.IGNORECASE)
+VIDEO_URL = re.compile(r"/conductor/media/[^)\s]*\.(?:mp4|webm|gif|mov|avi|mkv)\b", re.IGNORECASE)
+
+
+def is_status_question(messages: list[dict]) -> bool:
+    """Whether the user's last message asks how earlier work is going rather than for new work."""
+    text = _last_user_text(messages)
+    return bool(STATUS_WORDS.search(text)) and not MAKE_WORDS.search(text)
+
+
+def in_video_thread(messages: list[dict]) -> bool:
+    """Whether the conversation is about a video: the last answer showed one, or the user's message before
+    the last asked for one."""
+    for m in reversed(messages[:-1]):
+        if m.get("role") == "assistant":
+            if VIDEO_URL.search(str(m.get("content") or "")):
+                return True
+        elif m.get("role") == "user":
+            return bool(VIDEO_WORDS.search(_last_user_text([m])))
+    return False
+
+
 def is_video(messages: list[dict]) -> bool:
-    """Whether the user's last message asks for a video."""
-    return bool(VIDEO_WORDS.search(_last_user_text(messages)))
+    """Whether the user's last message asks for a video: it says so, or it asks again (or changed) for the
+    video this conversation is about. A question about how a video is going is not a request for one."""
+    if is_status_question(messages):
+        return False
+    text = _last_user_text(messages)
+    if VIDEO_WORDS.search(text):
+        return True
+    if ANIMATE_WORDS.search(text) and attached_pictures(messages):
+        # 「この絵を動かして」 with a picture attached asks for a clip of it (the E5, 2026-12-04: the conductor
+        # asked back what movement was wanted, and no video member was asked)
+        return True
+    return bool(REDO_WORDS.search(text)) and in_video_thread(messages)
 
 
 def is_picture(messages: list[dict]) -> bool:
     """Whether the user's last message asks for a picture (illustration, photo) rather than a plan."""
-    return bool(PICTURE_WORDS.search(_last_user_text(messages)))
+    return bool(PICTURE_WORDS.search(_last_user_text(messages))) and not is_status_question(messages)
+
+
+# The conductor's words when it says it asked an agent: on the E5 (2026-12-04) a Qwen3.8-27B conductor wrote
+# 「動画担当エージェントに…送信しました」 four times without calling any tool, so nothing was made.
+CLAIM_WORDS = re.compile(
+    r"送信しました|送りました|依頼しました|お願いしました|指示を(?:出し|送り|出します|送ります)|指示し直し|"
+    r"やり直します|作り直します|作成します|生成します|作成を開始|生成を開始|生成中|作成中|作っています|"
+    r"\b(?:I(?:'ve| have)? (?:sent|asked|requested)|sent (?:it|the|a) |is being (?:made|generated))", re.IGNORECASE)
 
 
 def language_of(messages: list[dict]) -> str | None:
@@ -588,6 +808,190 @@ def without_pictures(messages: list[dict]) -> list[dict]:
     return out
 
 
+# A video the user attached in the chat page: the page cannot send a video to a model, so it takes frames out of
+# it in the browser (``chatpage``) and sends them as pictures, in time order and the last one the video's final
+# frame, with what they are under the message's ``x_video`` key. The gateway turns that key into a note for the
+# models (llama-server is not given the key) and keeps it out of the words that decide what is asked for: "この動画
+# は何？" about an attached video is a question about it, not a request for a new one.
+MAKE_WORDS = re.compile(
+    r"作って|作成|生成|作り|作れ|続き|続け|延長|伸ば|つなげ|繋げ|"
+    r"\b(?:make|create|generate|render|continue|extend)\w*", re.IGNORECASE)
+
+
+def _video_info(message: dict) -> dict | None:
+    v = message.get("x_video") if isinstance(message, dict) else None
+    return v if isinstance(v, dict) else None
+
+
+def attached_video(messages: list[dict]) -> dict | None:
+    """What the page says about the video attached to the user's last message (None without one)."""
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            return _video_info(m)
+    return None
+
+
+def video_note(info: dict, frames: int) -> str:
+    """The note on an attached video for a model: its name, length and size and, while its frames are sent,
+    which pictures they are."""
+    name = re.sub(r"[\x00-\x1f\[\]]", " ", str(info.get("name") or "video"))[:80].strip() or "video"
+    try:
+        seconds = float(info.get("seconds") or 0)
+    except (TypeError, ValueError):
+        seconds = 0.0
+    size = ""
+    if isinstance(info.get("width"), int) and isinstance(info.get("height"), int):
+        size = f", {info['width']}x{info['height']}"
+    head = f"[The user attached a video: {name}, {seconds:.1f} s{size}."
+    if not frames:
+        return head + " Its frames were shown with this message.]"
+    times = [t for t in info.get("times") or [] if isinstance(t, (int, float)) and not isinstance(t, bool)]
+    at = f" at {', '.join(f'{t:.1f}' for t in times[-frames:])} s" if len(times) >= frames else ""
+    return (head + f" The last {frames} pictures of this message are frames of it in time order{at}; the last "
+            "one is its final frame. There is no sound track in what you get.]")
+
+
+def recent_video_note(messages: list[dict]) -> list[dict]:
+    """For an agent that gets the recent pictures (``recent_pictures``): the note when they are a video's frames,
+    as a text part to go before them (else nothing)."""
+    for m in reversed(messages):
+        if m.get("role") == "user" and _picture_parts(m.get("content")):
+            info = _video_info(m)
+            if info is None:
+                return []
+            [noted] = with_video_notes([m])
+            return [noted["content"][0]]
+    return []
+
+
+def with_video_notes(messages: list[dict]) -> list[dict]:
+    """The conversation as the models get it: each message's ``x_video`` becomes a note in its text."""
+    out = []
+    for m in messages:
+        info = _video_info(m)
+        if info is None:
+            out.append(m)
+            continue
+        m = {k: v for k, v in m.items() if k != "x_video"}
+        try:
+            frames = max(0, min(int(info.get("frames") or 0), len(_picture_parts(m.get("content")))))
+        except (TypeError, ValueError):
+            frames = 0
+        note = video_note(info, frames)
+        content = m.get("content")
+        if isinstance(content, list):
+            m["content"] = [{"type": "text", "text": note}, *content]
+        else:
+            m["content"] = f"{note} {content or ''}".strip()
+        out.append(m)
+    return out
+
+
+# The gateway's own picture/video lines in an answer: ``![prompt](/conductor/media/<key>.png)``.
+MEDIA_LINE = re.compile(r"!\[[^\]\n]*\]\(/conductor/media/[^)\s]*\)")
+MEDIA_NOTE = "(a picture or video made by the team was shown here)"
+
+
+class NoteFilter:
+    """Takes ``MEDIA_NOTE`` out of the conductor's words as they stream: a conductor copied it into its own
+    answers (the E5, 2026-12-04), where it reads as if a video had been made."""
+
+    def __init__(self, emit: Callable[[str], None] | None) -> None:
+        self.emit = emit
+        self.held = ""
+
+    def feed(self, text: str) -> str:
+        s = (self.held + text).replace(MEDIA_NOTE, "")
+        self.held = ""
+        for n in range(min(len(MEDIA_NOTE) - 1, len(s)), 0, -1):
+            if MEDIA_NOTE.startswith(s[-n:]):
+                self.held, s = s[-n:], s[:-n]
+                break
+        if s and self.emit is not None:
+            self.emit(s)
+        return s
+
+    def flush(self) -> str:
+        held, self.held = self.held, ""
+        if held and self.emit is not None:
+            self.emit(held)
+        return held
+
+
+def hide_media(messages: list[dict]) -> list[dict]:
+    """Earlier answers with their picture lines turned into a note. A conductor that sees those lines copies
+    them into its own answer with made-up addresses, over and over (the E5, 2026-12-04: the chat page filled
+    with broken pictures long after the real ones were made)."""
+    out = []
+    for m in messages:
+        if m.get("role") == "assistant" and isinstance(m.get("content"), str) and "/conductor/media/" in m["content"]:
+            m = dict(m, content=MEDIA_LINE.sub(MEDIA_NOTE, m["content"]))
+        out.append(m)
+    return out
+
+
+def _could_be_media_line(tail: str) -> bool:
+    """``tail`` (starting at ``![``) may still grow into a picture line."""
+    m = re.match(r"!\[[^\]\n]*(\](\((.*))?)?$", tail, re.S)
+    if not m:
+        return False
+    if m.group(1) is None or m.group(2) is None:
+        return len(tail) < 600  # alt text still coming (no newline in it)
+    rest = m.group(3)
+    if any(c in rest for c in ") \n\t"):
+        return False
+    head = "/conductor/media/"
+    return head.startswith(rest) or rest.startswith(head)
+
+
+class OwnMediaFilter:
+    """Takes the picture lines out of the conductor's own words as they stream: only the gateway puts them
+    there, under the answer, for pictures that were really made. ``dropped`` counts the lines taken out."""
+
+    def __init__(self, emit: Callable[[str], None]) -> None:
+        self.emit = emit
+        self.held = ""
+        self.dropped = 0
+
+    def feed(self, text: str) -> str:
+        """Passes on what is surely not a picture line, holds back what may become one; returns what was passed."""
+        s = self.held + text
+        self.held = ""
+        out: list[str] = []
+        while True:
+            i = s.find("![")
+            if i < 0:
+                break
+            m = MEDIA_LINE.match(s, i)
+            if m:
+                out.append(s[:i])
+                s = s[m.end():]
+                self.dropped += 1
+                continue
+            if _could_be_media_line(s[i:]):
+                out.append(s[:i])
+                self.held = s[i:]
+                s = ""
+                break
+            out.append(s[:i + 2])
+            s = s[i + 2:]
+        if s.endswith("!"):
+            out.append(s[:-1])
+            self.held = "!"
+        else:
+            out.append(s)
+        passed = "".join(out)
+        if passed:
+            self.emit(passed)
+        return passed
+
+    def flush(self) -> str:
+        held, self.held = self.held, ""
+        if held:
+            self.emit(held)
+        return held
+
+
 class Media:
     """The pictures the team made, served by the gateway at ``/conductor/media/<id>.png`` and, with
     a ``folder``, also saved there (the user keeps them after the team stops)."""
@@ -622,9 +1026,19 @@ class Media:
         return found[0] if found else None
 
     def get_file(self, key: str) -> tuple[bytes, str] | None:
-        """The file and its kind ("png", "webm", ...)."""
+        """The file and its kind ("png", "webm", ...). One no longer held in memory (the gateway restarted, or
+        more than ``keep`` were made since) is read from the folder."""
         with self.lock:
-            return self.items.get(key)
+            found = self.items.get(key)
+        if found is not None or not self.folder or not MEDIA_KEY.match(key):
+            return found
+        for ext in MEDIA_TYPES:
+            try:
+                with open(os.path.join(self.folder, f"{key}.{ext}"), "rb") as f:
+                    return f.read(), ext
+            except OSError:
+                continue
+        return None
 
 
 MEDIA_KEY = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$")
@@ -637,15 +1051,32 @@ def _default_picture(agent: Member, prompt: str, size: str, progress: Callable[[
     return imagegen.generate(agent.port, prompt, imagegen.find_model(agent.model), size, progress)
 
 
-def _default_video(agent: Member, prompt: str, shape: str, seconds: float | None, progress: Callable[[str], None]):
+def _picture_bytes(part: dict) -> tuple[bytes, str] | None:
+    """A picture part's bytes and file type, from its data URL (what the chat page sends)."""
+    import base64
+
+    url = str((part.get("image_url") or {}).get("url") or "")
+    m = re.match(r"data:image/(png|jpe?g|webp);base64,(.*)$", url, re.S | re.I)
+    if not m:
+        return None
+    try:
+        return base64.b64decode(m.group(2), validate=False), m.group(1).lower().replace("jpeg", "jpg")
+    except ValueError:
+        return None
+
+
+def _default_video(agent: Member, prompt: str, shape: str, seconds: float | None, progress: Callable[[str], None],
+                   picture: tuple[bytes, str] | None = None):
     from . import imagegen
 
     model = imagegen.find_model(agent.model, "video")
     if imagegen.engine_of(model) == "comfyui":
         from . import comfyvideo
 
-        return comfyvideo.make_video(agent.port, prompt, model, shape, seconds, progress)
-    return imagegen.make_video(agent.port, prompt, model, shape, seconds, progress)
+        return comfyvideo.make_video(agent.port, prompt, model, shape, seconds, progress,
+                                     longest=agent.seconds or None, picture=picture)
+    return imagegen.make_video(agent.port, prompt, model, shape, seconds, progress,
+                               size=imagegen.parse_size(agent.size), longest=agent.seconds or None)
 
 
 class Orchestra:
@@ -661,7 +1092,7 @@ class Orchestra:
                  picture: Callable = _default_picture, media: Media | None = None,
                  video: Callable = _default_video) -> None:
         self.team = team
-        self.video = video  # (agent, prompt, shape, seconds, progress) -> imagegen.Video
+        self.video = video  # (agent, prompt, shape, seconds, progress[, picture=]) -> imagegen.Video
         self.picture = picture  # (agent, prompt, size, progress) -> imagegen.Picture
         self.media = media or Media()
         self.post = post
@@ -670,6 +1101,14 @@ class Orchestra:
         self.board = board or Board()
         self.max_rounds = max_rounds
         self.by_tool = {f"ask_{a.name}": a for a in team.agents}
+        self.briefing = team_briefing(team)
+
+    def leave_out(self, name: str) -> None:
+        """The team goes on without the agent ``name`` (its server did not start, or ended): the
+        conductor is no longer offered it, and a call to it is not passed on."""
+        self.team.agents = [a for a in self.team.agents if a.name != name]
+        self.by_tool = {f"ask_{a.name}": a for a in self.team.agents}
+        self.briefing = team_briefing(self.team)
 
     def _ask(self, agent: Member, task: str, sampling: dict,
              on_text: Callable[[str], None] | None = None,
@@ -730,10 +1169,17 @@ class Orchestra:
                 "sentences what it shows.")
         return told, None, entry
 
-    def _video_job(self, agent: Member, args: dict) -> tuple[str, str | None, dict | None]:
-        """A clip from a video member: (what the conductor is told, problem, the video's entry)."""
+    def _video_job(self, agent: Member, args: dict,
+                   picture: dict | None = None) -> tuple[str, str | None, dict | None]:
+        """A clip from a video member: (what the conductor is told, problem, the video's entry). ``picture``
+        (the user's latest picture part) is the clip's first frame for a member that takes one: told the
+        character in words, MiniMax H3 drew someone else (the E5, 2026-12-04)."""
         prompt = str(args.get("task") or "").strip()
-        shape = str(args.get("shape") or "landscape")
+        first = None
+        if picture is not None and takes_picture(agent) and args.get("from_picture") is not False:
+            first = _picture_bytes(picture)
+        from . import imagegen
+        shape = str(args.get("shape") or (imagegen.shape_of(first[0]) if first else "landscape"))
         try:
             seconds = float(args["seconds"]) if args.get("seconds") is not None else None
         except (TypeError, ValueError):
@@ -743,7 +1189,8 @@ class Orchestra:
         def progress(text: str) -> None:
             t.progress = text
         try:
-            clip = self.video(agent, prompt, shape, seconds, progress)
+            clip = (self.video(agent, prompt, shape, seconds, progress, picture=first) if first
+                    else self.video(agent, prompt, shape, seconds, progress))
         except (OSError, ValueError, LookupError, urllib.error.URLError) as e:
             self.board.finish(t, str(e))
             return "", f"failed: {e}", None
@@ -752,10 +1199,13 @@ class Orchestra:
         length = clip.frames / clip.fps if clip.fps else 0.0
         entry = {"url": f"/conductor/media/{key}.{clip.ext}", "kind": "video", "prompt": prompt,
                  "seconds": clip.seconds, "width": clip.width, "height": clip.height, "frames": clip.frames,
-                 "fps": clip.fps, "agent": agent.name}
+                 "fps": clip.fps, "agent": agent.name, **({"from_picture": True} if first else {})}
         told = (f"The video is made ({clip.width}x{clip.height}, {length:.1f} s long, made in {clip.seconds:.0f} s) "
                 "and is shown to the user under your answer. Do not repeat this description; say in one or two "
                 "sentences what it shows.")
+        if seconds and length and seconds > length + 0.5:
+            told += (f" The user asked for {seconds:g} s, but this video model makes at most {length:.1f} s: "
+                     "say so plainly in the user's language.")
         return told, None, entry
 
     def _conduct(self, body: dict, on_text: Callable[[str], None] | None) -> tuple[dict, dict | None]:
@@ -763,19 +1213,23 @@ class Orchestra:
         if on_text is None or self.post_stream is None:
             reply = self.post(self.team.conductor.port, dict(body, stream=False))
             msg = (reply.get("choices") or [{}])[0].get("message") or {}
+            if msg.get("content") and "/conductor/media/" in msg["content"]:
+                msg = dict(msg, content=MEDIA_LINE.sub("", msg["content"]))
             if on_text is not None and msg.get("content"):
                 on_text(msg["content"])
             return msg, reply
         content: list[str] = []
         calls: dict[int, dict] = {}
         usage = None
-        for chunk in self.post_stream(self.team.conductor.port, dict(body, stream=True)):
+        note = NoteFilter(on_text)
+        own = OwnMediaFilter(note.feed)
+        stream = self.post_stream(self.team.conductor.port, dict(body, stream=True))
+        for chunk in stream:
             usage = chunk.get("usage") or usage
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
                 if delta.get("content"):
-                    content.append(delta["content"])
-                    on_text(delta["content"])
+                    content.append(own.feed(delta["content"]))
                 for tc in delta.get("tool_calls") or []:
                     c = calls.setdefault(int(tc.get("index", len(calls))),
                                          {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
@@ -783,16 +1237,28 @@ class Orchestra:
                     f = tc.get("function") or {}
                     c["function"]["name"] += f.get("name") or ""
                     c["function"]["arguments"] += f.get("arguments") or ""
+            if own.dropped >= 2:
+                # copying picture lines again and again: it will not stop by itself (the E5, 2026-12-04)
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    close()
+                break
+        own.flush()
+        note.flush()
+        content = ["".join(content).replace(MEDIA_NOTE, "")]
         msg = {"role": "assistant", "content": "".join(content)}
         if calls:
             msg["tool_calls"] = [calls[i] for i in sorted(calls)]
         return msg, {"usage": usage} if usage else None
 
-    def answer(self, request: dict, on_text: Callable[[str], None] | None = None) -> dict:
+    def answer(self, request: dict, on_text: Callable[[str], None] | None = None,
+               web_turn: "web.Turn | None" = None) -> dict:
         """The final answer as an OpenAI chat completion, plus ``x_conductor``: who was asked what.
 
         With ``on_text``, the conductor's words are passed to it as they are generated (and an
-        agent's handed-over answer in one piece), for clients that stream."""
+        agent's handed-over answer in one piece), for clients that stream. With ``web_turn`` (the user
+        turned web search on in the page) the conductor may also search and read the web, beside asking
+        its agents; each use waits for the user's yes (``web.Turn``)."""
         # max_tokens is left out on purpose (see _ask); the conductor thinks before it asks as well.
         sampling = {k: request[k] for k in ("temperature", "top_p", "seed") if k in request}
         messages = [m for m in request.get("messages") or [] if m.get("role") != "system"]
@@ -802,43 +1268,91 @@ class Orchestra:
         attached = attached_pictures(messages)
         recent = recent_pictures(messages)
         seers = [a for a in self.team.agents if a.see]
+        recent_note = recent_video_note(messages)
         sees_itself = self.team.conductor.see
         seeing = ""
         if recent and not attached and seers and not sees_itself:
             seeing = (f" The user attached picture(s) earlier in this conversation; the {seers[0].name} agent sees "
                       "them: ask it when a question is about them.")
+        painters = [a for a in self.team.agents if a.is_image]
+        filmers = [a for a in self.team.agents if a.is_video]
+        # A video of what the user's picture shows ("画像のキャラをモデルに動画を 5 本"): the video member
+        # cannot see it, so the picture is described in the task. On the E5 (2026-12-04) a Qwen3.6-35B-A3B
+        # conductor that saw the picture was told to ask agents "only for work the pictures do not need" and
+        # was offered no video route: it answered by itself that videos were "outside its field".
+        film = bool(filmers and is_video(messages))
+        video = attached_video(messages)
+        if video is not None and film and not MAKE_WORDS.search(_last_user_text(messages)):
+            film = False  # "この動画について教えて": a question about the attached video, not a request for one
         if attached and sees_itself:
             # On the 4090 (2026-11-27) a conductor that sees first asked the code agent about a poster.
             seeing = (f" The user attached {len(attached)} picture(s) to the last message and you can see them: "
-                      "look at them yourself. The agents cannot see them; ask an agent only for work the pictures "
-                      "do not need, and then describe in the task what it needs to know.")
+                      "look at them yourself. The agents cannot see them: when the request needs an agent (a "
+                      "video, a picture, code), ask it and describe in the task everything it needs from the "
+                      "pictures.")
+            if film and any(takes_picture(a) for a in filmers):
+                seeing += (" This request is for videos: ask the video agent; it starts each clip from the user's "
+                           "picture, so describe in each task what happens and how it moves.")
+            elif film:
+                seeing += (" This request is for videos: ask the video agent, and in each task describe the "
+                           "subject of the pictures in detail in English (for a character: face, hair, eyes, "
+                           "clothes, colours, art style) so that the clip shows the same one.")
         if attached and not sees_itself:
             seeing = (f" The user attached {len(attached)} picture(s) to the last message. You cannot see them; "
                       f"the {seers[0].name} agent can: ask it about them first (it receives the pictures with "
                       "your task; say what the user wants to know)." if seers else
                       " The user attached picture(s) to the last message, but no member of this team can see "
                       "pictures: say so in one sentence, then answer what you can from the text.")
-        prompt = (self.team.conductor.prompt + " " + DELEGATE[self.team.delegate]
+            if film and any(takes_picture(a) for a in filmers):
+                seeing = (f" The user attached {len(attached)} picture(s) to the last message. You cannot see them, "
+                          "but the video agent gets the latest one as the clip's first frame.")
+                seeing += (" This request is for videos: ask the video agent; it starts each clip from the user's "
+                           "picture, so describe in each task what happens and how it moves.")
+            elif film and seers:
+                seeing += (f" This request is for videos: ask the {seers[0].name} agent to describe the subject of "
+                           "the pictures in detail (for a character: face, hair, eyes, clothes, colours, art "
+                           "style), then ask the video agent with that description in each task.")
+        if attached and video is not None:
+            seeing += (" The pictures of the last message are frames of a video the user attached (its note says "
+                       "where they are from); answer about the video as a whole.")
+            if film and any(takes_picture(a) for a in filmers):
+                seeing += (" The video agent starts each new clip from the latest picture, which is the video's "
+                           "final frame: a new clip continues the user's video from where it ends, so describe in "
+                           "each task what happens next.")
+        prompt = (self.team.conductor.prompt + "\n\n" + self.briefing + "\n\n" + DELEGATE[self.team.delegate]
                   + (f" The user writes in {lang}: your answer is in {lang} only, even when the agents "
                      f"answered in another language." if lang else "")
                   + seeing
+                  + ("\n\n" + web.SYSTEM_NOTE if web_turn is not None else "")
                   + ("\n\n" + system if system else ""))
-        convo = [{"role": "system", "content": prompt}, *(messages if sees_itself else without_pictures(messages))]
-        tools = tools_for(self.team.agents)
+        noted = with_video_notes(messages)  # (the page's x_video key is for the gateway, not for llama-server)
+        convo = [{"role": "system", "content": prompt},
+                 *hide_media(noted if sees_itself else without_pictures(noted))]
+        tools = everyday = tools_for(self.team.agents)
         first_tools = None  # tools of the first round only, when they differ
         trace: list[dict] = []
         started = time.time()
         pictures: list[dict] = []
-        painters = [a for a in self.team.agents if a.is_image]
-        filmers = [a for a in self.team.agents if a.is_video]
         force_tool = False
+        claimed = False  # the conductor was told once that it wrote "sent" without calling a tool
+        film_next = False  # the round after the seeing agent's description goes to the video agents
         if attached:
             # A question about the user's pictures: neither a new picture nor a drawing by itself. A conductor
             # that cannot see asks an agent that can before anything else.
-            if seers and not sees_itself:
+            if film and any(takes_picture(a) for a in filmers):
+                # the video member gets the picture itself: nobody needs to look at it first
+                tools = tools_for(filmers)
+                force_tool = True
+            elif seers and not sees_itself:
                 first_tools = tools_for(seers)
                 force_tool = True
-        elif filmers and is_video(messages):
+                if film:
+                    tools = tools_for(filmers)
+                    film_next = True
+            elif film and sees_itself:
+                tools = tools_for(filmers)
+                force_tool = True
+        elif film:
             # A video: only the video agents' tools, and one of them must be used.
             tools = tools_for(filmers)
             force_tool = True
@@ -851,39 +1365,69 @@ class Orchestra:
             # A drawing with no agent for drawings: the conductor draws it itself. Told so in its
             # prompt, a 9B conductor still handed floor plans to the code agent (the E5, 2026-11-26).
             tools = []
+        if web_turn is not None and tools is everyday:
+            # the web beside the agents, for an everyday question (a picture, a video or a drawing of its own
+            # keeps the tools chosen for it)
+            tools = everyday + web.TOOLS
+        by_tool = dict(self.by_tool, **({n: WEB for n in web.TOOL_NAMES} if web_turn is not None else {}))
         for round_no in range(self.max_rounds):
             body = {"messages": convo, **sampling, **self.team.conductor.template}
             offered = first_tools if (round_no == 0 and first_tools) else tools
             if offered:
                 body["tools"] = offered
-                if round_no == 0 and (self.team.delegate == "always" or force_tool):
+                if (round_no == 0 and (self.team.delegate == "always" or force_tool)) or (round_no == 1 and film_next):
                     body["tool_choice"] = "required"
             msg, reply = self._conduct(body, on_text)
-            calls = [c for c in msg.get("tool_calls") or [] if (c.get("function") or {}).get("name") in self.by_tool]
+            calls = [c for c in msg.get("tool_calls") or [] if (c.get("function") or {}).get("name") in by_tool]
+            if not calls and offered and not claimed and CLAIM_WORDS.search(strip_thinking(msg.get("content") or "")):
+                # It says it asked an agent but called no tool: nothing was sent. Once, it must call one now.
+                claimed = True
+                if on_text is not None:
+                    on_text("\n\n")
+                convo.append({"role": "assistant", "content": msg.get("content") or ""})
+                convo.append({"role": "user", "content": CLAIM_NOTE})
+                body = {"messages": convo, **sampling, **self.team.conductor.template, "tools": offered,
+                        "tool_choice": "required"}
+                msg, reply = self._conduct(body, on_text)
+                calls = [c for c in msg.get("tool_calls") or []
+                         if (c.get("function") or {}).get("name") in by_tool]
+                convo.pop()
+                convo.pop()
             if not calls:
                 return self._completion(msg.get("content") or "", trace, started, reply, pictures=pictures,
                                         on_text=on_text)
-            jobs = [(c, self.by_tool[c["function"]["name"]], _args(c)) for c in calls]
+            jobs = [(c, by_tool[c["function"]["name"]], _args(c)) for c in calls]
+            media_jobs = [j for j in jobs if j[1].is_media]
+            left_out = media_jobs[max(0, MAX_MEDIA_JOBS - len(pictures)):]
+            jobs = [j for j in jobs if not any(j is x for x in left_out)]
             # A calculation is checked before it goes out: a 4B reasoning agent's long multiplication was
             # handed over wrong twice on the E5 (2026-11-26; right partial products, wrong sum).
-            handing = len(jobs) == 1 and jobs[0][2].get("hand_over") is True and jobs[0][1].role != "reasoning"
+            handing = (len(jobs) == 1 and jobs[0][2].get("hand_over") is True and jobs[0][1].role != "reasoning"
+                       and not (film_next and round_no == 0))  # the description is for the video agent
             streamed = handing and on_text is not None and self.post_stream is not None
-            with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
                 # the agents do not see the conversation: they are told its language (the E5, 2026-11-26:
                 # a Japanese question asked in English came back in English)
                 note = f"\n\n(Answer in {lang}.)" if lang else ""
                 def run(j):
+                    if j[1] is WEB:
+                        return web_turn.run(j[0]), None
                     if j[1].is_media:
                         job = self._picture_job if j[1].is_image else self._video_job
-                        text, problem, pic = job(j[1], j[2])
+                        text, problem, pic = (job(j[1], j[2], recent[-1]) if j[1].is_video and recent
+                                              else job(j[1], j[2]))
                         if pic is not None:
                             pictures.append(pic)
                         return text, problem
                     return self._ask(j[1], str(j[2].get("task") or "") + note, sampling, on_text if streamed else None,
-                                     pictures=recent if j[1].see else None)
+                                     pictures=(recent_note + recent) if j[1].see else None)
                 results = list(pool.map(run, jobs))
+            jobs += left_out
+            results += [("", f"was not asked: at most {MAX_MEDIA_JOBS} pictures or videos in one answer")
+                        for _ in left_out]
             for (c, agent, a), (text, problem) in zip(jobs, results):
-                trace.append({"agent": agent.name, "task": str(a.get("task") or ""), "chars": len(text),
+                trace.append({"agent": agent.name, "task": str(a.get("task") or a.get("query") or a.get("url") or ""),
+                              "chars": len(text),
                               **({"problem": problem} if problem else {})})
             force_tool = False
             if pictures and tools is not None and all(a.is_media for _, a, _ in jobs):
@@ -908,7 +1452,7 @@ class Orchestra:
     def _completion(self, text: str, trace: list[dict], started: float, reply: dict | None,
                     handed_to: str | None = None, pictures: list[dict] | None = None,
                     on_text: Callable[[str], None] | None = None) -> dict:
-        text = strip_thinking(text)
+        text = strip_thinking(text).replace(MEDIA_NOTE, "")
         if pictures:
             # the pictures go under the answer as Markdown images (the chat page shows them)
             shown = "".join(f"\n\n![{p['prompt'][:80].replace(']', ')').replace(chr(10), ' ')}]({p['url']})"
@@ -928,6 +1472,10 @@ class Orchestra:
         }
 
 
+# The web tools' stand-in among the agents (``Orchestra.answer`` with ``web_turn``): not a server of its own.
+WEB = Member(name="web", model="", gpu="", description="Web search and reading pages", role="web")
+
+
 # ---------------------------------------------------------------- the gateway
 
 
@@ -937,9 +1485,13 @@ def _event(base: dict, delta: dict, finish: str | None = None) -> bytes:
 
 
 def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[], bool] = lambda: True,
-                 log: Callable[[str], None] = lambda s: None, handoff=None) -> ThreadingHTTPServer:
+                 log: Callable[[str], None] = lambda s: None, handoff=None, chats=None,
+                 home: str | None = None) -> ThreadingHTTPServer:
     """``handoff`` (a ``handoff.Handoff`` on the conductor's llama-server) carries long chats on: the older
-    part of a chat that nears the end of the conductor's context is summarized into a memo first."""
+    part of a chat that nears the end of the conductor's context is summarized into a memo first.
+    ``chats`` (a ``chatstore.Store``) keeps the chat page's conversations, under ``/gpuensemble/chats``."""
+    from . import chatstore
+
     team = orchestra.team
 
     class Handler(BaseHTTPRequestHandler):
@@ -956,7 +1508,40 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
             self.end_headers()
             self.wfile.write(data)
 
+        def _chats(self) -> bool:
+            """A request for the saved chats (``chatstore``), answered here: True."""
+            path = self.path.split("?")[0]
+            if path != chatstore.PREFIX and not path.startswith(chatstore.PREFIX + "/"):
+                return False
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else None
+            answer = chatstore.handle(chats, self.command, path, body, self.client_address[0])
+            self._send(*answer)
+            return True
+
+        def _web(self) -> bool:
+            """A request for web search's settings or a user's answer (``web``), answered here: True."""
+            path = self.path.split("?")[0]
+            if path != web.PREFIX and not path.startswith(web.PREFIX + "/"):
+                return False
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else None
+            self._send(*web.handle(self.command, path, body, self.client_address[0], home))
+            return True
+
+        def do_PUT(self):  # noqa: N802
+            if not self._chats() and not self._web():
+                self._proxy("PUT")
+
+        do_PATCH = do_PUT
+
+        def do_DELETE(self):  # noqa: N802
+            if not self._chats():
+                self._proxy("DELETE")
+
         def do_GET(self):  # noqa: N802
+            if self._chats() or self._web():
+                return
             if self.path == "/health":
                 ok = ready()
                 self._send(200 if ok else 503, {"status": "ok" if ok else "loading model"})
@@ -1026,6 +1611,8 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
             self.wfile.write(body)
 
         def do_POST(self):  # noqa: N802
+            if self._web():
+                return
             if self.path not in ("/v1/chat/completions", "/chat/completions"):
                 self._proxy("POST")
                 return
@@ -1088,8 +1675,22 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
                     note = working_note(request)
                     request, info = handoff.prepare_waiting(request, lambda: on_text(note), keepalive)
                     on_text(done_note(info) or "")
+                turn = None
+                on = web.wanted(request)
+                if on is not None:
+                    lock = threading.Lock()
+
+                    def emit(obj: dict) -> None:
+                        with lock:
+                            self.wfile.write(b"data: " + json.dumps(dict(base, object="chat.completion.chunk",
+                                                                         choices=[], x_web=obj),
+                                                                    ensure_ascii=False).encode("utf-8") + b"\n\n")
+                            self.wfile.flush()
+                    from .handoff import language_of as lang_of
+                    turn = web.Turn(web.load_settings(home), emit, ask=on.get("ask") is not False,
+                                    lang=lang_of(request.get("messages") or []))
                 try:
-                    completion = orchestra.answer(request, on_text=on_text)
+                    completion = orchestra.answer(request, on_text=on_text, web_turn=turn)
                     self._said(completion)
                     end["x_conductor"] = completion["x_conductor"]  # who was asked, on the last chunk
                 except (ValueError, urllib.error.URLError) as e:
@@ -1144,7 +1745,9 @@ def format_team(seats: list[Seat]) -> str:
             from .imagegen import MEDIA_MODELS, engine_of
             runner = "ComfyUI" if any(x["id"] == m.model.lower() and engine_of(x) == "comfyui"
                                       for x in MEDIA_MODELS) else "stable-diffusion.cpp"
-            lines.append(f"  {who:<28} {m.gpu:<8} {m.model}  {what} ({runner})  (port {m.port})")
+            where = _rpc_host(s.device) if s.remote else m.gpu
+            there = f", on the other PC's largest card" if s.remote else ""
+            lines.append(f"  {who:<28} {where:<8} {m.model}  {what} ({runner}{there})  (port {m.port})")
             continue
         if s.remote:
             lines.append(f"  {who:<28} {_rpc_host(s.device):<8} {m.model}  on the other PC ({s.device.name}; "
@@ -1215,6 +1818,18 @@ class Pick:
     seat: list = field(default_factory=list)  # the cards it runs on
 
 
+JOINED_CONDUCTOR_GAIN = 1.5  # the same model on joined cards takes them when it runs this much faster
+
+
+def _better_conductor(joined: Pick, alone: Pick) -> bool:
+    """Whether the conductor on joined cards beats the one on the largest seat: a better-ranked model, or
+    the same one at least ``JOINED_CONDUCTOR_GAIN`` times as fast (its experts on the cards, not in RAM)."""
+    a, b = joined.entry.get("rank", 999), alone.entry.get("rank", 999)
+    if a != b:
+        return a < b
+    return joined.speed >= alone.speed * JOINED_CONDUCTOR_GAIN
+
+
 def _seats_of(devices: list[Device]) -> list[list[Device]]:
     """Where a member can sit: each card of this PC alone, and each other PC that runs models itself
     with all of its cards (its worker plans the model on them)."""
@@ -1238,7 +1853,9 @@ def pick_team(entries: list[dict], devices: list[Device], host: Host, context: i
               painters: list[dict] | None = None) -> tuple[Team, list[Pick]]:
     """A team for these cards: the strongest model that can conduct on the largest card (decided
     2026-11-26), then on each other card, largest first, the best model for the next field
-    (code, reasoning, general, general, ...).
+    (code, reasoning, general, general, ...). The conductor runs on several of this PC's cards joined
+    instead when that gives a better-ranked model, or the same one 1.5 times as fast, and someone is left
+    to direct (2026-12-03: with the RTX 4090 making the videos, the E5's two cards conduct together).
 
     "Best" is the catalog's rank among the models that fit the card alone and reach a minimum speed;
     a model known for the field (``ROLE_HINTS``) comes before others. An agent has at least
@@ -1250,7 +1867,8 @@ def pick_team(entries: list[dict], devices: list[Device], host: Host, context: i
     With ``have(entry)`` (the model is downloaded on this PC), a card of this PC gets a model that is
     here whenever one fits it fast enough, so that starting downloads nothing (decided
     2026-11-26: 手元優先); ``better`` tells what the list would pick without that. A PC that runs its member
-    itself fetches the model there, so its seat is picked by rank alone.
+    itself gets, the same way, a model its worker says is downloaded there (``Device.pc_models``); an older
+    worker that does not say is picked for by rank alone.
     """
     from .plan import PlanError
 
@@ -1263,7 +1881,11 @@ def pick_team(entries: list[dict], devices: list[Device], host: Host, context: i
     if len(seats) < (1 if painters else 2):  # a conductor and a picture member are a team too
         raise ValueError("conductor mode needs at least two cards (or another PC that runs models itself); "
                          f"there {'is one' if seats else 'are none'}")
-    ranked = sorted(entries, key=lambda e: e.get("rank", 999))
+    # an uncensored version is never put in the team by itself, as ``recommend.pick`` never picks one
+    # (2026-12-04: tool calls and Japanese of the small uncensored models are not checked); the user
+    # can still choose one by hand (``--team``)
+    ranked = sorted((e for e in entries if catalogs.UNCENSORED not in catalogs.tags_of(e)),
+                    key=lambda e: e.get("rank", 999))
     ram = host.ram_bytes
     profiles: dict[str, object] = {}
 
@@ -1284,20 +1906,41 @@ def pick_team(entries: list[dict], devices: list[Device], host: Host, context: i
                 continue
             try:
                 model = profile_once(entry)
-                plan = make_plan(model, seat, replace(host, ram_bytes=max(0, ram)), context=context)
+                # a PC that runs its member itself uses none of this PC's RAM: the RAM other members
+                # took here must not keep its plan from being made (r4, 2026-12-03: the E5's members
+                # left 3 GiB, and the laptop's own Qwen3.6 was skipped)
+                there = seat[0].is_remote and seat[0].pc_ram_bytes is not None
+                plan = make_plan(model, seat, replace(host, ram_bytes=host.ram_bytes if there else max(0, ram)),
+                                 context=context)
             except (PlanError, LookupError, OSError, ValueError):
                 continue
             speed = getattr(plan, "tokens_per_second", 0.0)
             if seat[0].is_remote and getattr(plan, "on_other_pc", None) is not None:
                 speed = plan.tokens_per_second_on_other_pc
+            elif seat[0].is_remote and seat[0].pc_ram_bytes is not None:
+                continue  # that PC runs its member itself, and it would not fit there
             if speed >= min_speed:
                 return Pick(entry, plan, speed, seat)
         return None
 
+    def here_on(seat: list[Device]) -> Callable[[dict], bool] | None:
+        """Whether a model is downloaded where this seat runs it: on this PC (``have``), or on the other
+        PC as its worker tells (decided 2026-12-02: a laptop's own Qwen3.6 rather than a download)."""
+        if have is None:
+            return None
+        if not seat[0].is_remote:
+            return have
+        told = [m for d in seat if d.pc_models is not None for m in d.pc_models]
+        if not told and all(d.pc_models is None for d in seat):
+            return None  # an older worker: picked by rank alone, as before
+        there = set(told)
+        return lambda e: e["id"] in there
+
     def choose(seat: list[Device], min_speed: float, *wants) -> Pick | None:
         """The first of ``wants`` that something fits, among the downloaded models first."""
-        local = have is not None and not seat[0].is_remote
-        for only in (((have,) if strict else (have, None)) if local else (None,)):
+        here = here_on(seat)
+        local = here is not None and not seat[0].is_remote
+        for only in (((here,) if strict and local else (here, None)) if here is not None else (None,)):
             for want in wants:
                 pick = fits(seat, min_speed, (lambda e, w=want, o=only: w(e) and o(e)) if only else want)
                 if pick is not None:
@@ -1312,10 +1955,26 @@ def pick_team(entries: list[dict], devices: list[Device], host: Host, context: i
 
     strict = False  # True: this PC's cards take downloaded models only
     head = choose(seats[0], CONDUCTOR_MIN_SPEED, can_conduct)
+    # The conductor on several of this PC's cards joined, when that runs a better model (or the same one
+    # much faster) than the largest seat alone, and a member is still left for the other seats or the
+    # picture and video members (2026-12-03: the E5's two 2080 SUPERs joined conduct and the RTX 4090
+    # makes the videos; r8 the same day, gpt-oss-20b on both cards, 83-87 tok/s, was the best E5 conductor)
+    local = sorted((s[0] for s in seats if not s[0].is_remote), key=lambda d: d.usable_bytes, reverse=True)
+    for n in range(2, len(local) + 1):
+        joined = local[:n]
+        if len(seats) - n < (0 if painters else 1):
+            break  # nobody left to direct
+        if head is not None and _vram(joined) <= _vram(head.seat):
+            continue
+        pick = choose(joined, CONDUCTOR_MIN_SPEED, can_conduct)
+        if pick is not None and (head is None or _better_conductor(pick, head)):
+            head = pick
     if head is None:
         raise ValueError(f"no model in the list can conduct on {seats[0][0].name} at {CONDUCTOR_MIN_SPEED:g} "
                          "tokens/s or more (`catalog --update` reads the models' sizes first)")
-    if not seats[0][0].is_remote:
+    taken = {id(d) for d in head.seat}
+    seats = [head.seat] + [s for s in seats if not any(id(d) in taken for d in s)]
+    if not head.seat[0].is_remote:
         ram -= getattr(head.plan, "cpu_bytes", 0)
 
     def staff(rest: list[list[Device]], ram_left: int, smallest: float, merge: bool = True):
@@ -1399,7 +2058,7 @@ def pick_team(entries: list[dict], devices: list[Device], host: Host, context: i
                           [held_devices[i]]))
     if not agents:
         raise ValueError("no model fits the other cards fast enough to be an agent")
-    data = {"conductor": {"model": head.entry["id"], "gpu": gpu_name(seats[0]), "think": False},
+    data = {"conductor": {"model": head.entry["id"], "gpu": gpu_name(head.seat), "think": False},
             "agents": agents}
     # One member reads the pictures the user attaches: the conductor when its model can (on another PC,
     # that PC's worker loads the projector), else the first agent whose model can. Its projector takes
@@ -1470,6 +2129,14 @@ def run_info(seats: list[Seat], host: str, port: int) -> dict:
             "stages": stages, "members": members}
 
 
+def _media_download_gib(m: Member) -> float:
+    """What starting a picture or video member on this PC downloads first (0 when its files are here)."""
+    from .imagegen import download_gib, find_files, find_model
+
+    model = find_model(m.model, "image" if m.is_image else "video")
+    return 0.0 if find_files(model) is not None else round(download_gib(model), 1)
+
+
 def team_state(team: Team, picks: list[Pick], pcs: dict[str, str], better: list[dict] | None = None) -> dict:
     """The picked team as the app's ``state`` shows it (``appstate``): ``pcs`` names the PC behind
     each RPC endpoint."""
@@ -1484,6 +2151,7 @@ def team_state(team: Team, picks: list[Pick], pcs: dict[str, str], better: list[
             "pc": (pcs.get(d.rpc, d.rpc) if remote else "this PC") if d is not None else "this PC",
             "speed": round(p.speed, 1), "think": bool(m.think),
             "file_gib": p.entry.get("file_gib"),
+            "download_gib": _media_download_gib(m) if m.is_media and not remote else 0.0,
         })
     return {"members": members, "delegate": team.delegate, "error": None, "better": list(better or [])}
 

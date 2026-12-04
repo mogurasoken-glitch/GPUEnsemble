@@ -147,6 +147,14 @@ namespace GPUEnsembleApp
             return b;
         }
 
+        /// <summary>A check box with its text; <paramref name="changed"/> gets the new value when the user clicks it.</summary>
+        public static Check Check(string text, bool on, Action<bool> changed)
+        {
+            var c = new Check(on) { Text = text };
+            c.Click += (s, e) => changed(!c.On);
+            return c;
+        }
+
         public static Card Card(Color? back = null, Color? border = null, Color? band = null) => new Card(back ?? Surface, border ?? Line, band);
 
         public static FlowLayoutPanel Row(params Control[] controls)
@@ -333,6 +341,78 @@ namespace GPUEnsembleApp
                 using (var p = new Pen(Ui.Gold, Ui.Px(2)))
                 using (var path = Ui.Round(new RectangleF(Ui.Px(2), Ui.Px(2), Width - Ui.Px(5), Height - Ui.Px(5)), (Height - Ui.Px(4)) / 2f))
                     g.DrawPath(p, path);
+        }
+    }
+
+    /// <summary>A check box drawn in the window's colors (a gold box with a tick when on), with its text beside it.</summary>
+    sealed class Check : Control
+    {
+        bool hover;
+        public bool On { get; }
+
+        public Check(bool on)
+        {
+            On = on;
+            Font = Ui.Body;
+            Margin = new Padding(0, Ui.Px(6), Ui.Px(10), 0);
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint |
+                     ControlStyles.ResizeRedraw | ControlStyles.Selectable | ControlStyles.StandardClick, true);
+            SetStyle(ControlStyles.StandardDoubleClick, false);
+        }
+
+        int Box => Ui.Px(18);
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            var size = TextRenderer.MeasureText(Text, Font);
+            Size = new Size(Box + Ui.Px(10) + size.Width, Math.Max(Box, size.Height) + Ui.Px(8));
+            Invalidate();
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override bool IsInputKey(Keys keyData) => keyData == Keys.Space || base.IsInputKey(keyData);
+
+        protected override void OnKeyUp(KeyEventArgs e)
+        {
+            base.OnKeyUp(e);
+            if (Enabled && e.KeyCode == Keys.Space) OnClick(EventArgs.Empty);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e) => e.Graphics.Clear(Ui.Behind(this));
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var top = (Height - Box) / 2f;
+            var r = new RectangleF(0.5f, top + 0.5f, Box - 1, Box - 1);
+            var fill = !Enabled ? Ui.Soft : On ? Ui.Theme.Button : hover ? Ui.Soft : Ui.Surface;
+            var edge = !Enabled ? Ui.Line : On ? Ui.Theme.Button : hover || Focused ? Ui.Gold : Ui.Line2;
+            using (var path = Ui.Round(r, Ui.Px(4)))
+            {
+                using (var b = new SolidBrush(fill)) g.FillPath(b, path);
+                using (var p = new Pen(edge, Focused && ShowFocusCues ? Ui.Px(2) : 1)) g.DrawPath(p, path);
+            }
+            if (On)
+                using (var p = new Pen(Enabled ? Ui.Theme.ButtonText : Ui.Idle, Ui.Px(2)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                    g.DrawLines(p, new[] { new PointF(r.X + Box * 0.24f, top + Box * 0.52f), new PointF(r.X + Box * 0.43f, top + Box * 0.70f),
+                                           new PointF(r.X + Box * 0.77f, top + Box * 0.32f) });
+            var text = new Rectangle(Box + Ui.Px(10), 0, Width - Box - Ui.Px(10), Height);
+            TextRenderer.DrawText(g, Text, Font, text, Enabled ? Ui.Ink : Ui.Idle, Ui.Behind(this),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
         }
     }
 
@@ -559,6 +639,197 @@ namespace GPUEnsembleApp
                 InterpolationColors = new ColorBlend { Colors = new[] { Ui.GpuColor(2), Ui.GpuColor(1), Ui.GpuColor(0) }, Positions = new[] { 0f, 0.5f, 1f } },
             })
                 e.Graphics.FillRectangle(b, ClientRectangle);
+        }
+    }
+
+    /// <summary>One entry of a <see cref="Picker"/>'s list: its text, a note on the right (speed, download), and whether it can
+    /// be chosen. An entry with no action is a heading.</summary>
+    sealed class PickerItem
+    {
+        public PickerItem(string text, string note = "", Action? chosen = null, bool on = false, bool enabled = true)
+        {
+            Text = text; Note = note; Chosen = chosen; On = on; Enabled = enabled;
+        }
+        public string Text { get; }
+        public string Note { get; }
+        public Action? Chosen { get; }
+        public bool On { get; }
+        public bool Enabled { get; }
+    }
+
+    /// <summary>
+    /// A choice from a list, drawn in the window's colors: a box with the chosen entry and an arrow, which opens the list
+    /// under it (a menu in the window's colors; the system's combo box keeps its light list in the dark look).
+    /// </summary>
+    sealed class Picker : Control
+    {
+        readonly Func<System.Collections.Generic.IEnumerable<PickerItem>> items;
+        bool hover;
+
+        public Picker(string text, int width, Func<System.Collections.Generic.IEnumerable<PickerItem>> items)
+        {
+            this.items = items;
+            Text = text;
+            Font = Ui.Body;
+            Size = new Size(width, Ui.Px(34));
+            Margin = new Padding(0, 0, 0, Ui.Px(6));
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint |
+                     ControlStyles.ResizeRedraw | ControlStyles.Selectable | ControlStyles.StandardClick, true);
+            SetStyle(ControlStyles.StandardDoubleClick, false);
+        }
+
+        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override bool IsInputKey(Keys keyData) => keyData == Keys.Enter || keyData == Keys.Space || keyData == Keys.Down || base.IsInputKey(keyData);
+
+        protected override void OnKeyUp(KeyEventArgs e)
+        {
+            base.OnKeyUp(e);
+            if (Enabled && (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space || e.KeyCode == Keys.Down)) Open();
+        }
+
+        protected override void OnClick(EventArgs e) { base.OnClick(e); if (Enabled) Open(); }
+
+        /// <summary>Opens the list (as a click does).</summary>
+        public void Open()
+        {
+            // as wide as the window lets it be: a model's note (speed, RAM, download) was cut at 520 px (E5, 2026-12-04)
+            var room = FindForm() is Form f && f.IsHandleCreated ? f.ClientSize.Width - Ui.Px(16) : 0;
+            var menu = new ContextMenuStrip
+            {
+                Renderer = new MenuLook(),
+                ShowImageMargin = false,
+                ShowCheckMargin = true,
+                BackColor = Ui.Surface,
+                ForeColor = Ui.Ink,
+                Font = Ui.Body,
+                MaximumSize = new Size(Math.Max(Width, Math.Max(Ui.Px(520), room)), Screen.FromControl(this).WorkingArea.Height - Ui.Px(40)),
+            };
+            foreach (var it in items())
+            {
+                if (it.Chosen == null)
+                {
+                    if (menu.Items.Count > 0) menu.Items.Add(new ToolStripSeparator());
+                    menu.Items.Add(new ToolStripLabel(it.Text) { ForeColor = Ui.Muted, Font = Ui.Small, Margin = new Padding(Ui.Px(8), Ui.Px(2), 0, Ui.Px(2)) });
+                    continue;
+                }
+                var chosen = it.Chosen;
+                var form = FindForm();
+                var item = new ToolStripMenuItem(it.Text)
+                {
+                    Checked = it.On,
+                    Enabled = it.Enabled,
+                    ForeColor = it.Enabled ? Ui.Ink : Ui.Idle,
+                    ShortcutKeyDisplayString = it.Note,
+                    ShowShortcutKeys = it.Note.Length > 0,
+                };
+                // run after the list has closed, by the window: the page is drawn again then, and this box with it
+                item.Click += (s, e) => { if (form != null && !form.IsDisposed && form.IsHandleCreated) form.BeginInvoke(chosen); };
+                menu.Items.Add(item);
+            }
+            var owner = FindForm();
+            menu.Closed += (s, e) =>
+            {
+                if (open == menu) open = null;
+                if (owner != null && !owner.IsDisposed && owner.IsHandleCreated) owner.BeginInvoke(new Action(menu.Dispose));
+            };
+            open = menu;
+            // inside the window when it can be: a long list (model names with speed and RAM) ran past its right edge
+            var x = 0;
+            var owner2 = FindForm();
+            if (owner2 != null)
+            {
+                var right = owner2.RectangleToScreen(owner2.ClientRectangle).Right;
+                var left = PointToScreen(Point.Empty).X;
+                var wide = menu.GetPreferredSize(Size.Empty).Width;
+                if (left + wide > right) x = Math.Max(-left + owner2.RectangleToScreen(owner2.ClientRectangle).Left, right - wide - left);
+            }
+            menu.Show(this, new Point(x, Height));
+        }
+
+        /// <summary>The list shown now, closed when the page is drawn again (its choices may be out of date then).</summary>
+        ContextMenuStrip? open;
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && open != null)
+            {
+                var menu = open;
+                open = null;
+                try { menu.Close(); menu.Dispose(); } catch (Exception) { }
+            }
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e) => e.Graphics.Clear(Ui.Behind(this));
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            var fill = !Enabled ? Ui.Soft : hover ? Ui.Soft : Ui.Surface;
+            var edge = Focused || hover ? Ui.Gold : Ui.Line2;
+            using (var path = Ui.Round(r, Ui.Px(6)))
+            {
+                using (var b = new SolidBrush(fill)) g.FillPath(b, path);
+                using (var p = new Pen(edge, Focused && ShowFocusCues ? Ui.Px(2) : 1)) g.DrawPath(p, path);
+            }
+            var arrow = Ui.Px(22);
+            var text = new Rectangle(Ui.Px(10), 0, Width - Ui.Px(10) - arrow, Height);
+            TextRenderer.DrawText(g, Text, Font, text, Enabled ? Ui.Ink : Ui.Idle, fill,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            var cx = Width - arrow / 2f - Ui.Px(4);
+            var cy = Height / 2f;
+            var s = Ui.Px(4);
+            using (var b = new SolidBrush(Enabled ? Ui.Muted : Ui.Idle))
+                g.FillPolygon(b, new[] { new PointF(cx - s, cy - s / 2f), new PointF(cx + s, cy - s / 2f), new PointF(cx, cy + s / 2f + 1) });
+        }
+
+        /// <summary>The list in the window's colors, with a gold tick on the chosen entry (the system's is black).</summary>
+        sealed class MenuLook : ToolStripProfessionalRenderer
+        {
+            public MenuLook() : base(new MenuColors()) { RoundedEdges = false; }
+
+            protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+            {
+                var r = e.ImageRectangle;
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var p = new Pen(Ui.Gold, Ui.Px(2)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                    g.DrawLines(p, new[] { new PointF(r.X + r.Width * 0.2f, r.Y + r.Height * 0.52f), new PointF(r.X + r.Width * 0.42f, r.Y + r.Height * 0.74f),
+                                           new PointF(r.X + r.Width * 0.82f, r.Y + r.Height * 0.28f) });
+            }
+
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            {
+                e.TextColor = e.Item.Enabled ? e.Item.ForeColor : Ui.Idle;
+                base.OnRenderItemText(e);
+            }
+        }
+
+        /// <summary>The list's colors: the window's surface, its lines, and a soft highlight.</summary>
+        sealed class MenuColors : ProfessionalColorTable
+        {
+            public override Color ToolStripDropDownBackground => Ui.Surface;
+            public override Color MenuBorder => Ui.Line2;
+            public override Color MenuItemBorder => Ui.Gold;
+            public override Color MenuItemSelected => Ui.Soft;
+            public override Color MenuItemSelectedGradientBegin => Ui.Soft;
+            public override Color MenuItemSelectedGradientEnd => Ui.Soft;
+            public override Color ImageMarginGradientBegin => Ui.Surface;
+            public override Color ImageMarginGradientMiddle => Ui.Surface;
+            public override Color ImageMarginGradientEnd => Ui.Surface;
+            public override Color CheckBackground => Ui.Soft;
+            public override Color CheckSelectedBackground => Ui.Soft;
+            public override Color CheckPressedBackground => Ui.Soft;
+            public override Color SeparatorDark => Ui.Line;
+            public override Color SeparatorLight => Ui.Surface;
         }
     }
 }

@@ -219,7 +219,11 @@ class EngineCommandTest(unittest.TestCase):
 
     def test_other_models_and_other_cards_are_refused(self) -> None:
         devs, _ = load_rig(RIG)
-        with self.assertRaisesRegex(PlanError, "gpt-oss models only"):
+        llama = ModelProfile("l", "llama", [LayerProfile(GIB // 4, 0, 4096)] * 4, GIB // 4, GIB // 8)
+        with self.assertRaisesRegex(PlanError, "Qwen3.5 models only .this one is llama."):
+            engine_command(llama, devs, 4096)
+        # a model without experts has nothing to leave in RAM: it has to fit on the cards whole
+        with self.assertRaisesRegex(PlanError, "too small"):
             engine_command(QWEN, devs, 4096)
         with self.assertRaisesRegex(PlanError, "NVIDIA card in this PC"):
             engine_command(GPT_OSS, [Device("v", 16 * GIB, 300e9, llama_device="Vulkan0")], 4096)
@@ -227,6 +231,74 @@ class EngineCommandTest(unittest.TestCase):
             engine_command(GPT_OSS, [Device("r", 24 * GIB, 800e9, llama_device="CUDA0", rpc="10.0.0.2:50052")], 4096)
         with self.assertRaisesRegex(PlanError, "too small"):
             engine_command(GPT_OSS, [Device("tiny", 3 * GIB, 100e9, llama_device="CUDA0")], 4096)
+
+    def test_a_qwen3_model_without_experts_is_on_the_cards_whole(self) -> None:
+        dense = ModelProfile("q", "qwen3", [LayerProfile(GIB // 4, 0, 4096)] * 8, GIB // 4, GIB // 8)
+        cards = [Device("a", 8 * GIB, 300e9, llama_device="CUDA0"), Device("b", 8 * GIB, 300e9, llama_device="CUDA1")]
+        cmd = engine_command(dense, cards, 4096, placement=engine_placement(dense, cards, 4096, ram_bytes=4 * GIB))
+        # on one card when it holds the model: every change of card costs a generated token time (experiment 74)
+        self.assertEqual((arg(cmd, "--devices"), arg(cmd, "--layers")), ("CUDA1", "9"))
+        self.assertNotIn("--alternate", cmd.args)
+        # else a run of layers for each card, not the cards in turn
+        big = ModelProfile("q", "qwen3", [LayerProfile(GIB // 2, 0, 4096)] * 20, GIB // 4, GIB // 8)
+        p = engine_placement(big, cards, 4096)
+        self.assertEqual([c.layers for c in p.cards], [list(range(0, 11)), list(range(11, 20))])
+        two = engine_command(big, cards, 4096, placement=p)
+        self.assertEqual((arg(two, "--devices"), arg(two, "--layers")), ("CUDA0,CUDA1", "11,10"))
+        self.assertNotIn("--alternate", two.args)
+        self.assertEqual(arg(cmd, "--ring"), "0")
+        self.assertNotIn("--host-experts", cmd.args)
+        self.assertEqual(cmd.cpu_expert_layers, [])
+        self.assertNotIn("--gen-device", cmd.args)
+        self.assertFalse(any("too small" in n for n in cmd.notes), cmd.notes)
+
+    def test_a_recurrent_layers_state_is_counted_on_its_card(self) -> None:
+        with_state = ModelProfile("h", "qwen35", [LayerProfile(GIB // 4, 0, 1024, GIB // 8)] * 8, GIB // 4, GIB // 8)
+        cards = [Device("a", 8 * GIB, 300e9, llama_device="CUDA0"), Device("b", 8 * GIB, 300e9, llama_device="CUDA1")]
+        p = engine_placement(with_state, cards, 4096)
+        self.assertEqual([c.kv_bytes for c in p.cards], [8 * (4096 * 1024 + GIB // 8)])  # (on one card: it holds the model)
+
+    def test_no_keep_awake_kernel_for_states_on_one_card(self) -> None:
+        # Qwen3.5-9B on one card with GPUE_AWAKE ended in the warm-up (the E5, 2026-12-04); gpt-oss keeps it.
+        one = [Device("b", 8 * GIB, 300e9, llama_device="CUDA1")]
+        with_state = ModelProfile("h", "qwen35", [LayerProfile(GIB // 4, 0, 1024, GIB // 8)] * 8, GIB // 4, GIB // 8)
+        self.assertNotIn("GPUE_AWAKE", engine_command(with_state, one, 4096).env)
+        without = ModelProfile("g", "gpt-oss", [LayerProfile(GIB // 4, 0, 1024)] * 8, GIB // 4, GIB // 8)
+        self.assertIn("GPUE_AWAKE", engine_command(without, one, 4096).env)
+
+    def test_a_model_with_experts_and_states_is_not_gathered(self) -> None:
+        cards = [Device("a", 8 * GIB, 300e9, llama_device="CUDA0"), Device("b", 8 * GIB, 300e9, llama_device="CUDA1")]
+        for arch, state, gathered in (("qwen3moe", 0, True), ("qwen35moe", 2451456, False)):
+            moe = ModelProfile("q", arch, [LayerProfile(GIB // 64, GIB, 2048, state)] * 24, GIB // 4, GIB // 8,
+                               n_expert=128, n_expert_used=8)
+            cmd = engine_command(moe, cards, 4096, placement=engine_placement(moe, cards, 4096, ram_bytes=64 * GIB))
+            self.assertEqual("--gen-device" in cmd.args, gathered, arch)
+            self.assertIn("--host-experts", cmd.args)
+
+    def test_a_model_with_experts_and_states_takes_a_run_of_layers_on_each_card(self) -> None:
+        # (measured: Qwen3.6-35B-A3B generated 29.0 tokens/s in two runs against 24.7 in turn, experiment 80)
+        cards = [Device("a", 8 * GIB, 300e9, llama_device="CUDA0"), Device("b", 8 * GIB, 300e9, llama_device="CUDA1")]
+        moe = ModelProfile("q", "qwen35moe", [LayerProfile(GIB // 64, GIB, 2048, 2451456)] * 25, GIB // 4, GIB // 8,
+                           n_expert=128, n_expert_used=8)
+        p = engine_placement(moe, cards, 4096, ram_bytes=64 * GIB)
+        self.assertFalse(p.alternate)
+        self.assertEqual([c.layers for c in p.cards], [list(range(13)), list(range(13, 25))])
+        self.assertTrue(all(c.expert_layers for c in p.cards))  # both cards hold experts, the last layers of each run
+        self.assertEqual(p.cards[0].expert_layers[-1], 12)
+        cmd = engine_command(moe, cards, 4096, placement=p)
+        self.assertNotIn("--alternate", cmd.args)
+        self.assertEqual(cmd.args[cmd.args.index("--layers") + 1], "13,13")  # (the last count holds the output too)
+        turn = ModelProfile("q", "qwen3moe", [LayerProfile(GIB // 64, GIB, 2048)] * 25, GIB // 4, GIB // 8,
+                            n_expert=128, n_expert_used=8)
+        self.assertTrue(engine_placement(turn, cards, 4096, ram_bytes=64 * GIB).alternate)
+
+    def test_a_qwen3_model_with_experts_is_placed_as_gpt_oss_is(self) -> None:
+        moe = ModelProfile("q", "qwen3moe", [LayerProfile(GIB // 64, GIB, 2048)] * 24, GIB // 4, GIB // 8,
+                           n_expert=128, n_expert_used=8)
+        cards = [Device("a", 8 * GIB, 300e9, llama_device="CUDA0"), Device("b", 8 * GIB, 300e9, llama_device="CUDA1")]
+        cmd = engine_command(moe, cards, 4096, placement=engine_placement(moe, cards, 4096, ram_bytes=64 * GIB))
+        self.assertIn("--host-experts", cmd.args)
+        self.assertTrue(cmd.cpu_expert_layers)
 
     def test_threads_stay_at_what_was_measured(self) -> None:
         devs, _ = load_rig(RIG)
@@ -352,10 +424,20 @@ class UpWithOwnEngineTest(unittest.TestCase):
             mock.patch.object(cli, "_load_model", return_value=GPT_OSS),
             mock.patch.object(cli, "run", return_value=0),
             mock.patch.object(cli.cardkick, "display_cards", return_value=[]),
+            # the proxy with the chat page (and the handoff) takes the user's port; gpue-server listens behind it
+            mock.patch.object(cli.handoff, "start_front", side_effect=self.fake_front),
+            mock.patch.object(cli.handoff, "free_port", return_value=18080),
+            mock.patch.object(cli, "engine_features", return_value={"park", "gen-threads", "count"}),
         ]
+        self.fronts: list[dict] = []
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+
+    def fake_front(self, listen, backend_port, context, home, log=None, page=None, carry=True, root=True):
+        self.fronts.append({"listen": listen, "backend_port": backend_port, "context": context, "page": page,
+                            "carry": carry, "root": root})
+        return mock.Mock(handoff=None)
 
     def up(self, *args: str) -> tuple[int, str]:
         err = io.StringIO()
@@ -375,10 +457,19 @@ class UpWithOwnEngineTest(unittest.TestCase):
         self.assertEqual(exe, "/opt/gpue/gpue-server")
         self.assertIn("--alternate", command.args)
         self.assertEqual(arg(command, "--host-experts"), "0-30")
-        # nothing of llama-server's own options
-        self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "8080", "-a", "gpt-oss-120b"])
+        # nothing of llama-server's own options; it listens behind the proxy that has the user's port
+        self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "18080", "-a", "gpt-oss-120b"])
+        self.assertEqual(cli.run.call_args.kwargs["public"], ("127.0.0.1", 8080))
         self.assertIn("beta", err)
         self.assertIn("starting gpue-server", err)
+        # the proxy brings the chat page gpue-server does not have, and carries long chats on
+        self.assertEqual(len(self.fronts), 1)
+        self.assertEqual(self.fronts[0]["listen"], ("127.0.0.1", 8080))
+        self.assertEqual(self.fronts[0]["context"], 12288)
+        self.assertIn("<title>GPUEnsemble Chat</title>", self.fronts[0]["page"])
+        self.assertTrue(self.fronts[0]["carry"])
+        self.assertIn("chat at http://127.0.0.1:8080/chat", err)
+        self.assertIn("long chats are carried on: past", err)
         cli.setup.assert_not_called()  # llama.cpp is not installed for it
         self.assertEqual(command.path_first, [])
         # the table is the engine's own placement, not llama.cpp's plan
@@ -485,6 +576,25 @@ class UpWithOwnEngineTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(cli.run.call_count, 1)
 
+    def test_the_chat_page_stays_when_long_chats_are_not_carried_on(self) -> None:
+        # --no-handoff, and a gpue-server from before it could count tokens (v0.1.2, v0.1.3) or that says nothing
+        for features, args, why in (({"park", "count"}, ["--no-handoff"], None),
+                                    ({"park", "gen-threads"}, [], "cannot count tokens"),
+                                    (None, [], "cannot count tokens")):
+            self.fronts.clear()
+            with mock.patch.object(cli, "engine_features", return_value=features):
+                code, err = self.up("--model", "gpt-oss-120b", "--ctx", "12288", "--engine", "own",
+                                    "--engine-exe", "/opt/gpue/gpue-server", *args)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(self.fronts), 1)
+            self.assertFalse(self.fronts[0]["carry"])
+            self.assertIn("<title>GPUEnsemble Chat</title>", self.fronts[0]["page"])
+            self.assertNotIn("long chats are carried on: past", err)
+            if why:
+                self.assertIn(why, err)
+            else:
+                self.assertNotIn("cannot count tokens", err)
+
     def test_a_card_on_another_pc_needs_a_gpue_server_with_rpc(self) -> None:
         devs, host = load_rig(RIG)
         host = dataclasses.replace(host, ram_bytes=56 * GIB)  # (room for the placement without the far card)
@@ -559,11 +669,87 @@ class UpWithOwnEngineTest(unittest.TestCase):
         cli.run.assert_not_called()
 
     def test_a_model_the_engine_cannot_run(self) -> None:
-        with mock.patch.object(cli, "_load_model", return_value=QWEN):
+        llama = ModelProfile("l", "llama", [LayerProfile(GIB // 4, 0, 4096)] * 4, GIB // 4, GIB // 8)
+        with mock.patch.object(cli, "_load_model", return_value=llama), \
+                mock.patch.object(cli, "engine_features", return_value={"park", "count", "qwen3"}):
             code, err = self.up("--model", "qwen3-32b", "--engine", "own", "--engine-exe", "/opt/gpue/gpue-server")
         self.assertEqual(code, 1)
-        self.assertIn("gpt-oss models only", err)
+        self.assertIn("Qwen3.5 models only (this one is llama)", err)
         cli.run.assert_not_called()
+
+    DENSE = ModelProfile("q", "qwen3", [LayerProfile(GIB // 4, 0, 4096)] * 8, GIB // 4, GIB // 8)
+
+    def test_a_qwen3_model_starts_when_asked_for(self) -> None:
+        with mock.patch.object(cli, "_load_model", return_value=self.DENSE), \
+                mock.patch.object(cli, "engine_features", return_value={"park", "count", "qwen3"}):
+            code, err = self.up("--model", "qwen3-32b", "--ctx", "4096", "--engine", "own",
+                                "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(cli.run.call_args.args[0], "/opt/gpue/gpue-server")
+        self.assertEqual(arg(cli.run.call_args.args[1], "--ring"), "0")
+
+    def test_an_older_gpue_server_reads_gpt_oss_only(self) -> None:
+        with mock.patch.object(cli, "_load_model", return_value=self.DENSE), \
+                mock.patch.object(cli, "engine_features", return_value={"park", "count"}):
+            code, err = self.up("--model", "qwen3-32b", "--ctx", "4096", "--engine", "own",
+                                "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(code, 1)
+        self.assertIn("older build that does not read qwen3 models", err)
+        cli.run.assert_not_called()
+
+    def test_a_qwen35_model_needs_a_build_that_says_so(self) -> None:
+        hybrid = ModelProfile("h", "qwen35", [LayerProfile(GIB // 4, 0, 1024, 2451456)] * 8 + [LayerProfile(0, 0, 0)],
+                              GIB // 4, GIB // 8)
+        for words, code in (({"park", "count", "qwen3"}, 1), ({"park", "count", "qwen3", "qwen35"}, 0)):
+            with mock.patch.object(cli, "_load_model", return_value=hybrid), \
+                    mock.patch.object(cli, "engine_features", return_value=words):
+                got, err = self.up("--model", "qwen3-32b", "--ctx", "4096", "--engine", "own",
+                                   "--engine-exe", "/opt/gpue/gpue-server")
+            self.assertEqual(got, code, err)
+        self.assertNotIn("does not read", err)
+        # the block at the end that only predicts tokens further ahead is not placed: 8 layers and the output
+        self.assertEqual(sum(int(c) for c in arg(cli.run.call_args.args[1], "--layers").split(",")), 9)
+
+    def test_auto_keeps_llama_cpp_for_a_kind_of_model_not_checked_yet(self) -> None:
+        # (what the app asks for: the own engine by itself only where it was measured on real cards)
+        with mock.patch.object(cli, "_load_model", return_value=self.DENSE), \
+                mock.patch.object(cli, "engine_features", return_value={"park", "count", "qwen3"}) as features:
+            code, err = self.up("--model", "qwen3-32b", "--ctx", "4096", "--engine", "auto",
+                                "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(code, 0, err)
+        self.assertIn("llama-server", cli.run.call_args.args[0])
+        self.assertNotIn("own engine", err)  # (a model of the list: nothing to say, as before)
+        features.assert_not_called()
+
+    HYBRID = ModelProfile("h", "qwen35", [LayerProfile(GIB // 4, 0, 1024, 2451456)] * 8 + [LayerProfile(0, 0, 0)],
+                          GIB // 4, GIB // 8)
+
+    def test_auto_takes_the_own_engine_for_a_qwen35_model(self) -> None:
+        # (checked on real cards: Qwen3.5-9B gave llama.cpp's answers, experiment 74)
+        with mock.patch.object(cli, "_load_model", return_value=self.HYBRID), \
+                mock.patch.object(cli, "engine_features", return_value={"park", "count", "qwen3", "qwen35"}):
+            code, err = self.up("--model", "qwen3-32b", "--ctx", "4096", "--engine", "auto",
+                                "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(cli.run.call_args.args[0], "/opt/gpue/gpue-server")
+
+    def test_auto_leaves_a_qwen35_model_to_llama_cpp_with_an_older_gpue_server(self) -> None:
+        with mock.patch.object(cli, "_load_model", return_value=self.HYBRID), \
+                mock.patch.object(cli, "engine_features", return_value={"park", "count"}):
+            code, err = self.up("--model", "qwen3-32b", "--ctx", "4096", "--engine", "auto",
+                                "--engine-exe", "/opt/gpue/gpue-server")
+        self.assertEqual(code, 0, err)
+        self.assertIn("llama-server", cli.run.call_args.args[0])
+        self.assertIn("older build that does not read qwen35 models", err)
+
+    def test_what_auto_takes_and_whether_it_has_a_placement(self) -> None:
+        from gpuensemble_planner import ownengine
+        self.assertTrue(ownengine.runs("gpt-oss") and ownengine.runs("qwen35"))
+        self.assertFalse(ownengine.runs("qwen3") or ownengine.runs("qwen35moe") or ownengine.runs("llama"))
+        card = Device("RTX 2080 SUPER 8GB", 8 * GIB, 400e9, llama_device="CUDA0")
+        small = Device("small", 2 * GIB, 400e9, llama_device="CUDA0")
+        self.assertTrue(ownengine.fits(self.HYBRID, [card], 4096))
+        self.assertFalse(ownengine.fits(self.HYBRID, [small], 4096))  # (a model without experts: cards only)
 
     def test_llama_cpp_stays_the_default(self) -> None:
         code, err = self.up("--model", "gpt-oss-120b")

@@ -297,6 +297,41 @@ class ExampleProfilesTest(unittest.TestCase):
                 self.assertGreater(plan.tokens_per_second, 0)
 
 
+class SharedStagePricesTest(unittest.TestCase):
+    """``_make_plan`` prices each card's stages once for all card orders (and reuses the rows of
+    orders that start alike): the plans must be those of pricing every order on its own."""
+
+    def alone(self, model, devices, host, context, kv_type="f16"):
+        from gpuensemble_planner.plan import _orders, _plan_order
+        depth = context // 2
+        plans = []
+        for m in (["whole", "moe"] if model.is_moe else ["whole"]):
+            for order in _orders(devices):
+                p = _plan_order(model, order, host, context, m, kv_type, depth)  # no shared prices
+                if p is not None:
+                    plans.append(p)
+        return min(plans, key=lambda p: (p.cpu_layers > 0, p.seconds_per_token))
+
+    def test_same_plans_with_four_cards(self) -> None:
+        from gpuensemble_planner.plan import _make_plan
+        far = Device("far", int(24 * GIB), 750e9, rpc="10.0.0.2:50052", rpc_overhead=0.018)
+        small = Device("small", int(4 * GIB), 144e9, rpc="10.0.0.3:50052", rpc_overhead=0.003)
+        devices = rig()[1:] + [far, small]
+        devices[1].pcie_bandwidth = 1.6e9
+        cpu_host = dataclasses.replace(HOST, expert_path="cpu")
+        examples = [ModelProfile.from_json_file(os.path.join(EXAMPLES, n))
+                    for n in ("qwen3-32b-q4_k_m.json", "gpt-oss-120b.json", "qwen3-30b-a3b-q4_k_m.json")]
+        for model in [dense_model(48, 0.6), moe_model(36, 0.05, 1.6)] + examples:
+            for context in (4096, 32768):
+                with self.subTest(model=model.name, context=context):
+                    plan = _make_plan(model, devices, cpu_host, context, "auto", "f16", None)
+                    want = self.alone(model, devices, cpu_host, context)
+                    self.assertEqual([(s.device, s.first_layer, s.last_layer) for s in plan.stages],
+                                     [(s.device, s.first_layer, s.last_layer) for s in want.stages])
+                    self.assertEqual(plan.cpu_layers, want.cpu_layers)
+                    self.assertEqual(plan.seconds_per_token, want.seconds_per_token)
+
+
 class Phase0CalibrationTest(unittest.TestCase):
     """The E5 rig file is fitted to measurements; keep its estimates near them.
 

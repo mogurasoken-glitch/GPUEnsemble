@@ -311,11 +311,20 @@ def pull(entry: dict, base: str | None = None, token: str | None = None,
 _MMPROJ_ORDER = ("f16", "bf16", "q8_0", "f32")
 
 
+_PROJECTOR = re.compile(r"(?<![a-z0-9])mmproj(?![a-z0-9])")
+
+
+def is_projector(name: str) -> bool:
+    """Whether a file name is a projector's: ``mmproj`` as a word anywhere in it, as in
+    ``mmproj-Model-BF16.gguf`` or ``gemma-4-E4B-it-mmproj-BF16.gguf`` (llmfan46, 2026-12-04)."""
+    name = name.lower()
+    return name.endswith(".gguf") and bool(_PROJECTOR.search(name))
+
+
 def select_mmproj(files: list[RemoteFile]) -> RemoteFile:
     """A model repository's projector (``mmproj*.gguf``): the file that turns a picture into tokens the
     model reads, given to llama-server as ``--mmproj``. The top folder first, then F16, BF16, Q8_0, F32."""
-    found = [f for f in files
-             if f.path.rsplit("/", 1)[-1].lower().startswith("mmproj") and f.path.lower().endswith(".gguf")]
+    found = [f for f in files if is_projector(f.path.rsplit("/", 1)[-1])]
     if not found:
         raise LookupError("no projector (mmproj .gguf) in this repository: the model cannot see pictures")
 

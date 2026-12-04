@@ -40,12 +40,18 @@ namespace GPUEnsembleApp
                 if (Array.IndexOf(args, "--tray") >= 0) form.StartHidden = true;
                 at = Array.IndexOf(args, "--capture");
                 if (at >= 0 && at + 1 < args.Length) form.CaptureTo = args[at + 1];
-                at = Array.IndexOf(args, "--open-pc");
-                if (at >= 0 && at + 1 < args.Length) form.OpenPc(args[at + 1]);
+                for (var i = 0; i + 1 < args.Length; i++)
+                    if (args[i] == "--open-pc") form.OpenPc(args[i + 1]);  // repeatable
+                // (with --capture: one more picture of Home with the Nth list of the team chosen by hand open, from 1)
+                at = Array.IndexOf(args, "--open-picker");
+                if (at >= 0 && at + 1 < args.Length && int.TryParse(args[at + 1], out var picker)) form.OpenPicker = picker;
                 at = Array.IndexOf(args, "--start-model");
                 if (at >= 0 && at + 1 < args.Length) form.StartModel = args[at + 1];
                 at = Array.IndexOf(args, "--state");
                 if (at >= 0 && at + 1 < args.Length) Engine.StateFile = args[at + 1];
+                // (pictures of Home while a model runs: a `monitor --json` reading; only with --state)
+                at = Array.IndexOf(args, "--monitor");
+                if (at >= 0 && at + 1 < args.Length && Engine.StateFile != null) form.PretendRunning(args[at + 1]);
                 var wait = ThreadPool.RegisterWaitForSingleObject(shown, (_, __) =>
                 {
                     try { form.BeginInvoke(new Action(form.BringBack)); } catch (InvalidOperationException) { }
