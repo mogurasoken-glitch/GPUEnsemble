@@ -114,6 +114,15 @@ class ReadGGUFTest(unittest.TestCase):
         write_gguf(p, DENSE_META, tensors)
         self.assertEqual(profile_from_gguf(read_model(p)).max_context, 0)  # not known
 
+    def test_pre_tokenizer(self) -> None:
+        p = self.path("m.gguf")
+        tensors = [("token_embd.weight", 1000), ("blk.0.attn_q.weight", 640), ("blk.1.attn_q.weight", 640),
+                   ("output.weight", 1000)]
+        write_gguf(p, dict(DENSE_META, **{"tokenizer.ggml.pre": "qwen4"}), tensors)
+        self.assertEqual(profile_from_gguf(read_model(p)).tokenizer_pre, "qwen4")
+        write_gguf(p, DENSE_META, tensors)
+        self.assertEqual(profile_from_gguf(read_model(p)).tokenizer_pre, "")
+
     def test_moe_experts_and_tied_embeddings(self) -> None:
         meta = dict(DENSE_META, **{"llama.expert_count": 8, "llama.expert_used_count": 2})
         p = self.path("moe.gguf")

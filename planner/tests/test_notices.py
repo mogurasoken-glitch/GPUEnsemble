@@ -15,7 +15,7 @@ class NoticesTest(unittest.TestCase):
         if not os.path.exists(NOTICES):  # an installed copy of the planner has no repository around it
             self.skipTest("THIRD_PARTY_NOTICES.md is not next to this checkout")
         with open(CATALOG, encoding="utf-8") as f:
-            repos = {m["hf_repo"] for m in json.load(f)["models"]}
+            repos = {m.get("hf_repo") or m["requires"]["hf_repo"] for m in json.load(f)["models"]}  # (see catalogs.usable_here)
         with open(NOTICES, encoding="utf-8") as f:
             text = f.read()
         missing = sorted(r for r in repos if f"https://huggingface.co/{r})" not in text)

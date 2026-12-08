@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 
-from . import chatstore, web
+from . import chatstore, gate, web
 
 CHAT_PATHS = ("/v1/chat/completions", "/chat/completions")
 PAGE_PATHS = ("/", "/index.html")  # the page here only when the server behind has none (``root``)
@@ -642,7 +642,7 @@ def working_note(payload: dict) -> str:
     return NOTE_WORKING[language_of(payload.get("messages") or [])]
 
 
-class Front(ThreadingHTTPServer):
+class Front(gate.ExclusiveHTTPServer):
     """The HTTP proxy in front of llama-server (see the module's notes)."""
 
     daemon_threads = True

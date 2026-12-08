@@ -377,3 +377,73 @@ def _have(dest: str) -> int:
         if os.path.exists(path):
             return os.path.getsize(path)
     return 0
+
+
+# ---------------------------------------------------------------- the head that guesses the next tokens (MTP)
+
+# MTP head precisions in the order they are taken: Q8_0 drafts as well as BF16 at half the size; Q4_K_M
+# guesses right a little less often (unsloth's MTP README, 2026-12-04: about 2 points less).
+_MTP_ORDER = ("q8_0", "q4_k_m", "bf16")
+_MTP = re.compile(r"(?<![a-z0-9])mtp(?![a-z0-9])")
+
+
+def is_mtp_head(name: str) -> bool:
+    """Whether a file name is a separate MTP head (``mtp-Qwen3.8-Flash-Next-Q8_0.gguf``) that llama.cpp
+    loads with ``-md``. A "shared" head borrows the model's token table and output from the model file,
+    which llama.cpp b12375 cannot do (measured on the E5 2026-11-27: "token_embd not found"), so those
+    are left out."""
+    name = name.lower()
+    return name.endswith(".gguf") and bool(_MTP.search(name)) and "shared" not in name and "dflash" not in name
+
+
+def select_mtp(files: list[RemoteFile]) -> RemoteFile:
+    """A model repository's MTP head: the top folder first, then Q8_0, Q4_K_M, BF16, then the smallest."""
+    found = [f for f in files if is_mtp_head(f.path.rsplit("/", 1)[-1])]
+    if not found:
+        raise LookupError("no MTP head (mtp-*.gguf) in this repository")
+
+    def rank(f: RemoteFile) -> tuple:
+        name = f.path.rsplit("/", 1)[-1].lower()[: -len(".gguf")]
+        kind = next((i for i, k in enumerate(_MTP_ORDER)
+                     if re.search(rf"(?<![a-z0-9]){k}(?![a-z0-9])", name)), len(_MTP_ORDER))
+        return (f.path.count("/"), kind, f.size, f.path)
+    return min(found, key=rank)
+
+
+def find_mtp(entry: dict, base: str | None = None) -> str | None:
+    """The MTP head of a pulled catalog model on this PC, if it was downloaded."""
+    if "hf_repo" not in entry or entry.get("mtp") is False:
+        return None
+    folder = local_path(entry, base)
+    if not os.path.isdir(folder):
+        return None
+    try:
+        f = select_mtp(_local_files(folder))
+    except LookupError:
+        return None
+    return os.path.join(folder, *f.path.split("/"))
+
+
+def pull_mtp(entry: dict, base: str | None = None, token: str | None = None,
+             opener: Callable = urllib.request.urlopen, say: Callable[[str], None] = _say,
+             confirm: Callable[[str], bool] = lambda question: True) -> str:
+    """Download a catalog model's MTP head into the model's folder (``confirm`` is asked first, with its
+    size); LookupError when the repository has none, the catalog says ``"mtp": false``, or the download
+    is declined."""
+    found = find_mtp(entry, base)
+    if found:
+        return found
+    if "hf_repo" not in entry:
+        raise LookupError(f"{entry.get('name', entry.get('id'))} has no download source in the catalog")
+    if entry.get("mtp") is False:
+        raise LookupError(f"{entry.get('name', entry['id'])}: the catalog says its MTP head is not used")
+    token = token or os.environ.get("HF_TOKEN") or None
+    f = select_mtp(list_repo(entry["hf_repo"], token, opener))
+    if not confirm(f"download the MTP head of {entry.get('name', entry['id'])} "
+                   f"({f.size / 1024**3:.2f} GiB) from Hugging Face? It guesses a few tokens ahead and makes "
+                   "generating faster"):
+        raise LookupError("the MTP head was not downloaded")
+    dest = os.path.join(local_path(entry, base), *f.path.split("/"))
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    url = f"{HF}/{entry['hf_repo']}/resolve/main/{urllib.parse.quote(f.path)}"
+    return download(url, dest, f.size, f.sha256, token, opener, say=say)

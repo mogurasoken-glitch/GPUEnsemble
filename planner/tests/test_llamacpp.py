@@ -124,6 +124,28 @@ class LlamaCommandTest(unittest.TestCase):
         self.assertIn("$env:CUDA_DEVICE_ORDER='PCI_BUS_ID'; & ", cmd.shell(r"C:\llm\bin\cuda\llama-server.exe", windows=True))
 
 
+class PreTokenizerTest(unittest.TestCase):
+    def model(self, pre: str) -> ModelProfile:
+        return ModelProfile("q", "qwen4exp", [LayerProfile(int(0.05 * GIB), int(0.4 * GIB), 2048) for _ in range(40)],
+                            int(0.5 * GIB), int(0.5 * GIB), n_expert=256, n_expert_used=8, tokenizer_pre=pre)
+
+    def test_qwen4_is_read_as_qwen35(self) -> None:
+        # Qwen4-35B-A3B says "qwen4", which llama.cpp b12375 stops on ("unknown pre-tokenizer type")
+        model = self.model("qwen4")
+        plan = make_plan(model, devices(), HOST, context=4096)
+        cmd = llama_command(plan, model, devices())
+        self.assertEqual(arg(cmd, "--override-kv"), "tokenizer.ggml.pre=str:qwen35")
+        self.assertTrue(any("'qwen4'" in n for n in cmd.notes))
+        # llama-bench has no --override-kv
+        self.assertNotIn("--override-kv", llama_command(plan, model, devices(), tool="bench").args)
+
+    def test_other_names_are_left_alone(self) -> None:
+        for pre in ("qwen35", "", "llama-bpe"):
+            model = self.model(pre)
+            plan = make_plan(model, devices(), HOST, context=4096)
+            self.assertNotIn("--override-kv", llama_command(plan, model, devices()).args)
+
+
 class KvCacheTest(unittest.TestCase):
     def setUp(self) -> None:
         self.devs, self.host = load_rig(os.path.join(EXAMPLES, "rig-e5-turing.json"))

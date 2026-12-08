@@ -32,8 +32,8 @@ import functools
 
 from . import firewall, fnv, homelan, hub, serving, tailscale
 from .childproc import spawn
-from .devices import (GIB, Device, available_ram_bytes, check_endpoint, is_loopback, physical_ram_bytes,
-                      ram_for_weights, ram_for_weights_now)
+from .devices import (GIB, Device, available_ram_bytes, check_endpoint, cpu_topology, is_loopback, lent_ram_port,
+                      physical_ram_bytes, ram_for_weights, ram_for_weights_now)
 from .discovery import (Approvals, Responder, discovery_port, load_approved, load_denied, local_ipv4, save_approved,
                         save_denied)
 from .fetch import FetchServer
@@ -119,7 +119,8 @@ def downloaded_models(catalog: str | None = None, find: Callable = hub.find_loca
 
 def rig_entries(devices: list[Device], endpoint: str, gate: bool = False, cache: bool = False,
                 fetch: bool = False, serve: bool = False, pc_ram_bytes: int | None = None,
-                pc_threads: int | None = None, pc_models: list[str] | None = None) -> list[dict]:
+                pc_threads: int | None = None, pc_models: list[str] | None = None,
+                lend_ram: dict | None = None) -> list[dict]:
     """The cards as the main PC's rig file lists them, in the server's ``-d`` order.
 
     ``gate`` tells the planner that the connection passes the gate, which adds
@@ -133,6 +134,11 @@ def rig_entries(devices: list[Device], endpoint: str, gate: bool = False, cache:
     catalog ids of the models already downloaded here, so that a main PC's team picks
     them before ones this PC would download (decided 2026-12-02). The list goes in the
     first entry only (the answer to a query is one UDP packet), at most ``MAX_TOLD_MODELS``.
+
+    ``lend_ram`` (``--lend-ram``, Fortissimo mode) tells in the first entry that this PC also lends
+    its RAM, computed by its CPU: the port of the RPC server for it, the RAM free for weights now
+    and that server's threads. It is no entry of its own, so a main PC that does not ask for other
+    PCs' RAM, or runs an older version, plans with the cards alone as before (``devices.lent_ram``).
     """
     where = endpoint.rsplit(":", 1)[0]
     entries = []
@@ -159,6 +165,8 @@ def rig_entries(devices: list[Device], endpoint: str, gate: bool = False, cache:
                     entry["pc_threads"] = int(pc_threads)
             if pc_models is not None and not entries:
                 entry["pc_models"] = list(pc_models)[:MAX_TOLD_MODELS]
+        if lend_ram and not entries:
+            entry["lend_ram"] = dict(lend_ram)
         entries.append(entry)
     return entries
 
@@ -306,6 +314,52 @@ def server_command(exe: str, host: str, port: int, devices: list[Device], cache:
     return argv
 
 
+def lent_ram_threads() -> int:
+    """Threads for the RPC server that computes the layers kept in this PC's RAM: one per core.
+
+    The hand-made runs of 2026-12-04/05 used that (6 on a 6-core laptop with 12 logical processors);
+    a second thread on a core adds little to this arithmetic.
+    """
+    topology = cpu_topology()
+    logical = os.cpu_count() or 1
+    return max(1, min(topology[1], logical) if topology else logical // 2)
+
+
+def lent_ram_command(exe: str, host: str, port: int, threads: int) -> list[str]:
+    """The RPC server whose only device is this PC's CPU: what it is sent stays in this PC's RAM."""
+    return [exe, "-H", host, "-p", str(port), "-d", "CPU", "-t", str(threads)]
+
+
+class Beside:
+    """A second RPC server that runs beside the worker's own until ``close``; it never outlives this process."""
+
+    def __init__(self, argv: list[str], log: Callable[[str], None]) -> None:
+        self.log = log
+        self.closed = False
+        self.ended = False  # it ended by itself: nothing is lent through it any more
+        self.proc, guard = spawn(argv, server_env(False))
+        if not guard.active:
+            log(f"note: if this program is killed, {os.path.basename(argv[0])} may keep running ({guard.how})")
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _watch(self) -> None:
+        code = self.proc.wait()
+        if not self.closed:
+            self.ended = True
+            self.log(f"note: the RPC server for this PC's RAM ended by itself (exit code {code}); main PCs can "
+                     "use this PC's GPUs only, until the worker is started again")
+
+    def close(self) -> None:
+        self.closed = True
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=15)
+            except Exception:  # noqa: BLE001 - make sure it is gone
+                self.proc.kill()
+                self.proc.wait()
+
+
 def rpc_cache_dir() -> str:
     """Where the RPC server keeps the weights it receives: llama.cpp adds ``rpc`` to its cache folder."""
     return os.path.join(os.environ.get("LLAMA_CACHE") or os.path.join(hub.home_dir(), "rpc-cache"), "rpc")
@@ -391,7 +445,8 @@ def start(host: str, port: int, wanted: list[str] | None, cache: bool,
           tailnet: Callable[[], dict | None] | None = None, fetch: bool | None = None,
           serve: bool = False, launch: Callable[..., int] = serving.launch,
           trust_lan: homelan.HomeLan | None = None,
-          read_cards: Callable[[], list[dict]] | None = None) -> int:
+          read_cards: Callable[[], list[dict]] | None = None, lend_ram: bool = False,
+          beside: Callable[[list[str], Callable[[str], None]], object] = Beside) -> int:
     """Everything ``gpuensemble worker`` does; the callables are for tests.
 
     ``lan`` listens on every network behind the gate, answers main PCs that
@@ -412,6 +467,12 @@ def start(host: str, port: int, wanted: list[str] | None, cache: bool,
     LAN as this PC, on a network Windows treats as private, is let in without
     asking, for this run (``homelan``). Typing ``deny <address>`` refuses a PC
     from then on, also one let in without asking; the refusal is remembered.
+
+    With ``lend_ram`` (Fortissimo mode), this PC also lends its RAM: a second RPC
+    server whose only device is the CPU listens on ``devices.lent_ram_port(port)``,
+    behind a gate of its own that lets in the same PCs. A main PC started in that
+    mode puts whole layers there that fit on no card, and this PC's CPU computes
+    them. ``beside`` starts that server (``Beside``).
     """
     log = log or (lambda s: print(s, file=sys.stderr, flush=True))
     read_cards = read_cards or read_gpus
@@ -452,13 +513,22 @@ def start(host: str, port: int, wanted: list[str] | None, cache: bool,
         # The RAM told is what other programs leave free now, as `serving.launch` reckons it when the main PC
         # asks for a model: told the share of the whole RAM, a main PC gave the laptop (64 GB) a code member
         # of 45.2 GiB, which it then refused with 45.5 GiB of cards and RAM free (2026-12-04).
-        ram = ram_for_weights_now(pc_ram, available_ram_bytes()) if pc_ram is not None else None
+        free = ram_for_weights_now(share, available_ram_bytes()) if share is not None else None
+        lent = None
+        if lend_threads and free is not None and not any(getattr(s, "ended", False) for s in ram_servers):
+            # (RAM the lent layers already fill is no longer free: a main PC that asks while another one's
+            # model is loaded here is told what is left)
+            lent = {"port": lent_ram_port(port), "ram_gib": round(free / GIB, 2), "threads": lend_threads}
         return rig_entries(cards, endpoint, gate=nets is not None, cache=cache, fetch=fetch, serve=serve,
-                           pc_ram_bytes=ram, pc_threads=os.cpu_count(),
-                           pc_models=downloaded_models() if serve else None)
+                           pc_ram_bytes=free if serve else None, pc_threads=os.cpu_count(),
+                           pc_models=downloaded_models() if serve else None, lend_ram=lent)
 
-    total = physical_ram_bytes() if serve else None
-    pc_ram = ram_for_weights(total) if total else None
+    total = physical_ram_bytes() if serve or lend_ram else None
+    share = ram_for_weights(total) if total else None
+    lend_threads = lent_ram_threads() if lend_ram and share else 0
+    ram_servers: list = []  # the RPC server for this PC's RAM, once it runs
+    if lend_ram and not lend_threads:
+        log("note: --lend-ram: this PC's RAM could not be read; only its GPUs are lent")
     entries = entries_of(devices)
     if lan:
         log(f"main PCs on the LAN find these GPUs with `{os.environ.get('GPUENSEMBLE_PROG') or 'gpuensemble'} "
@@ -568,6 +638,32 @@ def start(host: str, port: int, wanted: list[str] | None, cache: bool,
                 closers.append(trust_lan.start())
             let_in = ", ".join(str(n) for n in nets) or "no one yet"
             log(f"gate on {host}:{port} lets in {let_in}; the RPC server listens on 127.0.0.1:{inner}")
+        if lend_threads:
+            # This PC's RAM, for a main PC in Fortissimo mode: a server of its own, so that the cards keep
+            # their numbers for every main PC (devices.lent_ram).
+            ram_port = lent_ram_port(port)
+            ram_gate = None
+            try:
+                if nets is None:
+                    ram_argv = lent_ram_command(exe, host, ram_port, lend_threads)
+                else:
+                    ram_inner = free_port()
+                    ram_argv = lent_ram_command(exe, "127.0.0.1", ram_inner, lend_threads)
+                    ram_gate = Gate((host, ram_port), ("127.0.0.1", ram_inner), nets, log,
+                                    what="the RPC server for this PC's RAM").start()
+                log("starting: " + " ".join(ram_argv))
+                ram_server = beside(ram_argv, log)
+            except OSError as e:
+                if ram_gate is not None:
+                    ram_gate.close()
+                lend_threads = 0
+                log(f"note: --lend-ram: the RPC server for this PC's RAM could not start on port {ram_port} ({e}); "
+                    "only its GPUs are lent")
+            else:
+                ram_servers.append(ram_server)
+                closers.extend(c for c in (ram_gate, ram_server) if c is not None)
+                log(f"this PC's RAM is lent too, on port {ram_port}: a main PC started in Fortissimo mode keeps "
+                    f"layers in it that fit on no card, and this PC's CPU computes them ({lend_threads} threads)")
         try:
             # Asked later, the cards may have less room than now: read them again for each main PC.
             live = LiveEntries(devices, lambda: pick_devices(detect(), wanted), entries_of, log)

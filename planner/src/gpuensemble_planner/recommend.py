@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 from .devices import GIB, Device, Host
 from .model import ModelProfile
-from .catalogs import BUNDLED as CATALOG, UNCENSORED, load_all, tags_of
+from .catalogs import BUNDLED as CATALOG, UNCENSORED, load_all, tags_of, usable_here
 from .plan import Plan, PlanError, faster_on_other_pc, make_plan, serving_pc
 from .remote import profile_of
 MIN_SPEED = 5.0  # tokens/s with half the context filled
@@ -52,6 +52,7 @@ def load_catalog(path: str | None = None) -> list[dict]:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         entries = data["models"] if isinstance(data, dict) else data
+        entries = [e for e in (usable_here(e) for e in entries) if e is not None]
     else:
         entries = load_all()
     return sorted(entries, key=lambda e: e.get("rank", 999))
@@ -94,16 +95,21 @@ def _placement(c: Candidate) -> str:
     if c.plan is None:
         return "does not fit"
     p = c.plan.on_other_pc if c.there else c.plan  # the plan that will run
-    gpus = sum(1 for s in p.stages if s.n_layers)
+    gpus = sum(1 for s in p.stages if s.n_layers and not s.ram)
+    lent = sum(s.n_layers for s in p.stages if s.ram)  # Fortissimo mode
     if gpus == 0:
-        parts = ["CPU only"]
+        parts = [] if lent else ["CPU only"]
     else:
         parts = [f"{gpus} GPU" + ("s" if gpus > 1 else "")]
-    if p.cpu_layers and gpus:
+    if p.cpu_layers and (gpus or lent):
         parts.append(f"{p.cpu_layers} layers on CPU")
+    if lent:
+        parts.append(f"{lent} layers in other PCs' RAM")
     if p.mode == "moe":
         on_gpu = sum(s.expert_fraction_on_gpu * s.n_layers for s in p.stages)
         parts.append(f"experts {on_gpu / c.model.n_layers:.0%} on GPU")
+    if p.disk_bytes:
+        parts.append(f"{p.disk_bytes / GIB:.0f} GiB of experts read from the drive")  # Fortissimo mode
     if p.kv_type != "f16":
         parts.append(f"KV {p.kv_type}")
     if c.there:

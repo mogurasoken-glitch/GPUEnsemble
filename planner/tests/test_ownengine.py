@@ -7,11 +7,26 @@ import unittest
 from unittest import mock
 
 from gpuensemble_planner import cli, monitor
+from gpuensemble_planner import gate
 from gpuensemble_planner.devices import GIB, Device, load_rig
 from gpuensemble_planner.llamabin import Install
 from gpuensemble_planner.model import LayerProfile, ModelProfile
 from gpuensemble_planner.ownengine import HOST_BYTES, _ranges, auto_context, engine_command, engine_placement, engine_runtime_folders, find_engine
 from gpuensemble_planner.plan import PlanError
+
+
+# `up` without --port moves off 8080 when another program has it (cli._choose_port); these tests expect 8080
+# whatever runs on the PC that tests them (the Local CI's PC had GPUEnsemble itself on 8080, 2026-12-06).
+_port_free = mock.patch.object(gate, "port_taken", return_value=False)
+
+
+def setUpModule() -> None:
+    _port_free.start()
+
+
+def tearDownModule() -> None:
+    _port_free.stop()
+
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
 RIG = os.path.join(EXAMPLES, "rig-e5-turing.json")

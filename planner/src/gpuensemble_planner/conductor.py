@@ -468,6 +468,12 @@ def tools_for(agents: list[Member]) -> list[dict]:
                                       "description": "The shape of the video (default: the picture's shape, "
                                                      "else landscape)."},
                             "seconds": {"type": "number", "description": seconds_note},
+                            "continue_last": {"type": "boolean",
+                                              "description": "Continue the last video this team made in this "
+                                                             "chat from where it ends, with the same motion and "
+                                                             "sound (default true when the user asks for what "
+                                                             "happens next in it). The task then says what "
+                                                             "happens next."},
                         },
                         "required": ["task"],
                     },
@@ -711,6 +717,10 @@ REDO_WORDS = re.compile(
     r"やり直|やりなお|もう一度|もう一回|もう\s*(?:\d+|一|1|１)\s*本|別の|反映|直して|変えて|修正|送って|作り直|"
     r"再生成|違う|ちがう|\b(?:redo|again|another|retry|regenerate|fix)\b", re.IGNORECASE)
 VIDEO_URL = re.compile(r"/conductor/media/[^)\s]*\.(?:mp4|webm|gif|mov|avi|mkv)\b", re.IGNORECASE)
+# "続きを作って", "その後どうなる？": the next clip continues the last one the team made (``comfyvideo`` with H3
+# Motion Context), not a new one from its final picture
+CONTINUE_WORDS = re.compile(r"続き|続け|延長|伸ば|つなげ|繋げ|その後|この後|\b(?:continue|continu\w*|extend\w*|what happens next)\b",
+                            re.IGNORECASE)
 
 
 def is_status_question(messages: list[dict]) -> bool:
@@ -792,6 +802,16 @@ def recent_pictures(messages: list[dict]) -> list[dict]:
         if m.get("role") == "user" and _picture_parts(m.get("content")):
             return _picture_parts(m.get("content"))
     return []
+
+
+def last_video_key(messages: list[dict]) -> str | None:
+    """The gateway's key of the last video shown in the team's answers (``/conductor/media/<key>.mp4``)."""
+    for m in reversed(messages):
+        if m.get("role") == "assistant":
+            found = VIDEO_URL.findall(str(m.get("content") or ""))
+            if found:
+                return found[-1][len("/conductor/media/"):].rsplit(".", 1)[0]
+    return None
 
 
 def without_pictures(messages: list[dict]) -> list[dict]:
@@ -1066,7 +1086,7 @@ def _picture_bytes(part: dict) -> tuple[bytes, str] | None:
 
 
 def _default_video(agent: Member, prompt: str, shape: str, seconds: float | None, progress: Callable[[str], None],
-                   picture: tuple[bytes, str] | None = None):
+                   picture: tuple[bytes, str] | None = None, after: tuple[str, int, int] | None = None):
     from . import imagegen
 
     model = imagegen.find_model(agent.model, "video")
@@ -1074,7 +1094,7 @@ def _default_video(agent: Member, prompt: str, shape: str, seconds: float | None
         from . import comfyvideo
 
         return comfyvideo.make_video(agent.port, prompt, model, shape, seconds, progress,
-                                     longest=agent.seconds or None, picture=picture)
+                                     longest=agent.seconds or None, picture=picture, after=after)
     return imagegen.make_video(agent.port, prompt, model, shape, seconds, progress,
                                size=imagegen.parse_size(agent.size), longest=agent.seconds or None)
 
@@ -1092,9 +1112,11 @@ class Orchestra:
                  picture: Callable = _default_picture, media: Media | None = None,
                  video: Callable = _default_video) -> None:
         self.team = team
-        self.video = video  # (agent, prompt, shape, seconds, progress[, picture=]) -> imagegen.Video
+        self.video = video  # (agent, prompt, shape, seconds, progress[, picture= or after=]) -> imagegen.Video
         self.picture = picture  # (agent, prompt, size, progress) -> imagegen.Picture
         self.media = media or Media()
+        # the clips that can be continued, by media key: (latent, sampled width, height, agent name)
+        self.clips: dict[str, tuple[str, int, int, str]] = {}
         self.post = post
         # streams the conductor's own words to clients that ask for a stream (``stream_json``)
         self.post_stream = post_stream if post_stream is not None else (stream_json if post is post_json else None)
@@ -1169,14 +1191,31 @@ class Orchestra:
                 "sentences what it shows.")
         return told, None, entry
 
-    def _video_job(self, agent: Member, args: dict,
-                   picture: dict | None = None) -> tuple[str, str | None, dict | None]:
+    def clip_to_continue(self, messages: list[dict], agent: Member) -> tuple[str, int, int] | None:
+        """The last clip the team showed, when ``agent`` made it and can continue it: not when the user's last
+        message brings a picture or video of their own (that one is the next clip's start)."""
+        if attached_pictures(messages):
+            return None
+        key = last_video_key(messages)
+        found = self.clips.get(key) if key else None
+        if found is None or found[3] != agent.name:
+            return None
+        return found[0], found[1], found[2]
+
+    def _video_job(self, agent: Member, args: dict, picture: dict | None = None,
+                   after: tuple[str, int, int] | None = None,
+                   asked_next: bool = False) -> tuple[str, str | None, dict | None]:
         """A clip from a video member: (what the conductor is told, problem, the video's entry). ``picture``
         (the user's latest picture part) is the clip's first frame for a member that takes one: told the
-        character in words, MiniMax H3 drew someone else (the E5, 2026-12-04)."""
+        character in words, MiniMax H3 drew someone else (the E5, 2026-12-04). ``after`` (``clip_to_continue``)
+        is continued when the conductor says so, or by default when the user asked for what comes next
+        (``asked_next``)."""
         prompt = str(args.get("task") or "").strip()
+        go_on = args.get("continue_last")
+        if after is not None and not (go_on is True or (go_on is None and asked_next)):
+            after = None
         first = None
-        if picture is not None and takes_picture(agent) and args.get("from_picture") is not False:
+        if after is None and picture is not None and takes_picture(agent) and args.get("from_picture") is not False:
             first = _picture_bytes(picture)
         from . import imagegen
         shape = str(args.get("shape") or (imagegen.shape_of(first[0]) if first else "landscape"))
@@ -1189,20 +1228,30 @@ class Orchestra:
         def progress(text: str) -> None:
             t.progress = text
         try:
-            clip = (self.video(agent, prompt, shape, seconds, progress, picture=first) if first
-                    else self.video(agent, prompt, shape, seconds, progress))
+            extra = {"picture": first} if first else {"after": after} if after else {}
+            clip = self.video(agent, prompt, shape, seconds, progress, **extra)
         except (OSError, ValueError, LookupError, urllib.error.URLError) as e:
             self.board.finish(t, str(e))
             return "", f"failed: {e}", None
         self.board.finish(t)
         key = self.media.add(clip.data, clip.ext)
         length = clip.frames / clip.fps if clip.fps else 0.0
+        went_on = bool(getattr(clip, "continued", False))
+        if getattr(clip, "latent", None) and getattr(clip, "sampled", None):
+            self.clips[key] = (clip.latent, clip.sampled[0], clip.sampled[1], agent.name)
         entry = {"url": f"/conductor/media/{key}.{clip.ext}", "kind": "video", "prompt": prompt,
                  "seconds": clip.seconds, "width": clip.width, "height": clip.height, "frames": clip.frames,
-                 "fps": clip.fps, "agent": agent.name, **({"from_picture": True} if first else {})}
+                 "fps": clip.fps, "agent": agent.name, **({"from_picture": True} if first else {}),
+                 **({"continued": True} if went_on else {})}
         told = (f"The video is made ({clip.width}x{clip.height}, {length:.1f} s long, made in {clip.seconds:.0f} s) "
                 "and is shown to the user under your answer. Do not repeat this description; say in one or two "
                 "sentences what it shows.")
+        if went_on:
+            told += (" It continues the previous video: its first second repeats that video's last moment, "
+                     "then what happens next follows.")
+        elif after is not None:
+            told += (" It could not continue the previous video (this video agent's setup is older), so it is "
+                     "a new clip: say so in one sentence.")
         if seconds and length and seconds > length + 0.5:
             told += (f" The user asked for {seconds:g} s, but this video model makes at most {length:.1f} s: "
                      "say so plainly in the user's language.")
@@ -1414,8 +1463,13 @@ class Orchestra:
                         return web_turn.run(j[0]), None
                     if j[1].is_media:
                         job = self._picture_job if j[1].is_image else self._video_job
-                        text, problem, pic = (job(j[1], j[2], recent[-1]) if j[1].is_video and recent
-                                              else job(j[1], j[2]))
+                        if j[1].is_video:
+                            text, problem, pic = job(j[1], j[2], recent[-1] if recent else None,
+                                                     after=self.clip_to_continue(messages, j[1]),
+                                                     asked_next=bool(CONTINUE_WORDS.search(
+                                                         _last_user_text(messages))))
+                        else:
+                            text, problem, pic = job(j[1], j[2])
                         if pic is not None:
                             pictures.append(pic)
                         return text, problem
@@ -1725,7 +1779,9 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
             except OSError as e:
                 self._send(502, {"error": {"message": f"the conductor's model did not answer: {e}"}})
 
-    class Server(ThreadingHTTPServer):
+    from .gate import ExclusiveHTTPServer
+
+    class Server(ExclusiveHTTPServer):
         def handle_error(self, request, client_address):  # noqa: D401
             import sys
             if isinstance(sys.exc_info()[1], (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):

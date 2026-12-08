@@ -116,6 +116,34 @@ def _windows_job(proc: subprocess.Popen) -> Guard:
     return Guard(True, "job object", job)
 
 
+def limit_working_set(proc: subprocess.Popen, max_bytes: int) -> str | None:
+    """Give ``proc`` a hard upper limit on its working set: the RAM its pages may hold at once.
+
+    For a model whose file is memory-mapped and larger than the RAM. While llama-server sends the
+    cards their weights and reads experts, the mapped pages it touched stay in its working set, and
+    Windows took them back too late: on a 32 GB PC the free RAM fell to 1.0 GiB for 20 s. With the
+    limit, pages beyond it leave the working set at once; they stay in the system's file cache while
+    there is room, so reading them again is cheap. It is a setting of that one process and needs no
+    administrator rights.
+
+    Returns None when the limit is set, "" when this system needs none (Linux drops a mapped file's
+    pages by itself), else what went wrong.
+    """
+    if sys.platform != "win32":
+        return ""
+    from ctypes import wintypes
+
+    QUOTA_LIMITS_HARDWS_MIN_DISABLE = 0x2
+    QUOTA_LIMITS_HARDWS_MAX_ENABLE = 0x4
+    MIN_WORKING_SET = 64 * 2**20
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.SetProcessWorkingSetSizeEx.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD]
+    ok = kernel32.SetProcessWorkingSetSizeEx(int(proc._handle), MIN_WORKING_SET, max(max_bytes, 2 * MIN_WORKING_SET),  # type: ignore[attr-defined]
+                                             QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE)
+    return None if ok else f"SetProcessWorkingSetSizeEx failed ({ctypes.get_last_error()})"
+
+
 def pid_alive(pid: int) -> bool:
     """Whether a process with this id still runs (for tests and diagnostics)."""
     if sys.platform == "win32":

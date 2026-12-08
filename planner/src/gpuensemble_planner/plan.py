@@ -52,6 +52,16 @@ the head is better kept on a local card when the split leaves the choice.
 Experts of a remote stage left in this PC's RAM would cost a round trip per
 layer, and they cannot be streamed over this PC's PCIe bus.
 
+Experts left in the model file
+------------------------------
+With ``host.disk_bandwidth`` set (Fortissimo mode on a PC whose model file is on a fast drive), a
+``moe`` plan may leave more experts off the cards than the RAM holds. llama.cpp maps the model
+file, so those experts are never read into RAM as a whole: a token brings in the experts it uses,
+and the RAM that is free keeps the ones used last. Such a plan pays, for every token, the read of
+the experts that were not in RAM any more (``disk_expert_seconds``). It is a plan of its own beside
+the ones that fit: it is taken when nothing else holds the model, or instead of a plan that keeps
+layers in other PCs' RAM when it is the faster of the two (``DRIVE_TIE``).
+
 Search
 ------
 For each order of the GPUs, a dynamic program over (stage, layer) finds the
@@ -147,6 +157,40 @@ CHUNK_BYTES_PER_TOKEN_WITH_HEAD = 0.45 * 2**20
 DEFAULT_LOGITS_BYTES = 0.8 * 2**20
 
 
+# Experts read from the model file (a plan with ``Plan.disk_bytes``). A token uses ``active`` of the
+# experts kept off the cards; used uniformly, the share of them that is not in RAM would be read from
+# the drive each time. Real text uses some experts far more often than others, so fewer reads miss:
+# DeepSeek V4.1 Flash IQ1_S on a 32 GB PC with an RTX 4090 (95.8 GiB of experts in the file, about
+# 18 GiB of RAM for them; benchmarks/fortissimo-one-pc.md) read DISK_REUSE of the uniform amount.
+DISK_REUSE = 0.15
+# That holds while the RAM keeps the experts used most. With less RAM for them than DISK_HOT_SHARE of
+# the experts, those fall out too and nearly every expert a token uses is read again: the same model
+# as UD-Q8_K_XL (269 GiB of experts, 16 GiB of RAM for them: 6%) read 3.4 GiB a token, 0.8 of what
+# the token used, and gave 0.4 tokens/s. The share read goes from DISK_REUSE of the uniform amount at
+# DISK_HOT_SHARE up along a line that reaches DISK_COLD at no RAM (never above the uniform amount).
+DISK_HOT_SHARE = 0.18
+DISK_COLD = 1.2
+# Between a plan that reads experts from this PC's drive and one that keeps layers in other PCs' RAM,
+# the drive is taken unless the other PCs' RAM is faster by more than this, by the estimate. The model
+# then starts in under a minute instead of after sending the other PCs their layers (17 minutes for
+# 86 GiB over 1 Gb/s), and needs no other PC; and where both were measured (the same file), the drive
+# gave 3.9 tokens/s against 1.9, more than the estimates say (2.4 against 2.1: this PC's CPU is priced
+# at the development PC's old Xeon unless a rig file says otherwise).
+DRIVE_TIE = 1.2
+
+
+def disk_expert_seconds(expert_bytes: float, cache_bytes: float, active: float, host: Host) -> float:
+    """Time per token to read, from the drive, the experts a token uses that are not in RAM:
+    ``expert_bytes`` of experts live in the mapped model file and ``cache_bytes`` of RAM keep the ones
+    used last."""
+    if expert_bytes <= cache_bytes or host.disk_bandwidth <= 0:
+        return 0.0
+    cached = max(0.0, cache_bytes) / expert_bytes
+    missed = 1.0 - cached
+    read = max(missed * DISK_REUSE, min(missed, (1.0 - cached / DISK_HOT_SHARE) * DISK_COLD))
+    return active * expert_bytes * read / host.disk_bandwidth
+
+
 def window_tokens(window: int, context: int, ubatch: int = UBATCH) -> int:
     """Tokens of KV cache a layer holds: the whole context, or less for a sliding window."""
     return context if window <= 0 else min(context, window * SEQUENCES + ubatch)
@@ -168,6 +212,7 @@ class Stage:
     seconds_per_token: float
     expert_fraction_on_gpu: float = 1.0  # moe mode only
     expert_path: str = ""  # moe mode: "cpu" or "stream" for the experts left in RAM
+    ram: bool = False  # not a card: RAM that another PC lends, computed by its CPU (Fortissimo mode)
 
     @property
     def n_layers(self) -> int:
@@ -197,6 +242,11 @@ class Plan:
     # How fast the CPU runs this model's experts per byte, as a share of host.expert_bandwidth
     # (ModelProfile.expert_rate_factor): below 1 for the low-bit i-quant types on the E5 rig.
     expert_rate: float = 1.0
+    # Experts that neither the cards nor the RAM hold: they stay in the mapped model file and are read
+    # from the drive when a token uses them (part of expert_ram_bytes; see ``disk_expert_seconds``),
+    # and the time per token those reads take (part of seconds_per_token).
+    disk_bytes: int = 0
+    disk_seconds: float = 0.0
     # Set when one other PC holds the whole model on its cards alone: that PC's address, its RPC
     # server ("host:port"), the plan that PC would make for itself, and that plan's time per token
     # (same context as seconds_per_token). See ``other_pc_note``.
@@ -332,11 +382,16 @@ def _stage_cost(
         fixed += logits_seconds(dev, model.logits_bytes)  # the head's answer comes back over the network
     if active is None:
         active = model.active_expert_ratio
-    if mode == "whole":
+    if mode == "whole" or dev.ram:
+        # (RAM that another PC lends holds whole layers in every mode: that PC's CPU computes them,
+        # experts and all, and nothing of them stays on this PC)
         used = dense + experts + kv + head
         if used > cap:
             return None
-        seconds = (dense + head + experts * active) / dev.bandwidth + fixed
+        # A CPU runs the low-bit expert types more slowly per byte (host.expert_rate), another PC's
+        # as much as this one's; a card runs every type at its own rate.
+        expert_rate = host.expert_rate if dev.ram else 1.0
+        seconds = (dense + head + experts * active / expert_rate) / dev.bandwidth + fixed
         return seconds, dense + experts, 0, 1.0, ""
     # moe: dense part, KV and head must fit; experts fill the rest.
     base = dense + kv + head
@@ -393,8 +448,12 @@ def _plan_order(
     ubatch: int = UBATCH,
     pre: "_Prefix | None" = None,
     costs: dict | None = None,
+    disk: bool = False,
 ) -> Plan | None:
     """The fastest split of the layers over the CPU and the cards in ``order``.
+
+    ``disk`` (``moe`` mode, llama.cpp): experts that do not fit in RAM either may stay in the mapped
+    model file (``Plan.disk_bytes``). Everything else that is off the cards still has to fit in RAM.
 
     ``pre`` is the model's ``_Prefix`` for this context, cache type and chunk size, and ``costs`` a
     dict kept across the orders of one ``_make_plan`` (the same model, host, mode and depth): the price
@@ -437,9 +496,12 @@ def _plan_order(
     best = [[inf] * (n + 1) for _ in range(k + 1)]
     back = [[-1] * (n + 1) for _ in range(k + 1)]
     for c in range(n + 1):
-        if cpu_ram(c) + embed <= host.ram_bytes:
+        # (with ``disk``, the experts of the CPU's layers may stay in the file: checked after the split)
+        if (pre.dense[c] if disk else cpu_ram(c)) + embed <= host.ram_bytes:
             best[0][c] = cpu_seconds(c) + (host.cpu_overhead if c else 0.0)
     if k == 0:
+        if disk:
+            return None  # (no card at all: reading experts from the drive is not measured there)
         # No GPU at all (a PC without one, and no other PC's cards): every layer and the head on the CPU.
         head = model.head_bytes
         if best[0][n] == inf or cpu_ram(n) + embed + head > host.ram_bytes:
@@ -520,6 +582,7 @@ def _plan_order(
                 seconds_per_token=seconds,
                 expert_fraction_on_gpu=fraction,
                 expert_path=path,
+                ram=dev.ram,
             )
         )
 
@@ -527,11 +590,20 @@ def _plan_order(
         total += host.cpu_overhead
 
     # Experts left in RAM are only known after the split, so RAM is checked here.
+    disk_bytes, disk_seconds = 0, 0.0
     if ram_bytes > host.ram_bytes:
-        return None
+        held = ram_bytes - expert_ram  # what has to be in RAM whole: the tables and the CPU layers' dense part
+        if not disk or held > host.ram_bytes:
+            return None
+        # The experts beyond the RAM stay in the mapped file; the RAM left keeps the ones used last.
+        cache = host.ram_bytes - held
+        disk_bytes = expert_ram - cache
+        disk_seconds = disk_expert_seconds(expert_ram, cache, active, host)
+        ram_bytes = host.ram_bytes
+        total += disk_seconds
 
     def total_at(d: int) -> float:
-        t = cpu_seconds(cpu_layers, d) + (host.cpu_overhead if cpu_used else 0.0)
+        t = cpu_seconds(cpu_layers, d) + (host.cpu_overhead if cpu_used else 0.0) + disk_seconds
         for j, dev in enumerate(order, start=1):
             t += _stage_cost(model, pre, dev, host, bounds[j - 1], bounds[j], j == k, mode, d)[0]  # type: ignore[index]
         return t
@@ -550,6 +622,8 @@ def _plan_order(
         seconds_full=total_at(context),
         expert_ram_bytes=expert_ram,
         ubatch=ubatch,
+        disk_bytes=disk_bytes,
+        disk_seconds=disk_seconds,
     )
 
 
@@ -630,8 +704,13 @@ def remote_notes(plan: Plan, devices: list[Device]) -> list[str]:
             continue
         where = "through the RPC server on this PC" if is_loopback(dev.rpc or "") else "on another PC"
         when = "the first time this model loads" if dev.rpc_cache else "every time the model loads"
-        note = (f"layers {s.first_layer}-{s.last_layer} run on {dev.name} {where} ({dev.rpc}); "
-                f"{s.weight_bytes / GIB:.1f} GiB of weights go over the network {when}")
+        if dev.ram:
+            # (Fortissimo mode: the name already says whose RAM it is)
+            note = (f"layers {s.first_layer}-{s.last_layer} are kept in the {dev.name} and computed by that PC's CPU "
+                    f"({dev.rpc}); {s.weight_bytes / GIB:.1f} GiB of weights go over the network {when}")
+        else:
+            note = (f"layers {s.first_layer}-{s.last_layer} run on {dev.name} {where} ({dev.rpc}); "
+                    f"{s.weight_bytes / GIB:.1f} GiB of weights go over the network {when}")
         if dev.network_bandwidth:
             rate = dev.network_bandwidth
             note += f" (about {_load_time(s.weight_bytes / rate)} at {rate / 1e9:.2g} GB/s)"
@@ -643,6 +722,44 @@ def remote_notes(plan: Plan, devices: list[Device]) -> list[str]:
             note += "; that PC keeps them, so later loads send only their hashes"
         notes.append(note)
     return notes
+
+
+def lent_ram_note(plan: Plan, devices: list[Device]) -> str:
+    """What a Fortissimo plan keeps in other PCs' RAM, and how long sending the model's share to the
+    other PCs takes before it answers (cards and RAM alike; a PC that keeps the weights is not counted)."""
+    by_name = {d.name: d for d in devices}
+    used = [(s, by_name[s.device]) for s in plan.stages if s.n_layers and by_name[s.device].is_remote]
+    in_ram = [(s, d) for s, d in used if d.ram]
+    if not in_ram:
+        return ("Fortissimo mode: this model fits on the GPUs and in this PC's RAM, so no other PC's RAM is used; "
+                "it runs as it would without the mode")
+    seconds = sum(s.weight_bytes / (d.network_bandwidth or DEFAULT_NETWORK_BANDWIDTH) for s, d in used
+                  if not d.rpc_cache and not is_loopback(d.rpc or ""))
+    whose = f"the RAM of {len(in_ram)} other PCs and computed by their CPUs" if len(in_ram) > 1 else \
+        "the RAM of another PC and computed by its CPU"
+    return (f"Fortissimo mode: {sum(s.weight_bytes for s, _ in in_ram) / GIB:.1f} GiB of the model are kept in "
+            f"{whose}; every start sends the other PCs their layers first, about {_load_time(seconds)} over "
+            "1 Gb/s Ethernet (longer between sites), and generating is slow: every token waits for each of them")
+
+
+def fortissimo_note(plan: Plan, devices: list[Device], without_disk: "Plan | None" = None) -> str:
+    """What a Fortissimo plan does with the part of the model that this PC's cards and RAM do not hold.
+
+    ``without_disk`` is the plan made without leaving experts in the model file (None: there is none),
+    for a plan that does: it tells what the other PCs' RAM would have given.
+    """
+    if not plan.disk_bytes:
+        return lent_ram_note(plan, devices)
+    text = (f"Fortissimo mode: {plan.disk_bytes / GIB:.1f} GiB of the model's experts stay in its file on this "
+            "PC's drive and are read as tokens use them")
+    if any(d.ram for d in devices):
+        if without_disk is not None:
+            text += (f"; by the estimate that is faster than keeping layers in other PCs' RAM "
+                     f"({plan.tokens_per_second:.1f} against {without_disk.tokens_per_second:.1f} tokens/s), so "
+                     "their RAM is not used")
+        else:
+            text += "; with the other PCs' RAM instead, the model does not fit"
+    return text
 
 
 def waiting_note(plan: Plan, devices: list[Device]) -> str | None:
@@ -676,7 +793,7 @@ def plan_on_other_pc(model: ModelProfile, devices: list[Device], host: Host, con
     this PC's CPU rates stand in for it. Layers on that PC's CPU never count.
     """
     best: tuple[str, Plan] | None = None
-    for rpc in dict.fromkeys(d.rpc for d in devices if d.rpc and not is_loopback(d.rpc)):
+    for rpc in dict.fromkeys(d.rpc for d in devices if d.rpc and not d.ram and not is_loopback(d.rpc)):
         own = other_pc_cards(devices, rpc)
         ram = own[0].pc_ram_bytes if own else None
         there_host = host if ram is None else dataclasses.replace(
@@ -704,7 +821,7 @@ def other_pc_cards(devices: list[Device], rpc: str, keep_margin: bool = False) -
     drop = 0 if keep_margin or is_loopback(rpc) else REMOTE_FREE_MARGIN
     return [dataclasses.replace(d, rpc=None, rpc_overhead=0.0, network_bandwidth=None, rpc_cache=False,
                                 rpc_fetch=False, rpc_rtt=None, reserve_bytes=max(0, d.reserve_bytes - drop))
-            for d in devices if d.rpc == rpc]
+            for d in devices if d.rpc == rpc and not d.ram]
 
 
 def faster_on_other_pc(plan: Plan) -> bool:
@@ -940,6 +1057,10 @@ def wants_larger_chunks(plan: Plan, devices: list[Device]) -> bool:
     """
     if not (plan.cpu_layers or plan.expert_ram_bytes):
         return False
+    if plan.disk_bytes:
+        # A longer chunk copies the experts kept off the cards to the first GPU once: with part of
+        # them only in the file, every chunk would read that part from the drive again.
+        return False
     by_name = {d.name: d for d in devices}
     used = [by_name[s.device] for s in plan.stages if s.n_layers]
     return bool(used) and not any(d.is_remote for d in used)
@@ -959,7 +1080,8 @@ def _plan_chunk(
     rate = model.expert_rate_factor(host.expert_type_rates)
     if rate != 1.0:
         # The CPU computes this model's expert types more slowly per byte (Host.expert_type_rates).
-        host = dataclasses.replace(host, expert_bandwidth=host.expert_bandwidth * rate, expert_type_rates={})
+        host = dataclasses.replace(host, expert_bandwidth=host.expert_bandwidth * rate, expert_type_rates={},
+                                   expert_rate=rate)
     plan = _plan_chunk_at(model, devices, host, context, mode, kv_type, depth, ubatch)
     plan.expert_rate = rate
     return plan
@@ -980,11 +1102,16 @@ def _plan_chunk_at(
         return plan
     # The CPU's rate for experts depends on how many of them the plan leaves in
     # RAM, so plan again at the rate for that amount until it stops changing.
+    # (experts left in the file on the drive are not in RAM: only the ones that are count)
     tried: set[int] = set()
-    while plan.expert_ram_bytes and plan.expert_ram_bytes not in tried and len(tried) < 4:
-        tried.add(plan.expert_ram_bytes)
-        plan = _make_plan(model, devices, slowed_host(host, plan.expert_ram_bytes), context, mode, kv_type, depth, ubatch)
+    while _experts_in_ram(plan) and _experts_in_ram(plan) not in tried and len(tried) < 4:
+        tried.add(_experts_in_ram(plan))
+        plan = _make_plan(model, devices, slowed_host(host, _experts_in_ram(plan)), context, mode, kv_type, depth, ubatch)
     return plan
+
+
+def _experts_in_ram(plan: Plan) -> int:
+    return plan.expert_ram_bytes - plan.disk_bytes
 
 
 def slowed_host(host: Host, expert_ram_bytes: int) -> Host:
@@ -1014,6 +1141,7 @@ def _make_plan(
     depth = max(0, min(depth, context))
 
     plans: list[Plan] = []
+    drives: list[Plan] = []  # plans that leave experts in the model file on the drive
     pre = _Prefix(model, context, KV_SCALE[kv_type], ubatch, all_logits=host.all_logits)
     for m in modes:
         costs: dict = {}  # the stage prices of each card, shared by the orders (see _plan_order)
@@ -1021,10 +1149,31 @@ def _make_plan(
             plan = _plan_order(model, order, host, context, m, kv_type, depth, ubatch, pre, costs)
             if plan is not None:
                 plans.append(plan)
+    if host.disk_bandwidth > 0 and model.is_moe and mode in ("auto", "moe") and host.expert_path == "cpu":
+        # Experts that neither the cards nor this PC's RAM hold, read from the model file on the drive
+        # (see the module's text): planned on the cards alone, without the RAM that other PCs lend,
+        # and compared with the plans above by its speed.
+        cards = [d for d in devices if not d.ram]
+        costs = {}
+        for order in _orders(cards):
+            plan = _plan_order(model, order, host, context, "moe", kv_type, depth, ubatch, pre, costs, disk=True)
+            if plan is not None and plan.disk_bytes:
+                drives.append(plan)
     best: Plan | None = None
     if plans:
-        # Prefer plans with no CPU layers, then the fastest one.
-        best = min(plans, key=lambda p: (p.cpu_layers > 0, p.seconds_per_token))
+        # Prefer plans with no layers on a CPU (this PC's, or another PC's that lends its RAM), then the
+        # fastest one.
+        best = min(plans, key=lambda p: (p.cpu_layers > 0 or any(s.n_layers and s.ram for s in p.stages),
+                                         p.seconds_per_token))
+    if drives:
+        # ... and a plan that reads experts from the drive only when the model does not fit on the cards
+        # and in this PC's RAM without it: instead of other PCs' RAM when it is the faster (see
+        # DRIVE_TIE), or when nothing else holds the model.
+        drive = min(drives, key=lambda p: p.seconds_per_token)
+        lent = best is not None and any(s.n_layers and s.ram for s in best.stages)
+        if best is None or (lent and drive.seconds_per_token <= best.seconds_per_token * DRIVE_TIE):
+            best = drive
+    if best is not None:
         if streams_cpu_weights(best, model, devices):
             # Prompt batches stream the CPU's weights over the first GPU's link,
             # so among plans about as fast, take the one with the fastest link first
@@ -1041,6 +1190,23 @@ def _make_plan(
                 )
                 best = fastest_link
     if best is None:
+        # A card with too little free VRAM for any part of the model (another program holds most of it,
+        # or the output head alone is larger) makes every order fail, though the model may fit without
+        # that card: the laptop with an RTX 3050 4GB and 51 GiB of free RAM (Qwen4-35B-A3B Q4_K_M,
+        # 30.6 GiB, 2026-12-08). Plan again without the card with the least room, one card at a time.
+        cards = [d for d in devices if not d.ram]
+        if cards:
+            left_out = min(cards, key=lambda d: (d.usable_bytes, d.bandwidth))
+            try:
+                plan = _make_plan(model, [d for d in devices if d is not left_out], host, context, mode,
+                                  kv_type, depth, ubatch)
+            except PlanError:
+                pass
+            else:
+                plan.notes.append(
+                    f"{left_out.name} is not used: its {left_out.usable_bytes / GIB:.1f} GiB of free VRAM "
+                    "holds no part of this model (close programs that use the card to have it join)")
+                return plan
         total = sum(d.usable_bytes for d in devices) + host.ram_bytes
         raise PlanError(
             f"{model.name} does not fit: it needs about {model.total_weight_bytes / 1024**3:.1f} GiB of weights "
@@ -1052,7 +1218,12 @@ def _make_plan(
         best.notes.append(
             f"{best.cpu_layers} layers stay on the CPU; they will dominate the time per token"
         )
-    if best.mode == "moe":
+    if best.disk_bytes:
+        best.notes.append(
+            f"{best.disk_bytes / GIB:.1f} GiB of experts fit neither on the GPUs nor in this PC's RAM: they stay in "
+            "the model file and are read from the drive when a token uses them (the file is memory-mapped), "
+            f"about {best.disk_seconds * 1000:.0f} ms of each token")
+    elif best.mode == "moe":
         best.notes.append(
             "expert caching assumes uniform expert use, so the speed estimate is pessimistic"
         )

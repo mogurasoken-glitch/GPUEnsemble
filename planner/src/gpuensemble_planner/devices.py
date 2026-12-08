@@ -51,6 +51,9 @@ class Device:
     # llama.cpp names a server's cards by them, also when the user leaves some out (``leave_out``).
     rpc_slot: int | None = None
     rpc_cards: int | None = None
+    # Not a card: the RAM another PC lends, computed by that PC's CPU (Fortissimo mode; see ``lent_ram``).
+    # ``vram_bytes`` is then the RAM lent and ``bandwidth`` the rate that CPU runs weights at.
+    ram: bool = False
 
     @property
     def usable_bytes(self) -> int:
@@ -110,6 +113,14 @@ class Host:
     # How fast the CPU runs experts of a weight type per byte, as a share of expert_bandwidth (which
     # is for MXFP4 and the usual 4-bit types). A type not listed runs at 1. See SLOW_EXPERT_TYPES.
     expert_type_rates: dict[str, float] = field(default_factory=dict)
+    # Bytes/s at which the drive with the model file reads experts that are in neither a card nor the
+    # RAM (``diskprobe.read_rate``). 0: not known or not wanted, and every expert has to fit in RAM.
+    # Set by Fortissimo mode; see plan's "Experts left in the model file".
+    disk_bandwidth: float = 0.0
+    # Set by the plan for the model it places: the share of expert_bandwidth already taken for the
+    # model's expert types (``ModelProfile.expert_rate_factor``), so that another PC's CPU, which
+    # computes the layers kept in the RAM it lends, is slowed by the same share.
+    expert_rate: float = 1.0
 
     def kv_bandwidth(self, kv_type: str) -> float:
         return self.cpu_kv_bandwidth.get(kv_type, self.cpu_bandwidth)
@@ -233,6 +244,68 @@ def remote_device(d: dict, reserve: float, index: int) -> Device:
     rtt = d.get("rtt_ms")
     dev.rpc_rtt = float(rtt) / 1000 if rtt is not None else None
     return dev
+
+
+# Bytes/s at which another PC's CPU runs the layers kept in its RAM, when its worker does not tell.
+# A rough figure from the hand-made runs of 2026-12-04/05 (benchmarks/fortissimo-limit-models.md):
+# the time per token, less the waits for the other PCs and the main PC's own share, over the layers
+# kept in RAM and the weights a token reads in each (the dense part and the experts it routes to).
+# Qwen3.8-Flash-Next came to about 5.6 ms for 112 MiB a layer on a 6-core laptop, Qwen3.5-397B to
+# about 7.5 ms for 146 MiB on that laptop and a 2 x 8-core PC: about 20 GiB/s both times. No CPU was
+# timed by itself, and dense models were not run. One number for every CPU: it decides little, as a
+# plan fills the cards first and puts in RAM what is left.
+LENT_RAM_BANDWIDTH = 20 * GIB
+# Where a worker's second RPC server, the one for its CPU and RAM, listens: its port plus this
+# (the next two are the discovery port and the gate for llama-server's API).
+LENT_RAM_PORT_OFFSET = 3
+
+
+def lent_ram_port(rpc_port: int) -> int:
+    return rpc_port + LENT_RAM_PORT_OFFSET
+
+
+def lent_ram(entries: list[dict]) -> list[Device]:
+    """The RAM that other PCs lend, as devices, from the rig entries of their cards (Fortissimo mode).
+
+    A worker started with ``--lend-ram`` tells it in the entry of its first card:
+    ``"lend_ram": {"port": N, "ram_gib": G, "threads": T}``. That keeps it out of the
+    list of cards, so a main PC that does not pool RAM (or runs an older version)
+    never plans with it. The RAM is served by an RPC server of its own on that PC,
+    whose only device is the CPU.
+    """
+    devices = []
+    for d in entries:
+        lend = d.get("lend_ram")
+        if not isinstance(lend, dict) or not d.get("rpc") or not lend.get("ram_gib"):
+            continue
+        host = check_endpoint(str(d["rpc"])).rsplit(":", 1)[0]
+        port = int(lend.get("port") or lent_ram_port(int(str(d["rpc"]).rsplit(":", 1)[1])))
+        endpoint = check_endpoint(f"{host}:{port}")
+        if any(dev.rpc == endpoint for dev in devices):
+            continue
+        default = RPC_LOOPBACK_OVERHEAD if is_loopback(endpoint) else RPC_LAN_OVERHEAD
+        if d.get("gate"):
+            default += RPC_GATE_OVERHEAD
+        overhead = d.get("rpc_overhead_ms")
+        rate = lend.get("bandwidth_gbs")
+        rtt = d.get("rtt_ms")
+        devices.append(Device(
+            name=f"RAM on {host}",
+            vram_bytes=int(float(lend["ram_gib"]) * GIB),
+            bandwidth=float(rate) * 1e9 if rate else float(LENT_RAM_BANDWIDTH),
+            # The worker already keeps ``FREE_RAM_MARGIN`` of what is free out of what it lends.
+            reserve_bytes=0,
+            llama_device="CPU",
+            rpc=endpoint,
+            rpc_overhead=float(overhead) / 1000 if overhead is not None else default,
+            network_bandwidth=float(d["network_gbs"]) * 1e9 if d.get("network_gbs") else None,
+            rpc_rtt=float(rtt) / 1000 if rtt is not None else None,
+            pc_threads=int(lend["threads"]) if lend.get("threads") else None,
+            rpc_slot=0,
+            rpc_cards=1,
+            ram=True,
+        ))
+    return devices
 
 
 def _rig_device(d: dict, reserve: float, llama_device: str) -> Device:

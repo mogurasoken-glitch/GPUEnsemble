@@ -59,6 +59,8 @@ class ModelProfile:
     expert_types: dict[str, int] = field(default_factory=dict)
     # The longest context the model was trained for (the file's context_length; 0: not known).
     max_context: int = 0
+    # The file's tokenizer.ggml.pre: how llama.cpp splits text before it looks up tokens ("" if none).
+    tokenizer_pre: str = ""
 
     def expert_rate_factor(self, rates: dict[str, float]) -> float:
         """How fast the CPU runs this model's experts per byte, as a share of its rate for the usual
@@ -395,4 +397,5 @@ def profile_from_gguf(g: GGUFFile, kv_bytes_per_element: int = 2) -> ModelProfil
         lookup_touch_bytes=lookup_touch,
         expert_types=expert_types,
         max_context=int(g.arch_key("context_length", 0) or 0),
+        tokenizer_pre=str(g.metadata.get("tokenizer.ggml.pre", "") or ""),
     )

@@ -144,6 +144,8 @@ def run_info(plan: Plan, devices: list[Device], model: str, host: str, port: int
             # A card of another PC: its worker's address and llama.cpp's name for it there.
             "rpc": d.rpc if d is not None else None,
             "llama_device": d.llama_device if d is not None and d.rpc is not None else None,
+            # Fortissimo mode: not a card but the RAM that PC lends (its worker has no readings for it).
+            "ram": bool(d is not None and d.ram),
             "first": s.first_layer if s.n_layers else None,
             "last": s.last_layer if s.n_layers else None,
             "seconds": s.seconds_per_token,
@@ -650,7 +652,7 @@ def remote_endpoints(run: dict | None) -> list[str]:
     """The workers whose cards hold a part of the running model, in the order of the stages."""
     if not run:
         return []
-    return list(dict.fromkeys(s["rpc"] for s in run.get("stages", []) if s.get("rpc")))
+    return list(dict.fromkeys(s["rpc"] for s in run.get("stages", []) if s.get("rpc") and not s.get("ram")))
 
 
 class RemoteCards:

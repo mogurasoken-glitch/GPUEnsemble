@@ -20,6 +20,13 @@ Such a model is listed and can be chosen, but is never the one recommended.
 
 ``catalog --update`` also reads, for every model that has no profile written in the list,
 the header of its file on Hugging Face (``remote.profile_of``), so planning needs no network.
+
+An entry that only newer versions can run keeps its download source and profile under
+``"requires": {"version": "0.1.5", "hf_repo": ..., "hf_quant": ..., "profile": ...}``. The list in the
+repository reaches every installed version, and an older one would list such a model, may pick it, and
+then fail to load it (Qwen4-35B-A3B: llama.cpp b12375 refuses its 'qwen4' pre-tokenizer before 0.1.5).
+Older versions see no source or profile in it and leave it out; this version takes the fields when it is
+new enough (``usable_here``) and leaves the entry out otherwise.
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
+from . import __version__
 from .hub import HF, _request, home_dir, list_repo, select_gguf
 from .remote import profile_of
 
@@ -104,13 +112,31 @@ def _write(path: str, data: dict) -> None:
     os.replace(tmp, path)
 
 
-def checked_list(home: str | None = None) -> dict:
-    """The checked list: the bundled one, or the fetched copy when that is newer."""
+def _version(text: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", str(text).split("+", 1)[0])[:3])
+
+
+def usable_here(entry: dict, version: str = __version__) -> dict | None:
+    """The entry as this version runs it: the fields under ``requires`` (see the module's text) taken in
+    when this version is new enough, None when it is too old."""
+    needs = entry.get("requires")
+    if not isinstance(needs, dict):
+        return entry
+    if _version(version) < _version(needs.get("version", "0")):
+        return None
+    out = {k: v for k, v in entry.items() if k != "requires"}
+    out.update({k: v for k, v in needs.items() if k != "version"})
+    return out
+
+
+def checked_list(home: str | None = None, version: str = __version__) -> dict:
+    """The checked list: the bundled one, or the fetched copy when that is newer; entries this version
+    cannot run left out (``usable_here``)."""
     bundled = _read(BUNDLED) or {"models": []}
     fetched = _read(fetched_path(home))
-    if fetched and str(fetched.get("updated", "")) > str(bundled.get("updated", "")):
-        return fetched
-    return bundled
+    chosen = fetched if fetched and str(fetched.get("updated", "")) > str(bundled.get("updated", "")) else bundled
+    models = [usable_here(e, version) if isinstance(e, dict) else e for e in chosen["models"]]
+    return {**chosen, "models": [e for e in models if e is not None]}
 
 
 def model_key(repo: str) -> str:

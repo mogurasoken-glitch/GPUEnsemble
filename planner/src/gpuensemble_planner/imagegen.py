@@ -667,6 +667,11 @@ class Video:
     height: int
     frames: int
     fps: int
+    # MiniMax H3 through ComfyUI (``comfyvideo``): the clip's saved latent, the size it was sampled at (half
+    # the X2 output's) and whether it continues an earlier clip
+    latent: str | None = None
+    sampled: tuple[int, int] | None = None
+    continued: bool = False
 
 
 VIDEO_SHAPES = ("landscape", "portrait", "square")

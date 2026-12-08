@@ -93,6 +93,33 @@ class CatalogsTest(unittest.TestCase):
         self.assertIn("1 checked models", said)
         self.assertEqual([e["id"] for e in catalogs.load_all(self.home)], ["x"])
 
+    def test_a_model_only_newer_versions_run_is_left_out_by_older_ones(self) -> None:
+        # The list in the repository reaches every installed version (Qwen4-35B-A3B needs 0.1.5's
+        # pre-tokenizer override: an older version would pick it and fail to load it).
+        rig = load_rig(os.path.join(EXAMPLES, "rig-e5-supers.json"))
+        newer = {"updated": "2099-01-01", "models": [{"id": "q4", "name": "Q4", "rank": 1, "requires": {
+            "version": "0.1.5", "hf_repo": "org/Q4-GGUF", "hf_quant": "Q4_K_M",
+            "profile": {"name": "Q4", "architecture": "llama", "uniform": {"n_layers": 8, "dense_gib_per_layer": 0.1,
+                                                                          "kv_bytes_per_token_per_layer": 1024},
+                        "head_gib": 0.1, "n_vocab": 32000, "embed_gib": 0.1}}}]}
+        catalogs.fetch_checked(self.home, opener=SearchHub({}, {}, checked=newer))
+        [here] = catalogs.checked_list(self.home, version="0.1.5")["models"]
+        self.assertEqual((here["hf_repo"], here["hf_quant"]), ("org/Q4-GGUF", "Q4_K_M"))
+        self.assertNotIn("requires", here)
+        self.assertEqual(len(evaluate([here], *rig, 8192)), 1)
+        self.assertEqual(catalogs.checked_list(self.home, version="0.1.4")["models"], [])
+        self.assertEqual(catalogs.checked_list(self.home, version="0.1.10+abc1234")["models"][0]["id"], "q4")
+        # What an older version, which knows nothing of "requires", does with the raw entry: no profile and
+        # no source, so it plans nothing and reads nothing for it.
+        raw = newer["models"][0]
+        self.assertEqual(evaluate([raw], *rig, 8192), [])
+        self.assertFalse(raw.get("profile") or raw.get("hf_repo"))
+
+    def test_the_bundled_qwen4_entry_is_usable_from_this_version(self) -> None:
+        [q4] = [e for e in catalogs.checked_list(self.home, version="0.1.5")["models"] if e["id"] == "qwen4-35b-a3b"]
+        self.assertEqual(q4["hf_repo"], "ggml-org/Qwen4-35B-A3B-GGUF")
+        self.assertEqual(q4["profile"]["tokenizer_pre"], "qwen4")
+
     def test_a_repository_that_cannot_be_read_keeps_the_installed_list(self) -> None:
         said = catalogs.fetch_checked(self.home, opener=SearchHub({}, {}, checked=None))
         self.assertIn("HTTP 404", said)

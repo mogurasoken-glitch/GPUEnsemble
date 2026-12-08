@@ -38,6 +38,7 @@ Models are not part of GPUEnsemble and are not redistributed by it: each one is 
 | Qwen3.8-27B Q4_K_M | [bartowski/Qwen3.8-27B-GGUF](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF) |
 | Qwen3.8-27B Uncensored Q4_K_M (JonathanColetti; Apache-2.0; shown only when "Show uncensored" is on) | [JonathanColetti/Qwen3.8-27B-Uncensored-GGUF](https://huggingface.co/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF) |
 | Qwen3.8-27B Uncensored Q4_K_M (orcarouter; Apache-2.0; shown only when "Show uncensored" is on) | [bartowski/orcarouter_Qwen3.8-27B-Uncensored-GGUF](https://huggingface.co/bartowski/orcarouter_Qwen3.8-27B-Uncensored-GGUF) |
+| Qwen4-35B-A3B Q4_K_M (Apache-2.0; from 0.1.5) | [ggml-org/Qwen4-35B-A3B-GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) |
 | Nemotron-3-Ultra 550B-A55B Q2_K_XL | [unsloth/NVIDIA-Nemotron-3-Ultra-550B-A55B-GGUF](https://huggingface.co/unsloth/NVIDIA-Nemotron-3-Ultra-550B-A55B-GGUF) |
 | Qwen3.5-122B-A10B Q4_K_M | [unsloth/Qwen3.5-122B-A10B-GGUF](https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF) |
 | Mistral-Small-4-119B Q4_K_M | [unsloth/Mistral-Small-4-119B-2603-GGUF](https://huggingface.co/unsloth/Mistral-Small-4-119B-2603-GGUF) |

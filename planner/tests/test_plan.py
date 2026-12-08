@@ -73,6 +73,22 @@ class PlanTest(unittest.TestCase):
         by_name = {s.device: s.n_layers for s in plan.stages}
         self.assertEqual(by_name["ti"], 10)
 
+    def test_a_card_with_no_room_is_left_out_instead_of_failing(self) -> None:
+        # The laptop on 2026-12-08: a 4 GB card whose free VRAM another program held, 51 GiB of RAM,
+        # and a 30.6 GiB MoE model: every order with the card failed ("does not fit").
+        model = moe_model(40, 0.05, 0.7)
+        tiny = Device("tiny", int(1.3 * GIB), 192e9)  # 0.3 GiB usable: less than the 1 GiB head
+        plan = make_plan(model, [tiny], HOST, context=8192)
+        self.assertEqual(plan.cpu_layers, 40)
+        self.assertFalse(any(s.n_layers for s in plan.stages))
+        self.assertTrue(any("tiny is not used" in n for n in plan.notes))
+        # With a card that has room, nothing changes: it is used.
+        plan = make_plan(model, [tiny, Device("roomy", int(8 * GIB), 448e9)], HOST, context=8192)
+        self.assertEqual({s.device for s in plan.stages if s.n_layers}, {"roomy"})
+        # Too large even without the card: the usual error.
+        with self.assertRaisesRegex(PlanError, "does not fit"):
+            make_plan(moe_model(40, 0.05, 2.0), [tiny], HOST, context=8192)
+
     def test_too_big_for_vram_spills_a_cpu_prefix(self) -> None:
         model = dense_model(80, 0.48, head_gib=0.65)
         plan = make_plan(model, rig(), HOST, context=8192)

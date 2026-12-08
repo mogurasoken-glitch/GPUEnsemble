@@ -19,6 +19,11 @@ How a plan maps onto llama.cpp
   layers keep their experts on the GPU until the stage's budget is spent.
 * ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` makes CUDA number the cards the way
   nvidia-smi does, so ``CUDA0`` means the same card everywhere.
+* A plan that leaves experts in the model file on the drive (``Plan.disk_bytes``, Fortissimo mode)
+  needs llama.cpp's default, the memory-mapped file: experts pinned to the CPU with ``-ot`` are
+  then never read into RAM as a whole. On Windows llama-server's working set gets a hard upper
+  limit (``LlamaCommand.working_set_bytes``): without one, loading DeepSeek V4.1 Flash on a 32 GB
+  PC left 1.0 GiB of RAM free (benchmarks/fortissimo-one-pc.md).
 * Cards on other PCs are served there by ``ggml-rpc-server`` and reached with
   ``--rpc host:port,...``. llama.cpp names their devices RPC0, RPC1, ... in
   the order of ``--rpc`` and, per server, in the order of the server's ``-d``
@@ -33,12 +38,25 @@ import shlex
 import subprocess
 from dataclasses import dataclass, field
 
-from .childproc import spawn
-from .devices import Device
+from .childproc import limit_working_set, spawn
+from .devices import GIB, Device
 from .model import ModelProfile
 from .plan import BATCH_FOR_LARGER_UBATCH, UBATCH, Plan, offload_min_batch, streams_cpu_weights
 
 ALL_LAYERS = 999
+# RAM left to the rest of llama-server and the system below the RAM for weights, when the working set
+# of a plan with experts in the model file is limited: 15.78 GiB of the 17.78 the plan could fill, on the
+# 32 GB development PC, kept 4.2 GiB or more free while it answered.
+WORKING_SET_MARGIN = 2 * GIB
+
+# Pre-tokenizer names that newer files carry and the llama.cpp GPUEnsemble installs (llamabin.DEFAULT_TAG,
+# b12375) does not know yet, with the name it knows that splits text the same way. Qwen4-35B-A3B (2026-12-04)
+# says "qwen4": llama.cpp added that name in b12969 (ggml-org/llama.cpp#33626) as the "qwen35" rule plus
+# ignore_merges, and its vocabulary is the one Qwen3.8-Flash-Next carries with "qwen35". Checked on the E5 rig
+# with the ggml-org Q4_K_M file's own vocabulary: b12375 with "qwen35" gave the same tokens as b12969 with
+# "qwen4" for 44 of 44 texts (Japanese, Chinese, code, numbers, URLs, emoji, chat markers). Without it
+# b12375 stops with "unknown pre-tokenizer type: 'qwen4'".
+PRE_TOKENIZER_ALIASES = {"qwen4": "qwen35"}
 
 
 @dataclass
@@ -49,6 +67,11 @@ class LlamaCommand:
     notes: list[str] = field(default_factory=list)
     rpc_servers: list[str] = field(default_factory=list)  # host:port of each --rpc server
     path_first: list[str] = field(default_factory=list)  # folders put first on PATH (where Windows finds DLLs)
+    # Upper limit for the server's working set (Windows), for a plan with experts left in the mapped
+    # model file; 0: none.
+    working_set_bytes: int = 0
+    # Prompt lengths for the warm-up instead of WARMUP_PROMPTS (None: those).
+    warmup_sizes: "tuple[int, ...] | None" = None
 
     def shell(self, exe: str, windows: bool = False, model: str | None = None,
               extra: list[str] | None = None) -> str:
@@ -189,7 +212,19 @@ def llama_command(
     if cpu_experts:
         gpu_moe = [i for s in stages for i in range(s.first_layer, s.last_layer + 1) if i not in cpu_experts]
         notes.append(f"experts of {len(cpu_experts)} layers run on the CPU; {len(gpu_moe)} layers keep them on a GPU")
-    if tool == "server" and model.lookup_on_disk(ram_bytes) and model.total_weight_bytes > ram_bytes:
+    working_set = 0
+    warmup_sizes = None
+    if plan.disk_bytes:
+        # Experts that neither the cards nor the RAM hold: the file stays memory-mapped (llama.cpp's
+        # default), so only the experts a token uses come into RAM, and the system drops the ones not
+        # used for longest. Read into RAM (-lm none) the model would not fit.
+        notes.append(f"the model file is memory-mapped: {plan.disk_bytes / GIB:.1f} GiB of experts stay on the "
+                     "drive and are read when a token uses them")
+        if ram_bytes and ram_bytes > 2 * WORKING_SET_MARGIN:
+            working_set = ram_bytes - WORKING_SET_MARGIN
+        # (a long prompt uses nearly every expert, so the usual warm-up would read most of them from the drive)
+        warmup_sizes = WARMUP_PROMPTS_SHORT
+    elif tool == "server" and model.lookup_on_disk(ram_bytes) and model.total_weight_bytes > ram_bytes:
         # A model with lookup tables (Qwen3.8-Flash-Next: 27 GiB of n-gram rows of which a token reads 16),
         # whose plan keeps the rest within the RAM for weights. Mapped, the rows no token has asked for stay on the disk; read into
         # RAM, the tables alone would take more than half of a 64 GiB PC.
@@ -204,12 +239,17 @@ def llama_command(
         # 7.8-8.0 from the first request, at the cost of a ~5 min load.
         args += ["-lm", "none", "--no-host"]
         notes.append("the model is read into RAM instead of memory-mapped; loading takes several minutes")
+    alias = PRE_TOKENIZER_ALIASES.get(model.tokenizer_pre)
+    if tool == "server" and alias:
+        args += ["--override-kv", f"tokenizer.ggml.pre=str:{alias}"]
+        notes.append(f"the file's pre-tokenizer {model.tokenizer_pre!r} is read as {alias!r}, which splits text the same "
+                     "way, for the llama.cpp release GPUEnsemble uses")
     env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
     if cpu_experts and plan.ubatch > UBATCH and streams_cpu_weights(plan, model, devices):
         # Short prompts stay on the CPU: copying their experts to the GPU takes longer than computing them.
         env["GGML_OP_OFFLOAD_MIN_BATCH"] = str(offload_min_batch(plan))
     return LlamaCommand(args=args, env=env, cpu_expert_layers=cpu_experts, notes=notes,
-                        rpc_servers=servers)
+                        rpc_servers=servers, working_set_bytes=working_set, warmup_sizes=warmup_sizes)
 
 
 def _server_address(args: list[str]) -> tuple[str, int]:
@@ -290,6 +330,9 @@ def _stop(proc: "subprocess.Popen") -> None:
 # (CUDA 12.4 on Turing) has the driver compile each class on first use: on the
 # E5 rig the first 17-token prompt took 30 s and the next 3-token one 39 s.
 WARMUP_PROMPTS = (1, 4, 12, 24, 48, 96, 192, 512)
+# For a plan with experts left in the model file: DeepSeek V4.1 Flash read a 488-token prompt in 39 s
+# and 42 GiB from the drive (benchmarks/fortissimo-one-pc.md), so only short prompts warm it up.
+WARMUP_PROMPTS_SHORT = (1, 4, 12, 24)
 
 
 def warm_up(host: str, port: int, sizes: tuple[int, ...] = WARMUP_PROMPTS, timeout: float = 900.0) -> float:
@@ -414,6 +457,15 @@ def run(exe: str, command: LlamaCommand, model_path: str, extra: list[str] | Non
         proc, guard = spawn(argv, env)
     if not guard.active:
         log.say(f"note: if this launcher is killed, {os.path.basename(exe)} may keep running ({guard.how})")
+    if command.working_set_bytes:
+        # (right after the start: the limit has to be there before the weights pass through the mapped file)
+        problem = limit_working_set(proc, command.working_set_bytes)
+        if problem is None:
+            log.say(f"note: {os.path.basename(exe)} may keep {command.working_set_bytes / GIB:.1f} GiB in RAM at "
+                    "most; the rest of the model stays in the file on the drive")
+        elif problem:
+            log.say(f"warning: no limit on the RAM {os.path.basename(exe)} uses ({problem}): if this PC runs "
+                    "out of RAM while the model loads, close other programs and start again")
     try:
         if not server:
             return _wait(proc, stop)
@@ -426,7 +478,7 @@ def run(exe: str, command: LlamaCommand, model_path: str, extra: list[str] | Non
                 log.say(f"loaded in {seconds:.0f} s; warming up (the first start on a PC compiles GPU kernels, "
                         "which can take a few minutes once)")
                 try:
-                    warm = interruptible(warm_up, host, port)
+                    warm = interruptible(warm_up, host, port, command.warmup_sizes or WARMUP_PROMPTS)
                     timing += f", warmed up in {warm:.0f} s"
                 except OSError as e:
                     try:

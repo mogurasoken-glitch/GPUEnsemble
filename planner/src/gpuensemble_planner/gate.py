@@ -23,6 +23,7 @@ import ipaddress
 import socket
 import sys
 import threading
+from http.server import ThreadingHTTPServer
 from typing import Callable, Iterable
 
 BUFFER = 1 << 20
@@ -70,6 +71,48 @@ def exclusive(sock: socket.socket) -> None:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
     else:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+
+class ExclusiveHTTPServer(ThreadingHTTPServer):
+    """A ThreadingHTTPServer that keeps its port to itself. Python's HTTPServer asks for SO_REUSEADDR, and
+    on Windows that lets it bind a port another program already listens on: on the RTX 4090 PC
+    (2026-12-05) WSL's relay held 127.0.0.1:8080 for a Docker container, GPUEnsemble bound 8080 as well,
+    and the chat page's requests went to the container (404 Not Found)."""
+
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def port_taken(host: str, port: int, connect: Callable = socket.create_connection) -> bool:
+    """Whether another program has ``port``: something answers on it at this PC, or it cannot be bound."""
+    try:
+        with connect(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        pass
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if sys.platform == "win32":
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            s.bind((host if host not in ("", "localhost") else "127.0.0.1", port))
+        except OSError:
+            return True
+    return False
+
+
+def free_port_from(host: str, port: int, also: Iterable[int] = (), tries: int = 50,
+                   taken: Callable[[str, int], bool] | None = None) -> int | None:
+    """``port`` when it (and each ``port + n`` of ``also``) is free, else the next such port; None when
+    none of ``tries`` is."""
+    taken = taken or port_taken  # looked up now, so that tests can replace it
+    for p in range(port, port + tries):
+        if not any(taken(host, q) for q in (p, *(p + n for n in also))):
+            return p
+    return None
 
 
 def reached_itself(sock: socket.socket) -> bool:

@@ -56,7 +56,7 @@ import sys
 import time
 import webbrowser
 
-from .devices import (GIB, Device, Host, available_ram_bytes, detect_gpus, detect_host, is_loopback, leave_out, load_gpus, load_rig, other_cards,
+from .devices import (GIB, Device, Host, available_ram_bytes, detect_gpus, detect_host, is_loopback, leave_out, lent_ram, load_gpus, load_rig, other_cards,
                       ram_for_weights_now)
 from .discovery import discovery_port, find_workers, is_this_pc, measure_rtt, one_address_each
 from .fetch import Piece, ask_to_fetch, stage_tensors
@@ -70,12 +70,12 @@ from .ownengine import (CHUNK, Placement, engine_command, engine_features, engin
 from .ownengine import auto_context as engine_auto_context
 from .ownengine import runs as engine_runs
 from .ownengine import ARCHITECTURES as ENGINE_ARCHITECTURES
-from .plan import (AUTO_CONTEXT_BASE, Plan, PlanError, auto_context, make_plan, other_pc_cards, remote_load_seconds,
-                   serving_pc)
+from .plan import (AUTO_CONTEXT_BASE, Plan, PlanError, auto_context, fortissimo_note, make_plan, other_pc_cards,
+                   remote_load_seconds, serving_pc)
 from .recommend import MIN_SPEED, evaluate, format_table, load_catalog, pick
 from .remote import profile_of
 from . import __version__
-from . import appstate, boost, cardhold, cardkick, catalogs, chatstore, comfyvideo, conductor, enginepage, handoff, homelan, hub, imagegen, monitor, preview, serving, tailscale, teamchoice, worker
+from . import appstate, boost, cardhold, cardkick, catalogs, chatstore, comfyvideo, conductor, diskprobe, enginepage, handoff, homelan, hub, imagegen, monitor, mtp, preview, serving, tailscale, teamchoice, worker
 
 # How the user starts this program, for the commands it suggests. The Windows
 # zip's launcher sets it to gpuensemble.cmd.
@@ -147,7 +147,8 @@ def format_plan(plan: Plan) -> str:
         )
     lines += [
         "",
-        f"weights in RAM: {plan.cpu_bytes / GIB:.1f} GiB",
+        f"weights in RAM: {plan.cpu_bytes / GIB:.1f} GiB"
+        + (f"   experts left on the drive: {plan.disk_bytes / GIB:.1f} GiB" if plan.disk_bytes else ""),
         f"estimated generation speed: {plan.tokens_per_second:.1f} tokens/s with {plan.depth} tokens in the "
         f"context ({plan.seconds_per_token * 1000:.1f} ms per token); "
         f"{plan.tokens_per_second_empty:.1f} with an empty context, {plan.tokens_per_second_full:.1f} with a full one",
@@ -234,14 +235,20 @@ def _hardware(args: argparse.Namespace, wait: float = 0.0, install: bool = False
               f"{host.threads} CPU threads (a rig file gives better speed estimates)", file=sys.stderr)
         for note in notes:
             print(f"note: {note}", file=sys.stderr)
+    # Fortissimo mode (`up --mode fortissimo`, --pool-ram): the RAM that other PCs lend counts too.
+    pool = {"pool_ram": True} if getattr(args, "pool_ram", False) else {}
     for path in getattr(args, "remote", None) or []:
         if path == "auto" or path.startswith("auto:"):
-            remote = found_remote(path, wait)
+            remote = found_remote(path, wait, **pool)
         else:
-            remote = load_remote(path)
-            print(f"remote: {len(remote)} GPU(s) from {path}: " +
+            remote = load_remote(path, **pool)
+            print(f"remote: {sum(1 for d in remote if not d.ram)} GPU(s) from {path}: " +
                   ", ".join(f"{d.name} ({d.rpc})" for d in remote), file=sys.stderr)
         devices = devices + remote
+    if pool and not any(d.ram for d in devices):
+        print(f"note: no other PC lends its RAM (start `{PROG} worker --lan --lend-ram` on the PCs that should): "
+              "the plan uses the GPUs and this PC's RAM (and, for a MoE model too large for them, its file on "
+              "this PC's drive)", file=sys.stderr)
     names = [d.name for d in devices]
     if len(set(names)) != len(names):
         raise ValueError("two GPUs have the same name; rename one in the rig or --remote file")
@@ -274,12 +281,42 @@ def _find(spec: str, port: int = worker.DEFAULT_PORT):
     return one_address_each(workers, tailscale.is_tailnet_address)
 
 
+def _drive(args: argparse.Namespace, host: Host, path: str | None, log) -> None:
+    """Fortissimo mode: tell the plan how fast the drive with the model file is, so that it may leave
+    experts in the file (plan: "Experts left in the model file"). ``--disk-gbs`` gives the rate (0: no
+    such plans); else the drive is measured once with a short read of ``path`` (``diskprobe``)."""
+    if not getattr(args, "pool_ram", False) or host.disk_bandwidth or getattr(args, "_drive_measured", False):
+        return
+    given = getattr(args, "disk_gbs", None)
+    if given is not None:
+        host.disk_bandwidth = max(0.0, given) * 1e9
+        args._drive_measured = True
+        return
+    if not path or not os.path.isfile(path):
+        return
+    args._drive_measured = True
+    rate = diskprobe.read_rate(diskprobe.largest_part(path))
+    if rate is None:
+        log("note: the drive with the model file could not be measured, so plans keep every expert on a GPU or "
+            "in RAM (--disk-gbs N gives its rate)")
+        return
+    host.disk_bandwidth = diskprobe.mapped_rate(rate)
+    log(f"drive: the model file's drive reads at {rate / 1e9:.2f} GB/s; experts left in the file would come in at "
+        f"about {host.disk_bandwidth / 1e9:.2f} GB/s")
+
+
+# Tokens/s the model that `up --mode fortissimo` picks by itself must reach: the mode is for the largest
+# model that runs at all (the hand-made runs of 2026-12-04/05 gave 1.9 to 5.2 tokens/s).
+FORTISSIMO_MIN_SPEED = 1.0
+
 # How long `up` waits for a worker's user to type y the first time (Ctrl+C goes on without it).
 APPROVAL_WAIT = 120.0
 
 
-def found_remote(spec: str, wait: float = 0.0, sleep=time.sleep, workers=None):
+def found_remote(spec: str, wait: float = 0.0, sleep=time.sleep, workers=None, pool_ram: bool = False):
     """GPUs of the workers that answer on the LAN or the tailnet (--remote auto) and let this PC in.
+
+    With ``pool_ram`` (Fortissimo mode), also the RAM of the workers that lend it (``devices.lent_ram``).
 
     Asked by broadcast, this PC's own worker answers too; it is left out, as
     its GPUs are used here directly. Named addresses (auto:ADDR) are used as given.
@@ -306,7 +343,8 @@ def found_remote(spec: str, wait: float = 0.0, sleep=time.sleep, workers=None):
                 w.rtt = measure_rtt(w)
                 if w.rtt is not None:
                     far = f" (round trip {w.rtt * 1000:.1f} ms)"
-            gpus = load_gpus(w.rig_entries())
+            entries = w.rig_entries()
+            gpus = load_gpus(entries) + (lent_ram(entries) if pool_ram else [])
             devices += gpus
             print(f"remote: {w.name} at {w.endpoint}{far}: " + ", ".join(d.name for d in gpus), file=sys.stderr)
         else:
@@ -427,20 +465,23 @@ def _find_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
-def load_remote(path: str):
-    """GPUs on other PCs from a --remote file: {"gpus": [...]} as ``worker`` prints it, or the list."""
+def load_remote(path: str, pool_ram: bool = False):
+    """GPUs on other PCs from a --remote file: {"gpus": [...]} as ``worker`` prints it, or the list.
+    With ``pool_ram`` (Fortissimo mode), also the RAM those PCs lend (``devices.lent_ram``)."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     entries = data.get("gpus") if isinstance(data, dict) else data
     if not isinstance(entries, list) or not all(isinstance(e, dict) and e.get("rpc") for e in entries):
         raise ValueError(f"{path}: every GPU in a --remote file needs \"rpc\": \"host:port\"")
-    return load_gpus(entries)
+    return load_gpus(entries) + (lent_ram(entries) if pool_ram else [])
 
 
 def _recommend(args: argparse.Namespace) -> int:
     try:
         devices, host = _hardware(args)
         host.expert_path = "cpu"  # the plan is carried out by llama.cpp
+        _drive(args, host, diskprobe.largest_gguf(models_dir()) if getattr(args, "pool_ram", False) else None,
+               lambda s: print(s, file=sys.stderr, flush=True))
         entries = load_catalog(args.catalog)
         candidates = evaluate(entries, devices, host, args.ctx)
     except (RuntimeError, ValueError, OSError) as e:
@@ -661,19 +702,106 @@ def _start_there(args: argparse.Namespace, entry: dict, devices, host, log, auto
         session.close()
 
 
+def _mtp_head(choice: str, entry: dict | None, path: str, args, log):
+    """The model's MTP head for ``--mtp auto`` (``mtp.MtpHead``), or None when it is off or the model has no
+    separate head. A catalog model's head is downloaded into the model's folder (asked first, like the
+    model); for a .gguf the user names, a head in the same folder is used."""
+    if choice == "off":
+        return None
+    if entry is None:
+        folder = os.path.dirname(os.path.abspath(path))
+        heads = sorted(n for n in os.listdir(folder) if hub.is_mtp_head(n)) if os.path.isdir(folder) else []
+        if not heads:
+            return None
+        head_path = os.path.join(folder, heads[0])
+    else:
+        try:
+            head_path = hub.pull_mtp(entry, base=args.dir, say=log, confirm=lambda q: _confirm(q, args.yes))
+        except LookupError as e:
+            if "no MTP head" not in str(e):  # (most models have none: nothing to say)
+                log(f"note: generating without the MTP head: {e}")
+            return None
+        except OSError as e:
+            log(f"note: generating without the MTP head: it could not be downloaded ({e})")
+            return None
+    try:
+        return mtp.read_head(head_path)
+    except (GGUFError, ValueError, OSError) as e:
+        log(f"note: generating without the MTP head: {e}")
+        return None
+
+
+def _mtp_args(head, card, log) -> list[str]:
+    where = f"its attention on {card.name}, its experts in RAM" if card else "all of it on the CPU"
+    log(f"note: the MTP head drafts {mtp.DRAFT_TOKENS} tokens ahead ({where}); answers stay the same, "
+        "generating gets faster (--mtp off turns it off)")
+    return mtp.draft_args(head.path, card)
+
+
+def _mtp_extra(choice: str, entry: dict | None, path: str, plan, devices, host, args, log) -> list[str]:
+    """llama-server arguments for drafting with the model's MTP head (``--mtp auto``); [] when it is off,
+    the model has no separate head, or this PC has no room left for it (``_mtp_head`` finds the head)."""
+    head = _mtp_head(choice, entry, path, args, log)
+    if head is None:
+        return []
+    card = mtp.draft_card(plan, devices, head)
+    if not mtp.fits_in_ram(plan, host, head, card):
+        log(f"note: generating without the MTP head: it needs {mtp.ram_needed(head, card) / 1024**3:.1f} GiB "
+            "of RAM that the model leaves too little of")
+        return []
+    return _mtp_args(head, card, log)
+
+
+UP_PORT = 8080  # `up`'s port when none is given
+
+
+def _choose_port(args: argparse.Namespace, log, also: tuple[int, ...] = ()) -> bool:
+    """``args.port``: the one asked for as it is, else UP_PORT or, when another program has it, the next free
+    port (the RTX 4090 PC, 2026-12-05: a Docker container held 8080 through WSL and the chat page reached it).
+    False when none is free."""
+    if getattr(args, "port", None) is not None:
+        return True
+    from . import gate
+
+    port = gate.free_port_from(args.host, UP_PORT, also)
+    if port is None:
+        log(f"error: ports {UP_PORT}-{UP_PORT + 49} are all used by other programs; choose one with --port")
+        return False
+    if port != UP_PORT:
+        log(f"port {UP_PORT} is used by another program on this PC; the chat page and API use port {port} instead")
+    args.port = port
+    return True
+
+
 def _up(args: argparse.Namespace) -> int:
     """detect -> recommend -> pull -> setup -> plan on the real file -> llama-server."""
     log = lambda s: print(s, file=sys.stderr, flush=True)  # noqa: E731
+    if getattr(args, "mode", "ensemble") != "conductor" and not _choose_port(args, log):
+        return 1
     # No --ctx: the model is picked (and started on another PC) for AUTO_CONTEXT_BASE tokens, and then
     # gets the longest context its plan here allows at about the same speed (auto_context).
     auto_ctx = args.ctx is None
     if auto_ctx:
         args.ctx = AUTO_CONTEXT_BASE
+    # Fortissimo mode: the largest model the PCs hold together, with the RAM that the other PCs lend
+    # (`worker --lend-ram`) beside every card and this PC's RAM. It runs slowly (the hand-made runs gave
+    # 2-5 tokens/s), so the model picked by itself only has to reach FORTISSIMO_MIN_SPEED, and the MTP
+    # head is used when the model has one (what it needs is kept free before the layers are placed).
+    fortissimo = getattr(args, "mode", "ensemble") == "fortissimo"
+    if fortissimo:
+        args.pool_ram = True
+    if getattr(args, "min_speed", None) is None:
+        args.min_speed = FORTISSIMO_MIN_SPEED if fortissimo else MIN_SPEED
+    mtp_choice = getattr(args, "mtp", None) or ("auto" if fortissimo else "off")
     if getattr(args, "mode", "ensemble") == "conductor":
         return _up_conductor(args, log)
     # GPUEnsemble's own engine instead of llama-server: asked for (own), or used when it can run this
     # model on this PC and left for llama.cpp when it cannot (auto)
     engine = getattr(args, "engine", "llama.cpp")
+    if fortissimo and engine != "llama.cpp":
+        log("note: Fortissimo mode runs the model with llama.cpp: GPUEnsemble's own engine does not use "
+            "other PCs' RAM")
+        engine = args.engine = "llama.cpp"
     own, auto = engine in ("own", "auto"), engine == "auto"
     engine_exe = None
     if own:
@@ -689,11 +817,16 @@ def _up(args: argparse.Namespace) -> int:
         if getattr(args, "threads", None):
             host.threads = args.threads
         entry, path = None, None
+        mtp_extra: list[str] = []
+        mtp_head, mtp_card = None, None
         if args.model and args.model.lower().endswith(".gguf"):
             path = args.model
         elif args.model:
             entry = _find_entry(args.model, args.catalog)
         else:
+            # (Fortissimo mode: the drive models are kept on, measured on the largest one there, so that
+            # the list counts the models whose experts would stay in their file)
+            _drive(args, host, diskprobe.largest_gguf(args.dir or models_dir()) if fortissimo else None, log)
             entries = load_catalog(args.catalog)
             candidates = evaluate(entries, devices, host, args.ctx)
             best = pick(candidates, args.min_speed)
@@ -725,6 +858,22 @@ def _up(args: argparse.Namespace) -> int:
                              + os.path.join(home_dir(), "engine"))
         log(f"model: {path}")
         model = _load_model(path)
+        _drive(args, host, path, log)
+        if fortissimo and mtp_choice != "off":
+            # The model takes nearly all the room there is: keep the head's share free first, on this
+            # PC's roomiest card and in its RAM, and place the layers in the rest.
+            mtp_head = _mtp_head(mtp_choice, entry, path, args, log)
+            if mtp_head is not None:
+                roomy_devices, roomy_host, mtp_card = mtp.reserve(devices, host, mtp_head)
+                try:
+                    make_plan(model, roomy_devices, roomy_host, context=min(args.ctx, model.max_context or args.ctx),
+                              kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
+                except PlanError:
+                    log("note: generating without the MTP head: the model fits only with the room the head "
+                        "would take")
+                    mtp_head = mtp_card = None
+                else:
+                    devices, host = roomy_devices, roomy_host
         if auto_ctx:
             # (llama.cpp's plan, also when the own engine is to run the model: llama.cpp takes over when it cannot)
             plan = auto_context(model, devices, host, kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
@@ -799,6 +948,10 @@ def _up(args: argparse.Namespace) -> int:
                 inst = installed() or setup(log=log)
                 exe = inst.server
             command = llama_command(plan, model, devices, tool="server", threads=host.threads, ram_bytes=host.ram_bytes)
+            if mtp_head is not None:
+                mtp_extra = _mtp_args(mtp_head, mtp_card, log)  # (its room was kept free before the plan)
+            elif not fortissimo:
+                mtp_extra = _mtp_extra(mtp_choice, entry, path, plan, devices, host, args, log)
     except KeyboardInterrupt:
         log("\nstopped; run up again to continue where it stopped")
         return 130
@@ -811,6 +964,15 @@ def _up(args: argparse.Namespace) -> int:
         log("note: beta: GPUEnsemble's own engine runs this model instead of llama.cpp")
     for note in command.notes:
         log(f"note: {note}")
+    if fortissimo:
+        without_disk = None
+        if plan.disk_bytes and any(d.ram for d in devices):
+            try:
+                without_disk = make_plan(model, devices, dataclasses.replace(host, disk_bandwidth=0.0),
+                                         context=plan.context, kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
+            except PlanError:
+                pass
+        log(f"note: {fortissimo_note(plan, devices, without_disk)}")
     if not _rpc_servers_up(command, log):
         return 1
     if entry is not None and not own:
@@ -864,6 +1026,8 @@ def _up(args: argparse.Namespace) -> int:
             "for them, and saving them would slow the start of each new chat")
     if not own and "--metrics" not in args.extra:
         extra.append("--metrics")  # tokens and seconds for `monitor` and the app
+    if not own:
+        extra += mtp_extra
     extra += args.extra
     shown = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
     if own:
@@ -1087,6 +1251,10 @@ def _up_conductor(args: argparse.Namespace, log) -> int:
     """Conductor mode: each member of the team on a card of its own, the gateway on --port."""
     import threading
     import urllib.request
+
+    # the members listen on the ports from --port + 10 on
+    if not _choose_port(args, log, also=tuple(range(10, 20))):
+        return 1
 
     try:
         wait = APPROVAL_WAIT if not args.yes and sys.stdin.isatty() else 0.0
@@ -1333,7 +1501,8 @@ def _worker(args: argparse.Namespace) -> int:
                             install=lambda: installed() or setup(log=log), exe=args.exe, log=log,
                             allow=allow, allow_any=args.allow_any, lan=args.lan,
                             tailnet=None if args.ask_tailscale else tailscale.read_status, serve=args.serve,
-                            trust_lan=homelan.HomeLan() if args.trust_lan and args.lan else None)
+                            trust_lan=homelan.HomeLan() if args.trust_lan and args.lan else None,
+                            lend_ram=getattr(args, "lend_ram", False))
     except KeyboardInterrupt:
         log("\nstopped")
         return 130
@@ -1715,8 +1884,9 @@ def main(argv: list[str] | None = None) -> int:
     p_up.add_argument("--ctx", type=int, default=None,
                       help="context length in tokens (default auto: the longest this PC holds at about the speed of "
                            f"{AUTO_CONTEXT_BASE}, up to the model's own limit)")
-    p_up.add_argument("--min-speed", type=float, default=MIN_SPEED,
-                      help=f"tokens/s the recommended model must reach (default {MIN_SPEED:g})")
+    p_up.add_argument("--min-speed", type=float, default=None,
+                      help=f"tokens/s the recommended model must reach (default {MIN_SPEED:g}; "
+                           f"{FORTISSIMO_MIN_SPEED:g} with --mode fortissimo)")
     p_up.add_argument("--kv", choices=["auto", "f16", "q8_0", "q4_0"], default="auto")
     p_up.add_argument("--chunk", choices=["auto", "512", "1024", "2048", "4096"], default="auto",
                       help="tokens of a prompt chunk, llama.cpp -ub (default auto: 512, or longer when weights stay in RAM and it costs generation little)")
@@ -1737,7 +1907,9 @@ def main(argv: list[str] | None = None) -> int:
                       help="with --engine own or auto: path of gpue-server (default: the GPUENSEMBLE_ENGINE_EXE "
                            "variable, then gpue-server in the engine folder of the GPUEnsemble home)")
     p_up.add_argument("--host", default="127.0.0.1", help="address to listen on (0.0.0.0 for the LAN)")
-    p_up.add_argument("--port", type=int, default=8080)
+    p_up.add_argument("--port", type=int, default=None,
+                      help=f"port of the chat page and API (default {UP_PORT}, or the next free one when another "
+                           f"program has it)")
     p_up.add_argument("--yes", "-y", action="store_true", help="download without asking")
     p_up.add_argument("--open", action="store_true", help="open the chat page in the browser when ready")
     p_up.add_argument("--no-handoff", action="store_true",
@@ -1769,13 +1941,41 @@ def main(argv: list[str] | None = None) -> int:
                       help="boost mode: lock the graphics clocks of this PC's cards that run the model (nvidia-smi "
                            "-lgc) until it stops, so that they do not slow down while they wait; asks for "
                            "administrator rights; Windows; more power")
+    p_up.add_argument("--mtp", choices=["auto", "off"], default=None,
+                      help="draft a few tokens ahead with the model's MTP head and let the model check them in one "
+                           "pass (llama.cpp --spec-type draft-mtp): auto downloads the head when the model's "
+                           "repository has one (asks first) and uses it when this PC has room (its experts stay in "
+                           "RAM, about 3.4 GiB for Qwen3.8-Flash-Next, the rest takes about 1 GiB of a card); "
+                           "the answers stay the same. Measured with Flash-Next on three PCs: 1.2-1.7x faster "
+                           "generating (default off: not measured yet with the whole model on one PC's cards; "
+                           "auto with --mode fortissimo, where every token waits for other PCs)")
     p_up.add_argument("extra", nargs="*", help="extra arguments passed to llama-server (after --)")
     concerto: list[argparse.ArgumentParser] = []
+    modes = ["ensemble"] + (["conductor"] if preview.CONCERTO else []) + (["fortissimo"] if preview.FORTISSIMO else [])
+    if len(modes) > 1:  # (the modes not in the public release yet: preview.py)
+        told = "ensemble (default): one model split over the cards"
+        if preview.CONCERTO:
+            told += ("; conductor: a model of its own on each card, directed by a main model on the largest card "
+                     "(experimental; the team is picked from the cards and the catalog unless --team gives it; "
+                     "`team` shows it first)")
+        if preview.FORTISSIMO:
+            told += ("; fortissimo: the largest model the PCs hold together: one model split over the cards, this "
+                     "PC's RAM and the RAM of the other PCs whose workers lend it (worker --lend-ram), whose CPUs "
+                     "compute the layers kept there (experimental; slow, a few tokens/s, and each start sends "
+                     "those layers over the network)")
+        p_up.add_argument("--mode", choices=modes, default="ensemble", help=told)
+    if preview.FORTISSIMO:
+        for p in (p_plan, p_args, p_run, p_rec):
+            p.add_argument("--pool-ram", action="store_true",
+                           help="plan as `up --mode fortissimo` does: with the RAM that other PCs lend "
+                                "(worker --lend-ram), beside their GPUs, or with a MoE model's experts left in "
+                                "its file on this PC's drive, whichever is faster")
+        for p in (p_plan, p_args, p_run, p_rec, p_up):
+            p.add_argument("--disk-gbs", type=float, default=None, metavar="N",
+                           help="Fortissimo mode: GB/s at which experts left in the model file come in from its "
+                                "drive (default: measured with a short read of the file; 0: never leave experts "
+                                "in the file)")
     if preview.CONCERTO:  # not in the public release yet (preview.py)
-        p_up.add_argument("--mode", choices=["ensemble", "conductor"], default="ensemble",
-                          help="ensemble (default): one model split over the cards; conductor: a model of its own on "
-                               "each card, directed by a main model on the largest card (experimental; the team is "
-                               "picked from the cards and the catalog unless --team gives it; `team` shows it first)")
         p_up.add_argument("--best", action="store_true",
                           help="with --mode conductor and no --team: the best-ranked models for the cards, downloading "
                                "what is missing (default: the downloaded ones first)")
@@ -1855,6 +2055,11 @@ def main(argv: list[str] | None = None) -> int:
     p_work.add_argument("--serve", action="store_true",
                         help="let the main PC start a whole model on this PC when it fits on these GPUs alone: this PC "
                              "then downloads the model and runs it itself, which is faster than lending the GPUs")
+    if preview.FORTISSIMO:
+        p_work.add_argument("--lend-ram", action="store_true",
+                            help="lend this PC's RAM too, for a main PC started with `up --mode fortissimo`: layers "
+                                 "that fit on no card are kept here and computed by this PC's CPU (a second RPC "
+                                 "server, on the port three above --port, for the same PCs as the GPUs)")
     p_work.add_argument("--exe", default=None, help="ggml-rpc-server to use (default: the one `setup` installs)")
     p_work.add_argument("--allow", help="addresses or networks that may use these GPUs, e.g. 192.168.10.1 or "
                                         "192.168.10.0/24 (needed with --host other than 127.0.0.1)")
@@ -1909,6 +2114,7 @@ def main(argv: list[str] | None = None) -> int:
             host.expert_path = "cpu"
         # llama-bench's prompt test asks for the logits of every token of a chunk; llama-server for the last one's.
         host.all_logits = getattr(args, "tool", "server") == "bench"
+        _drive(args, host, path, lambda s: print(s, file=sys.stderr, flush=True))
         plan = make_plan(model, devices, host, context=args.ctx, mode=args.mode, kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
         command = llama_command(plan, model, devices, tool=args.tool, threads=host.threads, ram_bytes=host.ram_bytes) if args.command in ("args", "run") else None
     except (GGUFError, PlanError, RuntimeError, ValueError, OSError) as e:

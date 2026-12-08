@@ -2669,6 +2669,13 @@ int pipeline::can_rewind(int n_past) const {
 
 void pipeline::remember() {
     if (m_.hp.recurrent()) {
+        // The copies are a graph on each state's device: the keep-awake thread must not synchronize that
+        // device while CUDA records it (gpue-server with Qwen3.5-9B on one card and GPUE_AWAKE ended on
+        // "operation not permitted when stream is capturing" in the warm-up, the E5, 2026-12-04).
+        std::vector<std::unique_ptr<computing_lock>> held;
+        for (share * sh : shares_of(stages_)) {
+            held.emplace_back(new computing_lock(*sh));
+        }
         states_->run(true);
         kept_at_ = n_past_;
     }
@@ -2679,6 +2686,10 @@ void pipeline::rewind(int n_past) {
         throw std::runtime_error("gpue: cannot rewind to a position that was not read (or, with recurrent layers, not remembered)");
     }
     if (m_.hp.recurrent() && n_past < n_past_) {
+        std::vector<std::unique_ptr<computing_lock>> held;  // (as in remember)
+        for (share * sh : shares_of(stages_)) {
+            held.emplace_back(new computing_lock(*sh));
+        }
         if (n_past == 0) {
             states_->zero();
         } else {

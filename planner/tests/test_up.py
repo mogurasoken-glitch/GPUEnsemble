@@ -8,8 +8,23 @@ import unittest
 from unittest import mock
 
 from gpuensemble_planner import cli
+from gpuensemble_planner import gate
 from gpuensemble_planner.llamabin import Install
 from gpuensemble_planner.model import ModelProfile
+
+
+# `up` without --port moves off 8080 when another program has it (cli._choose_port); these tests expect 8080
+# whatever runs on the PC that tests them (the Local CI's PC had GPUEnsemble itself on 8080, 2026-12-06).
+_port_free = mock.patch.object(gate, "port_taken", return_value=False)
+
+
+def setUpModule() -> None:
+    _port_free.start()
+
+
+def tearDownModule() -> None:
+    _port_free.stop()
+
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
 RIG = os.path.join(EXAMPLES, "rig-e5-turing.json")
@@ -550,8 +565,8 @@ class ThereTest(UpCase):
         code, err = self.up("--remote", self.serves, "--min-speed", "25")
         self.assertEqual(code, 0, err)
         # recommended for 8192 tokens, then started with the longest context the other PC's cards hold
-        self.assertEqual(self.asked, [("100.64.0.2", 50053, "qwen3.8-27b", 32768)])
-        self.assertIn("recommended: Qwen3.8-27B", err)
+        self.assertEqual(self.asked, [("100.64.0.2", 50053, "qwen4-35b-a3b", 65536)])
+        self.assertIn("recommended: Qwen4-35B-A3B", err)
         [row] = [line for line in err.splitlines() if line.lstrip().startswith("* ")]
         self.assertIn("runs on the other PC", row)
 

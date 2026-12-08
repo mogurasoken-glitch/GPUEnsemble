@@ -20,6 +20,14 @@ On an RTX 2080 SUPER 8 GB (E5, 2026-12-01, driver 621) a 2 s clip took 57 s to s
 213 s; with the first load of the weights each took about 330 s. The card peaked at 7.6 GiB.
 
 ``command`` starts that ComfyUI on one card; ``make_video`` sends the recipe's graph and returns the MP4.
+
+Continuing a clip (``make_video(after=...)``): ``setup`` also adds NikoDemon80/ComfyUI-H3-Motion-Context
+(GPL-3.0, at a fixed commit). Every clip's latent (picture and sound together) is saved beside its MP4, and
+a continuation starts from the previous clip's last 22 frames, held in the new clip's latent with a noise
+mask of 0, and its sound under them. Nothing is decoded and encoded again, so motion, speed and sound go on
+across the join. On the RTX 4090 (2026-12-08, 544x960, 2-step) four 5 s clips joined into 15.8 s with no
+visible seam, 13 s per clip. The new clip starts with those 22 frames (0.9 s): it plays as "the last moment,
+then what happens next".
 The recipe makes a clip from a first-frame picture (image to video); with the user's picture the clip
 starts from it and keeps its character and style, without one the picture is taken out of the graph
 (MiniMax H3 makes a clip from words alone as well).
@@ -72,6 +80,14 @@ NODE_PACKS = (
     ("ComfyUI-piFlow", "Lakonik/ComfyUI-piFlow", "e0ca46f7a7dcd080d8ab1d759719e8bc046617f0"),
 )
 SPARK_NODE = "MiniMaxH3SparkAttention"
+# Continuing a clip from its saved latent (``graph(after=...)``), installed by ``setup`` for every card
+MOTION_PACK = ("ComfyUI-H3-Motion-Context", "NikoDemon80/ComfyUI-H3-Motion-Context",
+               "a2bc9596aa5f1783c8cb0a3b856fb941261aff89")  # v0.9.2
+MOTION_NODE = "MiniMaxH3MotionContext"
+CONTEXT_FRAMES = "22"  # frames of the previous clip held at the head of the next: "nearly seamless" (the pack)
+AUDIO_CONTEXT = 18  # frames of its sound the model hears back from the join (the pack's tested value)
+LATENTS = "GPUEnsemble/latents"  # under ComfyUI's output folder
+KEEP_LATENTS = 30  # latent files kept there (22 MB each at 544x960, 5 s)
 CUDA13_MIN_DRIVER = (580, 0)  # CUDA 13.0 runs on R580 drivers and newer
 
 # Where ComfyUI looks for each part of the model (``files`` of the model entry in imagegen.VIDEO_MODELS)
@@ -295,6 +311,34 @@ def _env(folder: str) -> dict[str, str]:
                 PYTHONIOENCODING="utf-8")
 
 
+def add_motion_pack(inst: Install, opener: Callable = urllib.request.urlopen,
+                    log: Callable[[str], None] = lambda s: None) -> bool:
+    """ComfyUI-H3-Motion-Context in ComfyUI's custom_nodes at ``MOTION_PACK``'s commit (1.3 MB, once; needs no
+    package that ComfyUI does not have). Without it clips are still made, only not continued: False then."""
+    name, repo, sha = MOTION_PACK
+    pack = os.path.join(inst.comfy, "custom_nodes", name)
+    mark = os.path.join(pack, ".gpuensemble-commit")
+    try:
+        with open(mark, encoding="utf-8") as f:
+            if f.read().strip() == sha:
+                return True
+    except OSError:
+        pass
+    try:
+        archive = _fetch_zip(f"https://codeload.github.com/{repo}/zip/{sha}",
+                             os.path.join(inst.folder, "downloads", f"{name}.zip"), opener)
+        _unpack_repo(archive, pack)
+        with open(mark, "w", encoding="utf-8") as f:
+            f.write(sha)
+        with contextlib.suppress(OSError):
+            os.remove(archive)
+    except (OSError, ValueError, zipfile.BadZipFile, urllib.error.URLError) as e:
+        log(f"MiniMax H3: {name} could not be added ({e}); clips will not be continued")
+        return False
+    log(f"MiniMax H3: {name} added (continuing a clip)")
+    return True
+
+
 def setup(files: dict[str, str], card_name: str, folder: str | None = None,
           opener: Callable = urllib.request.urlopen, run: Callable = subprocess.run,
           platform: str | None = None, log: Callable[[str], None] | None = None) -> Install:
@@ -313,6 +357,8 @@ def setup(files: dict[str, str], card_name: str, folder: str | None = None,
         with open(inst.paths, "w", encoding="utf-8") as f:
             f.write(model_paths(files))
         place_adapter(inst, files["adapter"])
+        add_motion_pack(inst, opener, log)
+        prune_latents(inst)  # (a ComfyUI that films for another PC keeps them: that PC cannot remove them)
         return inst
     os.makedirs(folder, exist_ok=True)
     free = shutil.disk_usage(folder).free
@@ -370,6 +416,7 @@ def setup(files: dict[str, str], card_name: str, folder: str | None = None,
             raise OSError("the node packs are in but the check did not pass:\n" + (out.stdout or "")[-2000:])
     with open(os.path.join(folder, "installed.json"), "w", encoding="utf-8") as f:
         json.dump({"arch": arch, "comfyui": COMFYUI[2], "recipe": RECIPE[1], "uv": UV[0]}, f, indent=2)
+    add_motion_pack(inst, opener, log)
     for done in (downloads, env["UV_CACHE_DIR"]):
         shutil.rmtree(done, ignore_errors=True)
     return inst
@@ -409,9 +456,48 @@ FIRST_FRAME_PROMPT = ("For the target video, at 0.00 seconds into the target vid
 
 
 def graph(template: dict, prompt: str, width: int, height: int, frames: int, seed: int, prefix: str,
-          adapter: str, first_frame: str | None = None) -> dict:
+          adapter: str, first_frame: str | None = None, save_latent: str | None = None,
+          after: str | None = None) -> dict:
     """The recipe's graph for one clip: from a description, its first-frame picture taken out; with
-    ``first_frame`` (a picture in ComfyUI's input folder, ``upload_picture``), starting from that picture."""
+    ``first_frame`` (a picture in ComfyUI's input folder, ``upload_picture``), starting from that picture.
+    ``save_latent`` (a name under ComfyUI's output folder) also saves the clip's latent, and ``after`` (a
+    latent saved that way, of a clip of the same size) continues that clip (``continued``)."""
+    g = _graph(template, prompt, width, height, frames, seed, prefix, adapter, None if after else first_frame)
+    if after:
+        g = continued(g, after)
+    samplers = [k for k, n in g.items() if n.get("class_type") == "SamplerCustomAdvanced"]
+    if save_latent and len(samplers) == 1:
+        sampler = samplers[0]
+        g["gpue_save_latent"] = {"class_type": "MiniMaxH3MotionContextSaveLatent",
+                                 "inputs": {"latent": [sampler, 0], "filename_prefix": save_latent, "clip_index": 1}}
+    return g
+
+
+def continued(g: dict, latent: str) -> dict:
+    """The graph continuing the clip whose latent is ``latent`` (under ComfyUI's output folder): H3 Motion
+    Context between the clip's conditioning node and what takes its outputs. Masked hold: the previous
+    clip's last ``CONTEXT_FRAMES`` frames and their sound are put into this clip's latent and kept as they
+    are (noise mask 0). Geiru drop stays off: the user saw the previous clip to its end, so this one goes
+    on from that end."""
+    g = json.loads(json.dumps(g))
+    [cond] = [k for k, n in g.items() if n.get("class_type") == "MiniMaxH3ImageToVideo"]
+    for n in g.values():
+        for name, v in n["inputs"].items():
+            if isinstance(v, list) and len(v) == 2 and v[0] == cond:
+                n["inputs"][name] = ["gpue_motion", 0 if v[1] == 0 else 2]
+    g["gpue_load_latent"] = {"class_type": "MiniMaxH3MotionContextLoadLatent",
+                             "inputs": {"latent_path": latent, "clip_index": 1, "stock_format": False,
+                                        "folder": "output"}}
+    g["gpue_motion"] = {"class_type": MOTION_NODE,
+                        "inputs": {"conditioning": [cond, 0], "vae": g[cond]["inputs"]["vae"], "latent": [cond, 1],
+                                   "context_length": CONTEXT_FRAMES, "audio_context_length": AUDIO_CONTEXT,
+                                   "hold": "masked", "geiru_drop": False, "sound_release": 12,
+                                   "context_latent": ["gpue_load_latent", 0]}}
+    return g
+
+
+def _graph(template: dict, prompt: str, width: int, height: int, frames: int, seed: int, prefix: str,
+           adapter: str, first_frame: str | None = None) -> dict:
     g = json.loads(json.dumps(template))
     if first_frame:
         for n in g.values():
@@ -518,13 +604,47 @@ def prepare_x2(base: str, progress: Callable[[str], None], fetch: Callable = _js
            "X2 VAE preparation (once)", progress, 900.0, fetch, sleep)
 
 
+def has_motion_context(base: str, fetch: Callable = _json) -> bool:
+    """Whether the ComfyUI at ``base`` has H3 Motion Context (one set up by an older GPUEnsemble has not)."""
+    try:
+        return MOTION_NODE in (fetch(f"{base}/object_info/{MOTION_NODE}", None) or {})
+    except (OSError, ValueError, urllib.error.URLError):
+        return False
+
+
+def saved_latent(history: dict) -> str | None:
+    """The latent a run saved (``graph(save_latent=...)``), as Load Latent takes it: its path under ComfyUI's
+    output folder."""
+    for out in (history.get("outputs") or {}).values():
+        for item in out.get("latents") or []:
+            if item.get("type", "output") == "output" and item.get("filename"):
+                sub = str(item.get("subfolder") or "").replace("\\", "/").strip("/")
+                return f"{sub}/{item['filename']}" if sub else str(item["filename"])
+    return None
+
+
+def prune_latents(inst: Install, keep: int = KEEP_LATENTS) -> None:
+    """Only the newest ``keep`` clips' latents stay in ComfyUI's output folder (22 MB each)."""
+    top = os.path.join(inst.comfy, "output", *LATENTS.split("/"))
+    try:
+        dirs = [os.path.join(top, d) for d in os.listdir(top)]
+    except OSError:
+        return
+    dirs = sorted((d for d in dirs if os.path.isdir(d)), key=os.path.getmtime, reverse=True)
+    for d in dirs[keep:]:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def make_video(port: int, prompt: str, model: dict, shape: str = "landscape", seconds: float | None = None,
                progress: Callable[[str], None] = lambda s: None, timeout: float = 3600.0,
                fetch: Callable = _json, read: Callable = _read, sleep: Callable[[float], None] = time.sleep,
                inst: Install | None = None, longest: float | None = None,
-               picture: tuple[bytes, str] | None = None, send: Callable = _upload):
+               picture: tuple[bytes, str] | None = None, send: Callable = _upload,
+               after: tuple[str, int, int] | None = None):
     """One clip with sound from the ComfyUI on ``port``; an imagegen.Video (MP4). ``picture`` (its bytes and
-    file type) is the clip's first frame."""
+    file type) is the clip's first frame. ``after`` (an earlier clip's ``latent`` and ``sampled`` size, from
+    the same ComfyUI) continues that clip; ``picture`` and ``shape`` are not used then. The clip's own latent
+    is saved for a continuation of it when ComfyUI has H3 Motion Context (``add_motion_pack``)."""
     from .imagegen import Video, video_frames, video_shape
 
     base = f"http://127.0.0.1:{port}"
@@ -545,10 +665,20 @@ def make_video(port: int, prompt: str, model: dict, shape: str = "landscape", se
     prepare_x2(base, progress, fetch, sleep)
     width, height = video_shape(model, shape)
     frames = video_frames(model, seconds, longest)
-    prefix = f"GPUEnsemble/{uuid.uuid4().hex[:12]}"
-    first = upload_picture(base, picture[0], picture[1], send) if picture else None
-    g = graph(template, prompt, width, height, frames, random.randrange(2**31), prefix, ADAPTER, first)
+    clip_id = uuid.uuid4().hex[:12]
+    prefix = f"GPUEnsemble/{clip_id}"
+    motion = has_motion_context(base, fetch)
+    if after and motion:
+        width, height = after[1], after[2]  # a latent cannot be resized
+    else:
+        after = None
+    first = upload_picture(base, picture[0], picture[1], send) if picture and not after else None
+    g = graph(template, prompt, width, height, frames, random.randrange(2**31), prefix, ADAPTER, first,
+              save_latent=f"{LATENTS}/{clip_id}/clip" if motion else None, after=after[0] if after else None)
     h, took = _queue(base, g, "video", progress, timeout, fetch, sleep)
+    latent = saved_latent(h)
+    if inst is not None and latent:
+        prune_latents(inst)
     for out in (h.get("outputs") or {}).values():
         for item in out.get("images") or []:
             if not str(item.get("filename", "")).lower().endswith(".mp4"):
@@ -563,5 +693,6 @@ def make_video(port: int, prompt: str, model: dict, shape: str = "landscape", se
                     os.remove(os.path.join(inst.comfy, "output", item.get("subfolder", ""), item["filename"]))
             return Video(data, "mp4", "video/mp4", took, int(meta.get("width") or width * 2),
                          int(meta.get("height") or height * 2), int(meta.get("frame_count") or frames),
-                         int(round(meta.get("fps") or model.get("fps") or 24)))
+                         int(round(meta.get("fps") or model.get("fps") or 24)), latent=latent,
+                         sampled=(width, height), continued=after is not None)
     raise OSError("the video job finished without a video")

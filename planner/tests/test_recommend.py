@@ -78,12 +78,15 @@ class RecommendTest(unittest.TestCase):
     def test_higher_speed_floor_picks_a_smaller_model(self) -> None:
         devices, host = e5()
         candidates = evaluate(load_catalog(), devices, host, 8192)
-        # The best-ranked model that reaches the floor: Qwen3.8-27B fits on the two cards...
-        best = pick(candidates, min_speed=20)
+        # The best-ranked model that reaches the floor: Qwen4-35B-A3B, with most experts in RAM (29.4 tokens/s
+        # measured on the two 2080 SUPER on 2026-12-08)...
+        self.assertEqual(pick(candidates, min_speed=20).entry["id"], "qwen4-35b-a3b")
+        # ...without it, Qwen3.8-27B, which fits on the two cards...
+        best = pick([c for c in candidates if c.entry["id"] != "qwen4-35b-a3b"], min_speed=20)
         self.assertEqual(best.entry["id"], "qwen3.8-27b")
         self.assertEqual(best.plan.cpu_layers, 0)
-        # ...and above its speed, a model that reads few of its weights for a token.
-        self.assertEqual(pick(candidates, min_speed=30).entry["id"], "gpt-oss-20b")
+        # ...and above their speeds, a smaller model that reads few of its weights for a token.
+        self.assertEqual(pick(candidates, min_speed=60).entry["id"], "gpt-oss-20b")
 
     def test_unreachable_floor_falls_back_to_the_fastest(self) -> None:
         devices, host = e5()
@@ -118,7 +121,8 @@ class RecommendTest(unittest.TestCase):
         devices, host = e5()
         far = Device("RTX 4090", 24 * GIB, 750e9, llama_device="CUDA0", rpc="100.64.0.2:50052", rpc_overhead=9.5e-3,
                      rpc_serve=True)
-        candidates = evaluate(load_catalog(), devices + [far], host, 8192)
+        # (without Qwen4-35B-A3B, which ranks above Qwen3.8-27B and is fast enough here already)
+        candidates = evaluate([e for e in load_catalog() if e["id"] != "qwen4-35b-a3b"], devices + [far], host, 8192)
         by_id = {c.entry["id"]: c for c in candidates}
         qwen = by_id["qwen3-32b"]
         self.assertTrue(qwen.there)
@@ -154,8 +158,8 @@ class RecommendTest(unittest.TestCase):
                         '"rpc_overhead_ms": 9.5, "serve": true}]}')
             code = main(["recommend", "--rig", RIG, "--remote", remote, "--min-speed", "30"])
         self.assertEqual(code, 0)
-        self.assertIn("recommended: Qwen3.8-27B", out.getvalue())
-        self.assertIn("to start it (it runs on the other PC, which downloads 16 GiB first if it does not have it):",
+        self.assertIn("recommended: Qwen4-35B-A3B", out.getvalue())
+        self.assertIn("to start it (it runs on the other PC, which downloads 31 GiB first if it does not have it):",
                       out.getvalue())
 
     def test_small_pc_skips_what_does_not_fit(self) -> None:

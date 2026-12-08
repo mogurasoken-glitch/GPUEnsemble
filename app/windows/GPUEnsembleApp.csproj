@@ -14,7 +14,7 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <Deterministic>true</Deterministic>
     <DebugType>none</DebugType>
-    <Version>0.1.4</Version>
+    <Version>0.1.5</Version>
     <Product>GPUEnsemble</Product>
     <Copyright>GPUEnsemble contributors, MIT License</Copyright>
   </PropertyGroup>
