@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import tempfile
 import threading
 import unittest
@@ -84,7 +85,9 @@ def chat(turns: int, size: int = 400, japanese: bool = False) -> list[dict]:
     messages = [{"role": "system", "content": "be kind"}]
     for i in range(turns):
         messages.append({"role": "user", "content": f"q{i} " + word * size})
-        messages.append({"role": "assistant", "content": f"a{i} " + "b" * size})
+        # (letters that do not repeat: one letter 400 times would be cut as a runaway answer, see runaway)
+        rnd = random.Random(i)
+        messages.append({"role": "assistant", "content": f"a{i} " + "".join(rnd.choice("bcdefg") for _ in range(size))})
     messages.append({"role": "user", "content": "last question"})
     return messages
 

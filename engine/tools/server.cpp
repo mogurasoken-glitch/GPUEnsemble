@@ -10,6 +10,7 @@
 // template gives for them).
 
 #include "gpue.h"
+#include "vocab_pre.h"
 #ifdef GGML_USE_RPC
 #include "ggml-rpc.h"
 #endif
@@ -45,6 +46,7 @@
 #include <mutex>
 #include <random>
 #include <set>
+#include <filesystem>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -143,6 +145,119 @@ struct one_thread {
     }
 };
 
+// --state-dir DIR: conversations kept as files (pipeline::save_state, after Strata's session files). A
+// conversation's state is written when a request of another conversation takes its place, and read back
+// when a later request starts with the tokens of a file: switching between conversations, or going on
+// after the server was started again, then costs a file read in place of reading the tokens again (a model
+// with recurrent layers otherwise starts from the first token). One file for each saved start of a text,
+// named by a hash of the model and its tokens; a file is replaced when the same conversation is saved further on, and the
+// ones used longest ago go when the directory holds more than --state-max-gb.
+struct state_store {
+    struct file {
+        std::string          path;
+        std::vector<int32_t> tokens;
+        int64_t              bytes = 0, used = 0;
+    };
+    std::string       dir;
+    uint64_t          tag = 0;                    // the model: its file's name and size
+    int64_t           max_bytes = (int64_t) 4 << 30;
+    int               min_tokens = 256;           // fewer tokens than this are read again instead (GPUE_STATE_MIN)
+    std::vector<file> files;
+    int64_t           clock = 0;
+
+    static uint64_t hash(const void * data, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
+        const unsigned char * p = (const unsigned char *) data;
+        for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+        return h;
+    }
+    static int64_t size_of(const std::string & path) {
+        std::error_code ec;
+        const auto n = std::filesystem::file_size(path, ec);
+        return ec ? 0 : (int64_t) n;
+    }
+    int64_t total() const {
+        int64_t sum = 0;
+        for (const file & f : files) sum += f.bytes;
+        return sum;
+    }
+    // the files of this model that the directory holds already
+    void scan() {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file(ec) || entry.path().extension() != ".gpuekv") continue;
+            file f;
+            f.path = entry.path().string();
+            f.tokens = gpue::state_file_tokens(f.path, tag);
+            if (f.tokens.empty()) continue;  // (another model's, or not a state file: left alone)
+            f.bytes = size_of(f.path);
+            files.push_back(std::move(f));
+        }
+    }
+    // the file with the most tokens that are the start of `prompt` with at least one more after them; -1: none
+    int longest(const std::vector<int32_t> & prompt) const {
+        int best = -1;
+        for (size_t i = 0; i < files.size(); i++) {
+            const std::vector<int32_t> & t = files[i].tokens;
+            if (t.size() < prompt.size() && (best < 0 || t.size() > files[(size_t) best].tokens.size()) &&
+                std::equal(t.begin(), t.end(), prompt.begin())) {
+                best = (int) i;
+            }
+        }
+        return best;
+    }
+    int same_as(const std::vector<int32_t> & tokens, size_t n) const {
+        for (size_t i = 0; i < files.size(); i++) {
+            if (files[i].tokens.size() == n && std::equal(tokens.begin(), tokens.begin() + (ptrdiff_t) n, files[i].tokens.begin())) {
+                return (int) i;
+            }
+        }
+        return -1;
+    }
+    std::string path_of(const std::vector<int32_t> & tokens, size_t n) const {
+        char name[40];
+        // (the model is part of the name: two models given the same text must not write the same file;
+        // seen on the development PC, where the second model's states replaced the first's)
+        snprintf(name, sizeof(name), "%016llx.gpuekv",
+                 (unsigned long long) hash(tokens.data(), n * sizeof(int32_t), hash(&tag, sizeof(tag))));
+        return (std::filesystem::path(dir) / name).string();
+    }
+    void drop(size_t i, bool and_file) {
+        if (and_file) {
+            std::error_code ec;
+            std::filesystem::remove(files[i].path, ec);
+        }
+        files.erase(files.begin() + (ptrdiff_t) i);
+    }
+    // after a save: earlier states of the same conversation go (their tokens are the start of the new one's),
+    // then the ones used longest ago while the directory is over its size
+    void added(const std::string & path, const std::vector<int32_t> & tokens, size_t n) {
+        for (size_t i = files.size(); i-- > 0;) {
+            const std::vector<int32_t> & t = files[i].tokens;
+            if (files[i].path == path) {
+                drop(i, false);
+            } else if (t.size() < n && std::equal(t.begin(), t.end(), tokens.begin())) {
+                drop(i, true);
+            }
+        }
+        file f;
+        f.path = path;
+        f.tokens.assign(tokens.begin(), tokens.begin() + (ptrdiff_t) n);
+        f.bytes = size_of(path);
+        f.used = ++clock;
+        files.push_back(std::move(f));
+        while (files.size() > 1 && total() > max_bytes) {
+            size_t oldest = 0;
+            for (size_t i = 1; i + 1 < files.size(); i++) {  // (not the one just written)
+                if (files[i].used < files[oldest].used) oldest = i;
+            }
+            fprintf(stderr, "gpue-server: state files over %.1f GiB, the one used longest ago goes: %s\n", max_bytes / 1073741824.0,
+                    files[oldest].path.c_str());
+            drop(oldest, true);
+        }
+    }
+};
+
 // Everything a request needs; the mutex makes requests take turns.
 struct engine {
     gpue::model                     m;
@@ -154,9 +269,13 @@ struct engine {
     std::string                     name;
     int                             n_ctx = 0;
     int                             chunk = 0;
+    int                             copy_min = 0;  // --copy-draft N: speculation::copy_min
+    float                           two_min = 0;   // --two-guesses X: speculation::two_min
     std::mutex                      busy;
     one_thread                      compute;  // every decode runs here
     std::vector<int32_t>            read;  // the tokens whose keys and values the pipeline holds
+    state_store                     states;     // --state-dir (dir empty: off)
+    size_t                          mark = 0;   // of `read`: the tokens of the last prompt up to a few before its end
     // totals since the start, for /metrics (the names and meanings are llama-server's)
     std::atomic<int64_t>            prompt_tokens{0}, prompt_us{0}, made_tokens{0}, made_us{0};
     std::atomic<int>                busy_now{0};
@@ -180,6 +299,19 @@ struct outcome {
     // experts in RAM (0 unless groups of processors compute them), and what is done before the graph
     int             n_single = 0;
     double          graph_s = 0, expert_s = 0, before_s = 0;
+    int64_t         drafted = 0, draft_right = 0;  // with the draft block: its guesses in this answer, and the right ones
+    // (with the draft block, for the whole answer in ms: its guesses, marking and going back, the model's steps)
+    double          draft_ms = 0, back_ms = 0, steps_ms = 0, draft_in_ms = 0, draft_run_ms = 0;
+    int64_t         draft_skipped = 0, draft_read = 0;
+    int64_t         copied = 0, copied_right = 0, copy_found = 0, copy_found_right = 0;  // guesses copied from the text (--copy-draft)
+    int64_t         two = 0, two_right = 0;  // steps that read two guesses, and second guesses that were right (--two-guesses)
+    int64_t         steps = 0, step_tokens = 0;
+    int64_t         hot_hits = 0, hot_misses = 0;  // picked experts of this answer's tokens: on a device's tables, only in RAM
+    int64_t         tail_skipped = 0;  // ... and picks left out (--tail-rank)
+    int64_t         ends_held = 0;     // steps right after the thinking where the model wanted to end the answer (chooser::hold_end)
+    // --state-dir: tokens of this prompt that came from a file, tokens written to one, and the time of both
+    int             state_n = 0, state_saved_n = 0;
+    double          state_s = 0;
 };
 
 llama_sampler * make_sampler(const sampling & s) {
@@ -211,11 +343,23 @@ struct chooser {
     llama_sampler * rbudget = nullptr;
     bool            lazy    = false;
     std::vector<llama_token_data> cand;
+    // the request's logit_bias (llama-server's form): added to these tokens' logits before anything else,
+    // -INFINITY for one that must never come (GPUEnsemble's chat proxy bans other languages' tokens so)
+    std::vector<std::pair<llama_token, float>> bias;
     // for checks without a real model (GPUE_SERVER_TEST): the tokens the model is made to prefer, one for
     // each step, then the end of the answer; the grammar still has the last word
     std::vector<llama_token> script;
     size_t                   script_at = 0;
     llama_token              script_end = LLAMA_TOKEN_NULL;
+    // Between the end of the model's thinking and its answer the model may not end the answer (after
+    // Strata's THINK_NO_EOS): a model that stops right behind "</think>" leaves an empty answer. While the
+    // text made so far ends with one of think_ends (and at most white space after it), the tokens that end
+    // an answer are not offered. Off without think_ends (a plain completion, GPUE_THINK_NO_EOS=0).
+    const llama_vocab *      vocab = nullptr;
+    std::vector<std::string> think_ends;
+    std::string              tail;            // the end of the text made so far
+    bool                     hold_end = false;
+    int64_t                  ends_held = 0;   // steps where the model's first choice was to end there
 
     chooser() = default;
     chooser(const chooser &) = delete;
@@ -237,7 +381,7 @@ struct chooser {
         return state == REASONING_BUDGET_IDLE || state == REASONING_BUDGET_DONE;
     }
 
-    llama_token_data_array all(const std::vector<float> & logits) {
+    llama_token_data_array all(const std::vector<float> & logits, bool may_hold = true, bool count = false) {
         cand.resize(logits.size());
         for (size_t i = 0; i < logits.size(); i++) {
             cand[i] = llama_token_data{(llama_token) i, logits[i], 0.0f};
@@ -246,12 +390,48 @@ struct chooser {
         if (wanted >= 0 && (size_t) wanted < cand.size()) {
             cand[wanted].logit = *std::max_element(logits.begin(), logits.end()) + 1000.0f;
         }
+        // (after the test's preference, so that a check can see a banned token lose even then)
+        for (const auto & [id, add] : bias) {
+            if (id >= 0 && (size_t) id < cand.size()) {
+                cand[id].logit += add;
+            }
+        }
+        if (hold_end && may_hold && vocab != nullptr) {
+            size_t top = 0;
+            for (size_t i = 1; i < cand.size(); i++) {
+                if (cand[i].logit > cand[top].logit) top = i;
+            }
+            if (count && llama_vocab_is_eog(vocab, (llama_token) top)) {
+                ends_held++;
+            }
+            for (size_t i = 0; i < cand.size(); i++) {
+                if (llama_vocab_is_eog(vocab, (llama_token) i)) cand[i].logit = -INFINITY;
+            }
+        }
         return {cand.data(), cand.size(), -1, false};
+    }
+
+    // after a token was made: whether the text now ends with the end of the thinking
+    void follow(llama_token tok) {
+        if (think_ends.empty() || vocab == nullptr) {
+            return;
+        }
+        tail += common_token_to_piece(vocab, tok, true);
+        if (tail.size() > 256) {
+            tail.erase(0, tail.size() - 256);
+        }
+        hold_end = false;
+        for (const std::string & end : think_ends) {
+            const size_t at = tail.rfind(end);
+            if (at != std::string::npos && tail.find_first_not_of(" \t\r\n", at + end.size()) == std::string::npos) {
+                hold_end = true;
+            }
+        }
     }
 
     // The token for these logits; it counts as made (the grammar and the chain move on).
     int32_t pick(const std::vector<float> & logits) {
-        llama_token_data_array arr = all(logits);
+        llama_token_data_array arr = all(logits, true, true);
         if (rbudget) llama_sampler_apply(rbudget, &arr);
         llama_sampler_apply(chain, &arr);
         if (arr.selected < 0 || (size_t) arr.selected >= arr.size) {
@@ -267,6 +447,14 @@ struct chooser {
                 arr = all(logits);
                 if (rbudget) llama_sampler_apply(rbudget, &arr);
                 llama_sampler_apply(grmr, &arr);
+                bool any = false;
+                for (size_t i = 0; i < arr.size && !any; i++) any = arr.data[i].logit != -INFINITY;
+                if (!any && hold_end) {
+                    // (the grammar allows only the end here: it has the last word)
+                    arr = all(logits, false);
+                    if (rbudget) llama_sampler_apply(rbudget, &arr);
+                    llama_sampler_apply(grmr, &arr);
+                }
                 llama_sampler_apply(chain, &arr);
                 if (arr.selected < 0 || (size_t) arr.selected >= arr.size) {
                     throw std::runtime_error("the grammar allows no token here");
@@ -291,6 +479,7 @@ struct chooser {
         }
         llama_sampler_accept(chain, tok);
         script_at++;
+        follow(tok);
         return tok;
     }
 };
@@ -395,6 +584,42 @@ void add_grammar(chooser & c, const llama_vocab * vocab, const common_chat_sessi
     }
 }
 
+// The request's "logit_bias" as llama-server takes it: [[id, bias], ...] or {"id": bias, ...}, a bias of
+// false meaning never. Texts in place of ids (llama-server tokenizes them) are left out.
+std::vector<std::pair<llama_token, float>> read_bias(const json & body, int n_vocab) {
+    std::vector<std::pair<llama_token, float>> out;
+    if (!body.contains("logit_bias")) {
+        return out;
+    }
+    const json & lb = body.at("logit_bias");
+    const auto add = [&](long long id, const json & v) {
+        if (id < 0 || id >= n_vocab) {
+            return;
+        }
+        if (v.is_number()) {
+            out.emplace_back((llama_token) id, (float) v.get<double>());
+        } else if (v.is_boolean() && !v.get<bool>()) {
+            out.emplace_back((llama_token) id, -INFINITY);
+        }
+    };
+    if (lb.is_array()) {
+        for (const json & pair : lb) {
+            if (pair.is_array() && pair.size() == 2 && pair.at(0).is_number_integer()) {
+                add(pair.at(0).get<long long>(), pair.at(1));
+            }
+        }
+    } else if (lb.is_object()) {
+        for (auto it = lb.begin(); it != lb.end(); ++it) {
+            char * end = nullptr;
+            const long long id = strtoll(it.key().c_str(), &end, 10);
+            if (end != it.key().c_str() && *end == '\0') {
+                add(id, it.value());
+            }
+        }
+    }
+    return out;
+}
+
 sampling read_sampling(const json & body) {
     sampling s;
     const auto number = [&](const char * key, double def) {
@@ -407,6 +632,35 @@ sampling read_sampling(const json & body) {
         s.seed = (uint32_t) body.at("seed").get<int64_t>();
     }
     return s;
+}
+
+// --state-dir. The position of the conversation the pipeline holds that a file can take: the remembered one
+// of a model with recurrent layers, the same place of the last prompt (a few tokens before its end)
+// otherwise. 0: none.
+int live_position(const engine & e) {
+    return std::max(0, std::min(e.pipe->recurrent() ? e.pipe->state_position() : (int) e.mark, (int) e.read.size()));
+}
+
+// ... and that conversation written to its file, unless one holds it already. Returns the tokens written.
+int save_live(engine & e, int64_t * bytes = nullptr) {
+    state_store & st = e.states;
+    const int pos = live_position(e);
+    if (st.dir.empty() || pos <= 0) {
+        return 0;
+    }
+    const int have = st.same_as(e.read, (size_t) pos);
+    if (have >= 0) {
+        st.files[(size_t) have].used = ++st.clock;
+        return 0;
+    }
+    const std::string path = st.path_of(e.read, (size_t) pos);
+    const bool saved = e.compute.run([&] { return e.pipe->save_state(path, st.tag, pos) ? 1 : 0; }) != 0;
+    if (saved) {
+        st.added(path, e.read, (size_t) pos);
+        if (bytes) *bytes = st.files.back().bytes;
+    }
+    fprintf(stderr, "gpue-server: state of %d tokens %s %s\n", pos, saved ? "saved to" : "NOT saved to", path.c_str());
+    return saved ? pos : 0;
 }
 
 // Reads `prompt` (reusing what the pipeline still holds from the last request) and makes up to
@@ -438,7 +692,6 @@ outcome run_tokens(engine & e, const std::vector<int32_t> & prompt, chooser & ch
     same = std::min(same, prompt.size() - 1);
     // (a model with recurrent layers goes back only to the end of the last prompt, or to the start)
     same = (size_t) e.pipe->can_rewind((int) same);
-    out.n_cached = (int) same;
 
     e.busy_now++;
     struct leave {
@@ -449,6 +702,44 @@ outcome run_tokens(engine & e, const std::vector<int32_t> & prompt, chooser & ch
     common_chat_input held;  // text not passed on yet: the end of it is inside a character, or may begin a stop text
     out.finish = "length";
     try {
+        if (!e.states.dir.empty()) {
+            state_store & st = e.states;
+            const int best = st.longest(prompt);
+            const size_t best_n = best < 0 ? 0 : st.files[(size_t) best].tokens.size();
+            const bool load = best >= 0 && best_n >= same + (size_t) st.min_tokens;
+            // The conversation the pipeline holds, up to the position a file can take: the remembered one of
+            // a model with recurrent layers, the same place of the last prompt otherwise. It is written when
+            // this request leaves at least min_tokens of it behind.
+            const int pos = live_position(e);
+            if (pos >= st.min_tokens && pos - (int) same >= st.min_tokens) {
+                out.state_saved_n = save_live(e);
+            }
+            if (load) {
+                // (the index of `best` may have moved when files went: looked up again)
+                const int now = st.longest(prompt);
+                const state_store::file * f = now >= 0 && st.files[(size_t) now].tokens.size() == best_n ? &st.files[(size_t) now] : nullptr;
+                const std::string path = f ? f->path : std::string();
+                const int at = f ? e.compute.run([&] { return e.pipe->load_state(path, st.tag, prompt); }) : -1;
+                if (at > 0) {
+                    st.files[(size_t) now].used = ++st.clock;
+                    e.read.assign(prompt.begin(), prompt.begin() + at);
+                    e.mark = 0;  // (this position has its file)
+                    same = (size_t) at;
+                    out.state_n = at;
+                } else if (f) {
+                    // 0: the file was cut short, the pipeline is back at the start. -1: not a file for this pipeline.
+                    if (at == 0) {
+                        e.read.clear();
+                        same = 0;
+                    }
+                    fprintf(stderr, "gpue-server: state file %s could not be used (%s); the tokens are read\n", path.c_str(),
+                            at == 0 ? "cut short, removed" : "does not fit this run");
+                    st.drop((size_t) now, at == 0);
+                }
+            }
+            out.state_s = seconds_since(t0);
+        }
+        out.n_cached = (int) same;
         e.pipe->rewind((int) same);
         e.read.resize(same);
         // A model with recurrent layers (Qwen3.5) cannot go back to any position, only to one whose state
@@ -469,13 +760,57 @@ outcome run_tokens(engine & e, const std::vector<int32_t> & prompt, chooser & ch
             return e.pipe->decode(std::vector<int32_t>(prompt.begin() + same, prompt.end()), e.chunk, false);
         });
         e.read = prompt;
+        e.mark = prompt.size() - std::min<size_t>(prompt.size(), 9);
         out.prompt_s = seconds_since(t0);
         e.prompt_tokens += out.n_prompt - out.n_cached;
         e.prompt_us     += (int64_t) (out.prompt_s * 1e6);
 
         const auto t1 = std::chrono::steady_clock::now();
         const gpue::pipeline::token_times tt0 = e.pipe->token_time();
+        // GPUE_PROFILE=1 (a measurement): the operations of this answer's generated tokens, by kind and by
+        // where they ran, printed when the answer ends. Each operation is then waited for, so the answer is
+        // slower: the table is for shares and counts.
+        static const bool profile = getenv("GPUE_PROFILE") != nullptr && atoi(getenv("GPUE_PROFILE")) > 0;
+        if (profile) {
+            gpue::op_profile(true);
+        }
+        int64_t hot0[2] = {0, 0};
+        gpue::hot_counts(hot0[0], hot0[1]);
+        const int64_t tail0 = gpue::split_tail_skipped();
+        // with the draft block (--mtp) a step may read two tokens: see gpue::speculation
+        // ... and so may a guess copied from the text (--copy-draft), with or without the block
+        const bool guessing = e.pipe->has_steps();
+        gpue::speculation spec(*e.pipe, llama_vocab_n_tokens(e.vocab));
+        spec.copy_min = e.copy_min;
+        spec.two_min = e.two_min;
+        // GPUE_DRAFT_P=0.6: a guess the block gives less than this share is not read (see speculation::p_min).
+        // GPUE_DRAFT_LOG=FILE: a line for every guess (the block's share, 1 when it was right, 1 when the
+        // model had read it), to find a good value.
+        static const float draft_p = getenv("GPUE_DRAFT_P") ? (float) atof(getenv("GPUE_DRAFT_P")) : 0.0f;
+        static FILE * draft_log = getenv("GPUE_DRAFT_LOG") ? fopen(getenv("GPUE_DRAFT_LOG"), "a") : nullptr;
+        spec.p_min = draft_p;
+        if (draft_log) {
+            spec.seen = [](float p, bool right, bool read) { fprintf(draft_log, "%.4f %d %d\n", p, right ? 1 : 0, read ? 1 : 0); };
+        }
+        int64_t draft0[3] = {0, 0, 0};
+        e.pipe->draft_times(draft0[0], draft0[1], draft0[2]);
+        std::vector<int32_t> made;
+        if (guessing) {
+            spec.start(logits);
+        }
+        const auto read_made = [&]() {
+            // what the pipeline has read: the prompt and the first of the made tokens
+            if (guessing) {
+                e.compute.run([&] { spec.finish(); return 0; });
+                e.read = prompt;
+                const size_t n = (size_t) std::max(0, e.pipe->n_past() - (int) prompt.size());
+                e.read.insert(e.read.end(), made.begin(), made.begin() + (ptrdiff_t) std::min(n, made.size()));
+            }
+        };
         for (int i = 0; i < max_tokens; i++) {
+            if (guessing && i > 0) {
+                logits = e.compute.run([&] { return spec.logits(); });
+            }
             const auto ts = std::chrono::steady_clock::now();
             const int32_t tok = choose.pick(logits);
             out.sample_s += seconds_since(ts);
@@ -516,20 +851,61 @@ outcome run_tokens(engine & e, const std::vector<int32_t> & prompt, chooser & ch
             if (i + 1 == max_tokens) {
                 break;  // nothing follows: the token need not be read
             }
+            if (guessing) {
+                made.push_back(tok);
+                e.compute.run([&] { spec.accept(tok); return 0; });
+                continue;
+            }
             logits = e.compute.run([&] { return e.pipe->decode({tok}, 0, false); });
             e.read.push_back(tok);
         }
+        read_made();
+        out.drafted     = spec.drafted;
+        out.draft_right = spec.accepted;
+        out.draft_ms = spec.draft_ns / 1e6;
+        out.back_ms = spec.back_ns / 1e6;
+        out.draft_skipped = spec.skipped;
+        out.copied = spec.copied;
+        out.copied_right = spec.copied_right;
+        out.copy_found = spec.copy_found;
+        out.copy_found_right = spec.copy_found_right;
+        out.two = spec.two;
+        out.two_right = spec.two_right;
+        {
+            int64_t now[3] = {0, 0, 0};
+            e.pipe->draft_times(now[0], now[1], now[2]);
+            out.draft_in_ms  = (now[0] - draft0[0]) / 1e6;
+            out.draft_run_ms = (now[1] - draft0[1]) / 1e6;
+            out.draft_read   = now[2] - draft0[2];
+        }
+        if (draft_log) {
+            fflush(draft_log);
+        }
+        out.steps_ms = spec.decode_ns / 1e6;
+        out.steps = spec.steps;
+        out.step_tokens = spec.step_tokens;
         out.made_s = seconds_since(t1);
+        if (profile) {
+            gpue::op_profile(false);
+            gpue::op_profile_print("generation of this answer");
+            fflush(stdout);
+        }
         const gpue::pipeline::token_times tt1 = e.pipe->token_time();
         out.n_single = (int) (tt1.tokens - tt0.tokens);
         out.graph_s  = (double) (tt1.graph_ns - tt0.graph_ns) / 1e9;
         out.expert_s = (double) (tt1.expert_ns - tt0.expert_ns) / 1e9;
+        gpue::hot_counts(out.hot_hits, out.hot_misses);
+        out.hot_hits -= hot0[0];
+        out.hot_misses -= hot0[1];
+        out.tail_skipped = gpue::split_tail_skipped() - tail0;
+        out.ends_held = choose.ends_held;
         out.before_s = (double) (tt1.before_ns - tt0.before_ns) / 1e9;
         e.made_tokens += out.n_made;
         e.made_us     += (int64_t) (out.made_s * 1e6);
     } catch (...) {
         e.pipe->rewind(0);
         e.read.clear();
+        e.mark = 0;
         throw;
     }
     if (rest != nullptr) {
@@ -694,9 +1070,17 @@ outcome run_chat(engine & e, const json & body, const std::function<bool(const c
     }
     chooser choose;
     choose.chain = make_sampler(s);
+    choose.bias  = read_bias(body, llama_vocab_n_tokens(e.vocab));
     if (getenv("GPUE_SERVER_TEST") != nullptr && body.contains("gpue_test_say") && body.at("gpue_test_say").is_string()) {
         choose.script     = common_tokenize(e.vocab, body.at("gpue_test_say").get<std::string>(), false, true);
         choose.script_end = llama_vocab_eos(e.vocab);
+    }
+    static const bool think_no_eos = getenv("GPUE_THINK_NO_EOS") == nullptr || atoi(getenv("GPUE_THINK_NO_EOS")) != 0;
+    if (think_no_eos) {
+        choose.vocab = e.vocab;
+        for (const std::string & tag : chat.thinking_end_tags()) {
+            if (!tag.empty()) choose.think_ends.push_back(tag);
+        }
     }
     try {
         add_grammar(choose, e.vocab, chat, in);
@@ -761,6 +1145,18 @@ json timings_json(const outcome & o) {
         {"gpue_token_n", o.n_single},
         {"gpue_token_graph_ms", o.n_single > 0 ? o.graph_s * 1e3 / o.n_single : 0.0},
         {"gpue_token_experts_ms", o.n_single > 0 ? o.expert_s * 1e3 / o.n_single : 0.0},
+        {"gpue_hot_hits", o.hot_hits}, {"gpue_hot_misses", o.hot_misses},
+        {"gpue_tail_skipped_n", o.tail_skipped},
+        {"gpue_end_held_n", o.ends_held},
+        {"gpue_state_n", o.state_n}, {"gpue_state_saved_n", o.state_saved_n}, {"gpue_state_ms", o.state_s * 1e3},
+        {"gpue_copy_n", o.copied}, {"gpue_copy_right_n", o.copied_right},
+        {"gpue_copy_found_n", o.copy_found}, {"gpue_copy_found_right_n", o.copy_found_right},
+        {"gpue_two_n", o.two}, {"gpue_two_right_n", o.two_right},
+        {"gpue_draft_n", o.drafted}, {"gpue_draft_right_n", o.draft_right},
+        {"gpue_draft_ms", o.draft_ms}, {"gpue_back_ms", o.back_ms},
+        {"gpue_draft_skipped_n", o.draft_skipped}, {"gpue_draft_in_ms", o.draft_in_ms}, {"gpue_draft_run_ms", o.draft_run_ms},
+        {"gpue_draft_read_n", o.draft_read},
+        {"gpue_steps_ms", o.steps_ms}, {"gpue_steps_n", o.steps}, {"gpue_step_tokens_n", o.step_tokens},
         {"gpue_token_before_ms", o.n_single > 0 ? o.before_s * 1e3 / o.n_single : 0.0},
     };
 }
@@ -781,19 +1177,34 @@ void on_signal(int) {
 }  // namespace
 
 int main(int argc, char ** argv) {
-    std::string path, vocab_path, template_path, devices_arg, layers_arg, host_experts_arg, host = "127.0.0.1", alias;
+    std::string path, vocab_path, template_path, devices_arg, layers_arg, host_experts_arg, host = "127.0.0.1", alias, hot_stats;
+    int hot = 0;
+    bool mtp = false, mtp_host_experts = false;
+    int  copy_min = 0;  // --copy-draft N: a guess copied from the text when its last N tokens stand earlier in it
+    float two_min = 0;  // --two-guesses X: a second guess behind the first when both have at least this share
+    std::string state_dir;      // --state-dir DIR: conversations kept as files (state_store)
+    double      state_max_gb = 4;
     int gen_threads = 0;
     int port = 8080, n_threads = 4, n_ctx = 8192, chunk = 4096, ring = 0, min_batch = 600, gen_device = -1;
     int block_first = 0;  // --block-first K: with --alternate, the first K devices keep their runs of layers
     bool flash = false, in_ram = false, alternate = false, op_offload = false;
-    for (int i = 1; i < argc; i++) {
-        const std::string a = argv[i];
+    // GPUE_SERVER_ARGS="--tail-rank 7 --copy-draft 3": more arguments, read after the command line's (for
+    // trying an experimental switch through `up`, which passes its own arguments only; separated by spaces)
+    std::vector<std::string> given(argv + (argc > 0 ? 1 : 0), argv + argc);
+    if (const char * more = getenv("GPUE_SERVER_ARGS")) {
+        std::istringstream words(more);
+        for (std::string w; words >> w;) given.push_back(w);
+        if (*more != 0) printf("GPUE_SERVER_ARGS: %s\n", more);
+    }
+    const int n_given = (int) given.size();
+    for (int i = 0; i < n_given; i++) {
+        const std::string a = given[(size_t) i];
         const auto next = [&]() -> const char * {
-            if (i + 1 >= argc) {
+            if (i + 1 >= n_given) {
                 fprintf(stderr, "%s needs a value\n", a.c_str());
                 exit(2);
             }
-            return argv[++i];
+            return given[(size_t) ++i].c_str();
         };
         if (a == "-m" || a == "--model") path = next();
         else if (a == "--metrics") {}  // always on
@@ -807,6 +1218,15 @@ int main(int argc, char ** argv) {
         else if (a == "--devices") devices_arg = next();
         else if (a == "--layers") layers_arg = next();
         else if (a == "--host-experts") host_experts_arg = next();
+        else if (a == "--hot") hot = atoi(next());
+        else if (a == "--hot-stats") hot_stats = next();
+        else if (a == "--mtp") mtp = true;
+        else if (a == "--mtp-host-experts") mtp_host_experts = true;
+        else if (a == "--tail-rank") gpue::split_tail_rank(atoi(next()));
+        else if (a == "--copy-draft") copy_min = atoi(next());
+        else if (a == "--two-guesses") two_min = (float) atof(next());
+        else if (a == "--state-dir") state_dir = next();
+        else if (a == "--state-max-gb") state_max_gb = atof(next());
         else if (a == "--op-offload") op_offload = true;
         else if (a == "--ring") ring = atoi(next());
         else if (a == "--min-batch") min_batch = atoi(next());
@@ -815,8 +1235,17 @@ int main(int argc, char ** argv) {
         else if (a == "--features") {
             // what this build can do, for the launcher (`up --engine auto`): one line of words
             // (count: /props, /apply-template and /tokenize, which the handoff proxy needs; qwen3: reads the
-            // qwen3 and qwen3moe architectures beside gpt-oss; qwen35: and qwen35 and qwen35moe)
-            printf("gpue-server features: park gen-threads count qwen3 qwen35"
+            // qwen3 and qwen3moe architectures beside gpt-oss; qwen35: and qwen35 and qwen35moe;
+            // qwen4exp: and qwen4exp, also as split files; pre-alias: tokenizer names of tools/vocab_pre.h)
+            // mtp: --mtp, generation with the draft block of a qwen4exp file that has one
+            // mtp-host: --mtp-host-experts, the draft block's experts stay in RAM
+            // tail-skip: --tail-rank R, the least of a generated token's experts in RAM are left out
+            // copy-draft: --copy-draft N, guesses copied from the text so far (with or without the draft block)
+            // two-guesses: --two-guesses X, a second guess behind the first (with --mtp or --copy-draft)
+            // state-dir: --state-dir DIR, conversations kept as files and read back
+            // logit-bias: a chat request's "logit_bias" is applied (llama-server's form)
+            printf("gpue-server features: park gen-threads count qwen3 qwen35 qwen4exp pre-alias hot mtp mtp-host logit-bias tail-skip"
+                   " copy-draft two-guesses state-dir"
 #ifdef GGML_USE_RPC
                    " rpc"
 #endif
@@ -841,6 +1270,15 @@ int main(int argc, char ** argv) {
                         "       [--ring N [--min-batch M]] [--ram]   (the placement arguments mean what they mean in gpue-compare)\n"
                         "       [--gen-device D]   (generated tokens compute their attention on device D alone)\n"
                         "       [--gen-threads N]  (CPU threads for a generated token; prompts use --threads)\n"
+                        "       [--mtp [--mtp-host-experts]]  (generate with the model's draft block; its experts stay in RAM)\n"
+                        "       [--tail-rank R]  (an experiment: experts in RAM a generated token picked R-th or later are left out)\n"
+                        "       [--copy-draft N]  (an experiment: when the last N tokens stand earlier in the text, the token that\n"
+                        "                          followed them is read as a guess; the text stays the same)\n"
+                        "       [--two-guesses X]  (an experiment, with --mtp or --copy-draft: a step reads a second guess behind\n"
+                        "                          the first when both have at least the share X, e.g. 0.9; the text stays the same)\n"
+                        "       [--state-dir DIR [--state-max-gb G]]  (an experiment: a conversation's state is written to DIR when\n"
+                        "                          another takes its place, and read back in place of reading its tokens again;\n"
+                        "                          the files hold the conversation's tokens; at most G GiB, 4 by default)\n"
                         "       [--vocab other.gguf] [--chat-template-file t.jinja]   (tokenizer and template from elsewhere)\n"
                         "       [--alias name]   (the model name the server reports)\n");
         return 2;
@@ -926,11 +1364,24 @@ int main(int argc, char ** argv) {
                     pl.experts_on_host[il] = true;
                 }
             }
+            pl.hot = gpue::hot_experts(e.m, pl.experts_on_host, hot, hot_stats);
+            pl.draft = mtp && e.m.has_draft();
+            pl.draft_experts_on_host = mtp_host_experts;
             gpue::place_model(e.m, e.backends, pl);
+        }
+        if (mtp && !e.m.has_draft()) {
+            printf("--mtp: this model has no draft block; generating without\n");
+            mtp = false;
         }
 
         // the pipeline first: it takes its page-locked memory while RAM is still free
-        e.pipe = std::make_unique<gpue::pipeline>(e.m, n_ctx, n_threads, e.backends, op_offload, ring, min_batch, flash);
+        if (two_min > 0 && !mtp && copy_min <= 0) {
+            printf("--two-guesses: needs --mtp or --copy-draft; ignored\n");
+            two_min = 0;
+        }
+        // (with second guesses the recurrent layers' states are kept two tokens back: one more row each)
+        e.pipe = std::make_unique<gpue::pipeline>(e.m, n_ctx, n_threads, e.backends, op_offload, ring, min_batch, flash,
+                two_min > 0 ? 2 : 1);
         e.pipe->set_gen_threads(gen_threads);
         if (in_ram) {
             const auto t0 = std::chrono::steady_clock::now();
@@ -938,8 +1389,39 @@ int main(int argc, char ** argv) {
             printf("read into RAM in %.1f s\n", seconds_since(t0));
         }
         e.pipe->set_flash(flash);
+        if (mtp) {
+            e.pipe->enable_draft();
+            printf("draft block: on (a step may make two tokens)%s\n", mtp_host_experts ? ", its experts in RAM" : "");
+        }
+        if (copy_min > 0) {
+            e.copy_min = copy_min;
+            e.pipe->enable_steps();
+            printf("copied guesses: on (the last %d tokens or more found earlier in the text)\n", copy_min);
+        }
+        if (two_min > 0) {
+            e.two_min = two_min;
+            printf("second guesses: on (when both guesses have a share of %.2f or more)\n", two_min);
+        }
+        if (!state_dir.empty()) {
+            state_store & st = e.states;
+            st.dir = state_dir;
+            const std::string file = std::filesystem::path(path).filename().string();
+            const int64_t size = state_store::size_of(path);
+            st.tag = state_store::hash(&size, sizeof(size), state_store::hash(file.data(), file.size()));
+            st.max_bytes = (int64_t) (std::max(0.0, state_max_gb) * 1073741824.0);
+            if (getenv("GPUE_STATE_MIN") != nullptr) {
+                st.min_tokens = std::max(1, atoi(getenv("GPUE_STATE_MIN")));
+            }
+            st.scan();
+            printf("conversation states: on, in %s (%zu files of this model, %.2f GiB; at most %.1f GiB; from %d tokens)\n", st.dir.c_str(),
+                   st.files.size(), st.total() / 1073741824.0, st.max_bytes / 1073741824.0, st.min_tokens);
+        }
         if (gen_device < 0 && getenv("GPUE_GEN_DEVICE") != nullptr) {
             gen_device = atoi(getenv("GPUE_GEN_DEVICE"));  // (to try it through `up`, which does not pass the argument yet)
+        }
+        if (gen_device >= 0 && mtp) {
+            printf("generation on one device is not used together with the draft block\n");
+            gen_device = -1;
         }
         if (gen_device >= 0) {
             // before the first prompt: if the device has no room for this, it shows now and not in a chat
@@ -949,6 +1431,8 @@ int main(int argc, char ** argv) {
 
         llama_model_params mp = llama_model_default_params();
         mp.vocab_only = true;
+        const std::vector<llama_model_kv_override> pre = vocab_pre_overrides(vocab_path.empty() ? path : vocab_path);
+        if (!pre.empty()) mp.kv_overrides = pre.data();
         e.vocab_model = llama_model_load_from_file((vocab_path.empty() ? path : vocab_path).c_str(), mp);
         if (e.vocab_model == nullptr) {
             fprintf(stderr, "cannot read the tokenizer of %s\n", (vocab_path.empty() ? path : vocab_path).c_str());
@@ -1045,6 +1529,24 @@ int main(int argc, char ** argv) {
             }
         });
         // llama-server's own plain completion, as far as GPUEnsemble's launcher uses it (the warm-up)
+        // with --state-dir: the conversation the server holds now goes to its file (before the server is stopped;
+        // otherwise a state is only written when another conversation takes its place)
+        srv.Post("/gpue/save-state", [&](const httplib::Request &, httplib::Response & res) {
+            if (e.states.dir.empty()) {
+                send(res, 400, error_json("the server was started without --state-dir", "invalid_request_error"));
+                return;
+            }
+            try {
+                std::lock_guard<std::mutex> turn(e.busy);
+                const auto t0 = std::chrono::steady_clock::now();
+                int64_t bytes = 0;
+                const int held = live_position(e), saved = save_live(e, &bytes);
+                send(res, 200, json{{"tokens", held}, {"saved", saved}, {"bytes", bytes}, {"ms", seconds_since(t0) * 1e3},
+                                    {"files", (int) e.states.files.size()}, {"total_bytes", e.states.total()}});
+            } catch (const std::exception & err) {
+                send(res, 500, error_json(err.what(), "server_error"));
+            }
+        });
         srv.Post("/completion", [&](const httplib::Request & req, httplib::Response & res) {
             const json body = json::parse_no_throw(req.body);
             if (body.is_discarded() || !body.is_object() || !body.contains("prompt") || !body.at("prompt").is_string()) {
@@ -1058,6 +1560,7 @@ int main(int argc, char ** argv) {
                 std::string text;
                 chooser choose;
                 choose.chain = make_sampler(read_sampling(body));
+                choose.bias  = read_bias(body, llama_vocab_n_tokens(e.vocab));
                 const outcome o = run_tokens(e, std::vector<int32_t>(toks.begin(), toks.end()), choose, n,
                                              [&](const common_chat_input & made) { text += made.text; return true; });
                 json out = {{"content", text}, {"tokens_predicted", o.n_made}, {"tokens_evaluated", o.n_prompt},

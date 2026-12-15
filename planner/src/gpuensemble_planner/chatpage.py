@@ -40,7 +40,7 @@ keeps the frames and the note, not the video itself: the video plays in the
 page while it stays open, and after that the frames are shown.
 """
 
-from . import chatstore, web
+from . import cadenza, chatstore, web
 
 MAX_SIDE = 1280  # pixels: llama.cpp's projectors read about this much, and the request stays small
 # A video's frames: a conductor may run with 8192 tokens of context, and a 640-pixel frame costs a Qwen-VL
@@ -52,7 +52,7 @@ PROSE = r"""// Markdown's block parts the models use in answers (gpt-oss likes t
 // inline marks done: tables, headings, lists, rules, and <br> written inside a table cell; other lines are kept
 // with line breaks.
 function prose(h) {
-  const lines = h.replace(/&lt;br\s*\/?&gt;/gi, "<br>").split("\n");
+  const lines = links(h.replace(/&lt;br\s*\/?&gt;/gi, "<br>")).split("\n");
   const row = l => /^\s*\|.*\|\s*$/.test(l);
   const rule = l => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
   const cells = l => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
@@ -75,6 +75,82 @@ function prose(h) {
     i++;
   }
   return out.map((o, k) => o.block || (o.line + (k + 1 < out.length && !out[k + 1].block ? "<br>" : ""))).join("");
+}
+// Web addresses in an answer, as links that open in a new tab: Markdown's [text](https://...) and bare
+// https://... (on text already escaped; not inside inline code). Only http(s) addresses become links.
+function links(h) {
+  return h.split(/(<code>[\s\S]*?<\/code>)/).map((part, i) => i % 2 ? part : part
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)<]+)\)/g, (all, text, url) =>
+      `<a href="${url}" target="_blank" rel="noopener noreferrer">${text}</a>`)
+    .replace(/(^|[\s(（「;])(https?:\/\/[^\s<（）「」、。]+[^\s<.,;:!?)\]（）「」、。])/g, (all, before, url) => {
+      const cut = url.search(/&(quot|#39|lt|gt)(;|$)/);  // an escaped quote or bracket ends the address
+      const rest = cut >= 0 ? url.slice(cut) : "";
+      url = cut >= 0 ? url.slice(0, cut) : url;
+      return `${before}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>${rest}`;
+    })).join("");
+}
+// While an answer streams in, the page follows it only when the reader is at the bottom already: it pulled
+// the reader back down on every word, so an earlier part could not be read meanwhile.
+function nearBottom() {
+  const main = document.querySelector("main");
+  return !main || main.scrollHeight - main.scrollTop - main.clientHeight < 80;
+}
+function follow(el, was) { if (was) el.scrollIntoView({block: "end"}); }
+// Copy buttons: one for each code block and one for the whole answer (its text as the model wrote it).
+const COPY = (navigator.language || "ja").toLowerCase().startsWith("ja")
+  ? {copy: "コピー", copied: "コピーしました", again: "もう一度", loadingModel: "モデルを読み込んでいます。読み込みが終わってから、もう一度送ってください。",
+     down: "モデルにつながりません。アプリでモデルが動いているか確かめてください。"}
+  : {copy: "Copy", copied: "Copied", again: "Try again", loadingModel: "The model is still loading. Send again once it is ready.",
+     down: "The model cannot be reached. Check in the app that it runs."};
+function copyText(button, text) {
+  const done = () => { button.textContent = COPY.copied; setTimeout(() => { button.textContent = COPY.copy; }, 1500); };
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, () => {});
+  else {  // a page opened from another PC (http over the LAN) has no navigator.clipboard
+    const area = document.createElement("textarea");
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+    try { document.execCommand("copy"); done(); } catch (e) {}
+    area.remove();
+  }
+}
+function decorate(bot, text) {
+  const was = nearBottom();
+  for (const pre of bot.querySelectorAll("pre")) {
+    if (pre.querySelector(".copy")) continue;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "copy";
+    b.textContent = COPY.copy;
+    b.onclick = () => copyText(b, pre.querySelector("code") ? pre.querySelector("code").textContent : pre.textContent);
+    pre.appendChild(b);
+  }
+  if (text && !bot.querySelector(":scope > .copy.all")) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "copy all";
+    b.textContent = COPY.copy;
+    b.onclick = () => copyText(b, text);
+    bot.appendChild(b);
+  }
+  follow(bot, was);
+}
+// A failed request in plain words: llama-server answers 503 while it loads the model, and a fetch that
+// reaches nothing (the model stopped) says only "Failed to fetch".
+function failure(e) {
+  const m = String((e && e.message) || e || "");
+  if (/^503\b|loading model/i.test(m)) return COPY.loadingModel;
+  if (/failed to fetch|networkerror|load failed/i.test(m)) return COPY.down;
+  return m.replace(/^\d{3} /, "");
+}
+// The question that got no answer, with a button that asks it again (it is no longer part of the chat).
+function retry(bot, userDiv, again) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "copy all";
+  b.textContent = COPY.again;
+  b.onclick = () => { bot.remove(); if (userDiv) userDiv.remove(); again(); };
+  bot.appendChild(b);
 }
 """
 
@@ -121,6 +197,13 @@ pre { background: var(--chrome); border: 1px solid var(--line); border-radius: 8
   overflow-x: auto; font: 13px/1.5 Consolas, "Cascadia Mono", monospace; }
 code { font-family: Consolas, "Cascadia Mono", monospace; background: var(--chrome); padding: 0 4px; border-radius: 4px; }
 pre code { background: none; padding: 0; }
+pre { position: relative; }
+button.copy { font-size: 11px; padding: 1px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface);
+  color: var(--muted); cursor: pointer; }
+pre button.copy { position: absolute; top: 6px; right: 6px; opacity: 0.7; }
+pre:hover button.copy { opacity: 1; }
+.msg > button.copy.all { margin-top: 6px; margin-right: 6px; }
+.msg a { color: var(--gold); }
 .msg .table { overflow-x: auto; margin: 6px 0; }
 .msg table { border-collapse: collapse; }
 .msg th, .msg td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; vertical-align: top; }
@@ -153,6 +236,7 @@ button { background: var(--button); color: var(--button-ink); border: 0; border-
   font: inherit; font-weight: 600; cursor: pointer; }
 button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--line); }
 button:disabled { opacity: .5; cursor: default; }
+button#debate.on { color: var(--ink); border-color: var(--gold); background: var(--soft); }
 .hint { max-width: 860px; margin: 6px auto 0; font-size: 12px; color: var(--muted); }
 @media (max-width: 600px) { .msg.user { margin-left: 0; } .msg.bot { margin-right: 0; } }
 </style>
@@ -171,6 +255,7 @@ button:disabled { opacity: .5; cursor: default; }
   <div id="tray"></div>
   <form id="form">
     <button type="button" id="attach" class="ghost"></button>
+    <button type="button" id="debate" class="ghost"></button>
     <input type="file" id="file" accept="image/*,video/*" multiple hidden>
     <textarea id="input" rows="1"></textarea>
     <button type="submit" id="send"></button>
@@ -192,6 +277,12 @@ const L = JA ? {
   self: "指揮者が自分で答えました", handed: "に任せました", asked: "に頼みました", working: "が作業中", sep: "",
   save: "SVG を保存", savePicture: "画像を保存", saveVideo: "動画を保存", failed: "答えられませんでした", loading: "チームを読み込み中…", conductor: "指揮者",
   roles: {code: "コード", reasoning: "推論・計算", general: "一般", drawing: "図面", image: "画像", video: "動画"},
+  debate: "討論", chat: "雑談", plan: "企画会議", talkOff: "討論・雑談・企画",
+  debateTitle: "押すたびに 討論 → 雑談 → 企画会議 → オフ。討論: 指揮者の司会で各モデルが立場を分けて答え、1 回ずつ反論し、指揮者がまとめます。雑談: 指揮者も含めた各モデルが話題について話します。企画会議: 各モデルが案を出し、ほかの案から推しを選び、指揮者が 1 つ決めて企画書にします",
+  debated: "が討論しました", chatted: "が雑談しました", planned: "が企画会議をしました",
+  planHint: "企画会議モード: 書いたお題 (誰に向けた何の企画か) について、各モデルが案を出し合い、指揮者が企画書にまとめます（時間がかかります）。",
+  debateHint: "討論モード: 次の質問は各モデルが討論して答えます（時間がかかります）。",
+  chatHint: "雑談モード: 書いた話題について、各モデルが一斉に話し始めます。先に言い終えたモデルが話し、ときどき話が被ったり、相づちや割り込みが入ったりします（時間がかかります）。",
 } : {
   mode: "Concerto mode", send: "Send", stop: "Stop", clear: "New chat",
   hint: "Enter sends, Shift+Enter adds a line. The conductor hands work to the agents; drawings show as SVG. "
@@ -205,6 +296,12 @@ const L = JA ? {
   self: "The conductor answered by itself", handed: "answered it", asked: "were asked", working: " is working on", sep: " ",
   save: "Save SVG", savePicture: "Save picture", saveVideo: "Save video", failed: "No answer", loading: "Reading the team…", conductor: "Conductor",
   roles: {code: "Code", reasoning: "Reasoning", general: "General", drawing: "Drawing", image: "Pictures", video: "Video"},
+  debate: "Debate", chat: "Chat", plan: "Planning", talkOff: "Debate/Chat/Plan",
+  debateTitle: "Each press: Debate, then Chat, then Planning, then off. Debate: the models take sides, rebut each other once, and the conductor sums up. Chat: all models, the conductor too, talk about the topic. Planning: each model pitches ideas, picks the best of the others', and the conductor writes the chosen one up as a plan",
+  debated: "debated it", chatted: "chatted about it", planned: "held a planning meeting",
+  planHint: "Planning: the models pitch ideas for your brief and the conductor writes up the chosen one (this takes longer).",
+  debateHint: "Debate: the next questions are debated by the models (this takes longer).",
+  chatHint: "Chat: the models all start talking about what you write; the first to finish a sentence goes on, the others give way, with backchannels and cut-ins (this takes longer).",
 };
 const $ = id => document.getElementById(id);
 $("mode").textContent = L.mode;
@@ -213,6 +310,22 @@ $("stop").textContent = L.stop;
 $("hint").textContent = L.hint;
 $("attach").textContent = L.attach;
 $("clear").textContent = L.clear;
+// 討論 (debate): the conductor chairs, each model answers from a stance, one round of rebuttal, a summary.
+// 雑談 (chat): every model, the conductor too, talks about the topic in turns. The button goes off -> 討論 -> 雑談.
+let talk = "off";
+try { talk = {on: "debate", debate: "debate", chat: "chat", plan: "plan"}[localStorage.getItem("gpue.debate")] || "off"; } catch (e) {}
+function showDebate() {
+  $("debate").textContent = talk === "off" ? L.talkOff : "✓ " + L[talk];
+  $("debate").title = L.debateTitle;
+  $("debate").classList.toggle("on", talk !== "off");
+  $("hint").textContent = talk === "debate" ? L.debateHint : talk === "chat" ? L.chatHint : talk === "plan" ? L.planHint : L.hint;
+}
+$("debate").addEventListener("click", () => {
+  talk = {off: "debate", debate: "chat", chat: "plan", plan: "off"}[talk];
+  try { localStorage.setItem("gpue.debate", talk); } catch (e) {}
+  showDebate();
+});
+showDebate();
 $("input").placeholder = L.placeholder;
 
 let members = [];
@@ -482,7 +595,7 @@ async function ask(text, pics, video) {
     playing.set(asked, video.src);
   }
   history.push(asked);
-  showUser(asked);
+  const userDiv = showUser(asked);
   const mine = history;  // another conversation opened meanwhile is not written into
   const bot = add("bot", "");
   const body = document.createElement("div");
@@ -491,7 +604,8 @@ async function ask(text, pics, video) {
   bot.append(body, working);
   let answer = "", info = null;
   Web.begin();
-  const webOn = Web.field();
+  const debateOn = talk !== "off" ? {on: true, style: talk} : null;
+  const webOn = debateOn ? null : Web.field();
   controller = new AbortController();
   $("send").disabled = true;
   $("stop").hidden = false;
@@ -504,9 +618,10 @@ async function ask(text, pics, video) {
   try {
     const r = await fetch("/v1/chat/completions", {
       method: "POST", headers: {"Content-Type": "application/json"}, signal: controller.signal,
-      body: JSON.stringify(Object.assign({messages: outgoing(), stream: true}, webOn ? {gpuensemble_web: webOn} : {})),
+      body: JSON.stringify(Object.assign({messages: outgoing(), stream: true}, webOn ? {gpuensemble_web: webOn} : {},
+                                         debateOn ? {gpuensemble_debate: debateOn} : {})),
     });
-    if (!r.ok) throw new Error((await r.text()).slice(0, 300));
+    if (!r.ok) throw new Error(r.status + " " + (await r.text()).slice(0, 300));
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
@@ -527,9 +642,10 @@ async function ask(text, pics, video) {
           if (chunk.x_conductor) info = chunk.x_conductor;
           const delta = (chunk.choices && chunk.choices[0] && chunk.choices[0].delta) || {};
           if (delta.content) {
+            const was = nearBottom();
             answer += delta.content;
             body.innerHTML = render(answer);
-            bot.scrollIntoView({block: "end"});
+            follow(bot, was);
           }
         }
       }
@@ -537,7 +653,7 @@ async function ask(text, pics, video) {
   } catch (e) {
     if (e.name !== "AbortError") {
       bot.classList.add("error");
-      body.innerHTML = render(answer) + `<div class="who">${L.failed}: ${esc(String(e.message || e))}</div>`;
+      body.innerHTML = render(answer) + `<div class="who">${L.failed}: ${esc(failure(e))}</div>`;
     }
   } finally {
     clearInterval(poll);
@@ -558,6 +674,8 @@ async function ask(text, pics, video) {
     mine.pop();  // the question got no answer: it is not part of the conversation
   }
   if (info && mine === history) bot.appendChild(whoLine(whoText(info)));
+  if (answer) decorate(bot, answer);
+  else if (mine === history) retry(bot, userDiv, () => ask(text, pics, video));
   if (answer && mine === history) Chats.save(history, conductorModel(), "concerto");
 }
 
@@ -565,6 +683,9 @@ async function ask(text, pics, video) {
 function whoText(info) {
   const asked = (info.asked || []).map(a => a.agent);
   const secs = info.seconds ? ` (${info.seconds.toFixed(1)} s)` : "";
+  if (info.debate) return {names: (info.debate.panel || []).map(p => nameOf(p.name)), how: "debate", secs};
+  if (info.chat) return {names: (info.chat.panel || []).map(p => p.model), how: "chat", secs};
+  if (info.plan) return {names: (info.plan.panel || []).map(p => p.model), how: "plan", secs};
   if (info.handed_to) return {names: [nameOf(info.handed_to)], how: "handed", secs};
   if (asked.length) return {names: asked.map(nameOf), how: "asked", secs};
   return {names: [], how: "self", secs};
@@ -573,7 +694,7 @@ function whoLine(w) {
   const who = document.createElement("div");
   who.className = "who";
   if (!w.names || !w.names.length || w.how === "self") who.textContent = L.self + (w.secs || "");
-  else who.innerHTML = `<b>${w.names.map(esc).join(JA ? "、" : ", ")}</b>${L.sep}${w.how === "handed" ? L.handed : L.asked}${w.secs || ""}`;
+  else who.innerHTML = `<b>${w.names.map(esc).join(JA ? "、" : ", ")}</b>${L.sep}${w.how === "handed" ? L.handed : w.how === "debate" ? L.debated : w.how === "chat" ? L.chatted : w.how === "plan" ? L.planned : L.asked}${w.secs || ""}`;
   return who;
 }
 function showUser(m) {
@@ -607,17 +728,20 @@ function showUser(m) {
     }
     div.appendChild(thumbs);
   }
+  return div;
 }
 function showBot(m) {
   const bot = add("bot", render(m.content || ""));
+  Cadenza.mark(bot, m);
   Web.show(bot, m.web);
   if (m.who) bot.appendChild(whoLine(m.who));
   else if (m.model) {
     const who = document.createElement("div");
     who.className = "who";
-    who.textContent = [m.model, m.speed].filter(Boolean).join(" · ");
+    who.textContent = [shortModel(m.model), m.speed].filter(Boolean).join(" · ");
     bot.appendChild(who);
   }
+  decorate(bot, m.content);
 }
 
 $("form").addEventListener("submit", e => {
@@ -669,6 +793,14 @@ Chats.init({
   },
 });
 Web.init();
+Cadenza.init({
+  state: () => ({chat: Chats.id(), messages: history, busy: controller !== null}),
+  receive: m => {
+    history.push(Object.assign({}, m, {model: m.model || conductorModel()}));
+    showBot(history[history.length - 1]);
+    Chats.save(history, conductorModel(), "concerto");
+  },
+});
 status();
 setInterval(() => { if (!controller) status(); }, 5000);
 $("input").focus();
@@ -680,4 +812,4 @@ $("input").focus();
     .replace("__FRAME_EVERY__", str(FRAME_EVERY))
 
 _PAGE = _PAGE.replace("__PROSE__", PROSE)
-PAGE = web.into(chatstore.into(_PAGE))
+PAGE = cadenza.into(web.into(chatstore.into(_PAGE)))

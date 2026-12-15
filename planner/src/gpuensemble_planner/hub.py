@@ -178,10 +178,177 @@ def _retryable(e: Exception) -> bool:
     return isinstance(e, (urllib.error.URLError, OSError, http.client.HTTPException))
 
 
+# ---------------------------------------------------------------- one download of a file at a time
+
+# A models folder may be a shared folder that several PCs use (decided 2026-12-08: the user can point
+# every PC's models folder at one share so that a model is downloaded once). Two PCs that want the same
+# model at once would then both write ``dest.part``. So the PC that downloads a file holds
+# ``dest.lock`` (made with O_EXCL, which a Windows share also makes atomic) and touches it every
+# LOCK_BEAT seconds; another PC waits for the file. A lock that nobody touches for LOCK_STALE
+# seconds, as this PC's own clock counts them (the PCs' clocks may differ), was left by a PC that
+# stopped or crashed, and is taken over.
+LOCK_BEAT = 20.0
+LOCK_STALE = 120.0
+LOCK_POLL = 5.0
+LOCK_SAY_EVERY = 60.0
+
+
+def lock_path(dest: str) -> str:
+    return dest + ".lock"
+
+
+def _take_lock(lock: str) -> bool:
+    """Make ``lock``; False when another process (on this PC or another) holds it."""
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"pc": _pc_name(), "pid": os.getpid(), "since": time.time()}, f)
+    return True
+
+
+def _pc_name() -> str:
+    import socket
+
+    try:
+        return socket.gethostname()
+    except OSError:
+        return "?"
+
+
+def _holder(lock: str) -> dict:
+    """What the lock says of its holder ({"pc", "pid"}); {} when it cannot be read."""
+    try:
+        with open(lock, encoding="utf-8") as f:
+            who = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return who if isinstance(who, dict) else {}
+
+
+def _left_here(who: dict, alive: Callable[[int], bool]) -> bool:
+    """Whether the lock was made by a process of this PC that has ended (it can be taken over at once)."""
+    pid = who.get("pid")
+    return (who.get("pc") == _pc_name() and isinstance(pid, int) and not isinstance(pid, bool)
+            and pid != os.getpid() and not alive(pid))
+
+
+def _pid_alive(pid: int) -> bool:
+    from .childproc import pid_alive
+
+    return pid_alive(pid)
+
+
+def _stamp(path: str) -> tuple[float, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_mtime, st.st_size
+
+
+def _break_stale(lock: str) -> None:
+    """Move a stale lock aside; of PCs that find it stale at once, only one rename succeeds."""
+    aside = f"{lock}.stale-{os.getpid()}-{time.monotonic_ns()}"
+    try:
+        os.rename(lock, aside)
+    except OSError:
+        return
+    try:
+        os.remove(aside)
+    except OSError:
+        pass
+
+
+class _Beat:
+    """Touches the lock every LOCK_BEAT seconds while this PC downloads."""
+
+    def __init__(self, lock: str, every: float) -> None:
+        import threading
+
+        self.lock = lock
+        self.every = every
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        while not self.done.wait(self.every):
+            try:
+                os.utime(self.lock)
+            except OSError:
+                pass
+
+    def __enter__(self) -> "_Beat":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.done.set()
+        self.thread.join(timeout=5)
+        try:
+            os.remove(self.lock)
+        except OSError:
+            pass
+
+
+def _done(dest: str, size: int) -> bool:
+    return os.path.exists(dest) and os.path.getsize(dest) == size
+
+
 def download(url: str, dest: str, size: int, sha256: str | None = None, token: str | None = None,
              opener: Callable = urllib.request.urlopen, report_every: float = 10.0,
              retries: int = RETRIES, sleep: Callable[[float], None] = time.sleep,
-             say: Callable[[str], None] = _say) -> str:
+             say: Callable[[str], None] = _say, clock: Callable[[], float] = time.monotonic,
+             beat: float = LOCK_BEAT, stale: float = LOCK_STALE, poll: float = LOCK_POLL,
+             alive: Callable[[int], bool] = _pid_alive) -> str:
+    """Download ``url`` to ``dest`` (see ``_download``) unless another PC or process downloads it now.
+
+    While another one holds ``dest.lock`` this waits for the file to arrive, and returns it then;
+    a lock that stays untouched for ``stale`` seconds, or that an ended process of this PC left
+    (``alive(pid)`` False), is taken over. ``say`` is called while
+    waiting, so a ``say`` that raises ends the wait too.
+    """
+    if _done(dest, size):
+        return dest
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    lock = lock_path(dest)
+    name = os.path.basename(dest)
+    seen = None
+    since = told = None
+    while not _take_lock(lock):
+        now = clock()
+        stamp = (_stamp(lock), _stamp(dest + ".part"))
+        if stamp != seen:
+            seen, since = stamp, now
+        if _done(dest, size):
+            return dest
+        who = _holder(lock)
+        holder = str(who.get("pc") or "another PC")
+        if stamp[0] is not None and _left_here(who, alive):
+            say(f"  {name}: an earlier download on this PC stopped half way; continuing it")
+            _break_stale(lock)
+            continue
+        if stamp[0] is not None and now - since >= stale:
+            say(f"  {name}: {holder} stopped downloading it {stale:.0f} s ago; this PC takes over")
+            _break_stale(lock)
+            continue
+        if told is None or now - told >= LOCK_SAY_EVERY:
+            told = now
+            have = _have(dest)
+            say(f"  {name}: {holder} is downloading it into this folder "
+                f"({have / 1024**3:.1f} of {size / 1024**3:.1f} GiB); waiting for it")
+        sleep(poll)
+    with _Beat(lock, beat):
+        if _done(dest, size):  # it arrived while the lock changed hands
+            return dest
+        return _download(url, dest, size, sha256, token, opener, report_every, retries, sleep, say)
+
+
+def _download(url: str, dest: str, size: int, sha256: str | None = None, token: str | None = None,
+              opener: Callable = urllib.request.urlopen, report_every: float = 10.0,
+              retries: int = RETRIES, sleep: Callable[[float], None] = time.sleep,
+              say: Callable[[str], None] = _say) -> str:
     """Download ``url`` to ``dest`` through ``dest.part``, resuming what an earlier attempt left.
 
     The SHA-256 is computed while the file arrives (on a resume, the part
@@ -264,7 +431,10 @@ def _local_files(folder: str) -> list[RemoteFile]:
 
 
 def find_local(entry: dict, base: str | None = None) -> str | None:
-    """The first .gguf part of a model that was pulled completely, if any."""
+    """The first .gguf part of a model that was pulled completely, if any (or the file of a model the user
+    added from this PC's disk, ``catalogs.add_local``, while it is still there)."""
+    if entry.get("path"):
+        return entry["path"] if os.path.isfile(entry["path"]) else None
     if "hf_repo" not in entry or "hf_quant" not in entry:
         return None
     folder = local_path(entry, base)
@@ -277,9 +447,98 @@ def find_local(entry: dict, base: str | None = None) -> str | None:
     return os.path.join(folder, *parts[0].path.split("/"))
 
 
+def _download_of(path: str) -> str | None:
+    """The .gguf a local file belongs to (itself, or what a ``.part`` / ``.lock`` is for), else None."""
+    for suffix in (".part", ".lock"):
+        if path.lower().endswith(suffix):
+            path = path[: -len(suffix)]
+            break
+    return path if path.lower().endswith(".gguf") else None
+
+
+def _is_side(path: str) -> bool:
+    """A projector or a guessing head (``mmproj``, ``mtp-``, ``dflash-``, ``draft``): not a model by itself."""
+    name = path.rsplit("/", 1)[-1].lower()
+    return "mmproj" in name or bool(_SIDE_FILE.search(name))
+
+
+def _download_files(files: list[RemoteFile], quant: str) -> list[RemoteFile]:
+    """The local files of one quantization's download, whole or still downloading (``.part``, ``.lock``).
+
+    Chosen as ``select_gguf`` chooses what to download: the tag as a whole word in the path, and among
+    several names that fit (``M-Q4_K_M`` and ``M-UD-Q4_K_M``) the one nearest the top with the shortest
+    name. Only that one set: another variant in the same folder is not this entry's download.
+    """
+    tag = re.compile(rf"(?<![A-Za-z0-9]){re.escape(quant)}(?![A-Za-z0-9])", re.IGNORECASE)
+    sets: dict[str, list[RemoteFile]] = {}
+    for f in files:
+        gguf = _download_of(f.path)
+        if gguf and not _is_side(gguf) and tag.search(gguf[: -len(".gguf")]):
+            sets.setdefault(_set_key(gguf), []).append(f)
+    if not sets:
+        return []
+    return sets[min(sets, key=lambda k: (k.count("/"), len(k), k))]
+
+
+def delete_local(entry: dict, base: str | None = None, keep: list[dict] | None = None) -> tuple[list[str], int]:
+    """Delete a downloaded catalog model from the models folder: (paths removed, bytes freed).
+
+    The app had no way to free the disk once a model was downloaded (a 59 GiB model stayed until the user
+    found its folder by hand, 2026-12-14). Removed: the .gguf files of the entry's quantization, whole or
+    still downloading (``.part``, ``.lock``), and only the one set that the entry downloads
+    (``_download_files``): a variant of another name in the same folder stays. The folder's projector and
+    guessing heads (``mmproj``, ``mtp``) go too once no model file is left in it, then the folders left
+    empty. Files of the ``keep`` entries (other catalog entries stored in the same repository folder,
+    another quantization) are never touched: where two tags fit one file (``Q2_K`` also fits
+    ``...-UD-Q2_K_XL.gguf``), the file is the download of the longer tag. Nothing that is not a .gguf
+    download is touched. A file is removed, never a folder that still holds anything: a folder that is a
+    link (a junction to another drive) is not followed out of.
+    """
+    if "hf_repo" not in entry or "hf_quant" not in entry:
+        raise LookupError(f"{entry.get('name', entry.get('id'))} is not a model that GPUEnsemble downloads")
+    folder = local_path(entry, base)
+    if not os.path.isdir(folder):
+        return [], 0
+    files = _local_files(folder)
+    theirs: set[str] = set()
+    for other in keep or []:
+        quant = other.get("hf_quant")
+        if other.get("hf_repo") == entry["hf_repo"] and quant and len(quant) > len(entry["hf_quant"]):
+            theirs.update(f.path for f in _download_files(files, quant))
+    mine = _download_files([f for f in files if f.path not in theirs], entry["hf_quant"])
+
+    removed, freed = [], 0
+
+    def remove(f: RemoteFile) -> None:
+        nonlocal freed
+        full = os.path.join(folder, *f.path.split("/"))
+        os.remove(full)
+        removed.append(full)
+        freed += f.size
+
+    for f in mine:
+        remove(f)
+    gone = {f.path for f in mine}
+    left = [f for f in files if f.path not in gone]
+    if mine and not any(_download_of(f.path) and not _is_side(_download_of(f.path)) for f in left):
+        for f in left:
+            if _download_of(f.path):
+                remove(f)
+    for root, _, _ in os.walk(folder, topdown=False):
+        try:
+            if not os.listdir(root):
+                os.rmdir(root)  # only an empty folder (a junction left empty: the link goes, its target stays)
+        except OSError:
+            pass
+    return removed, freed
+
+
 def pull(entry: dict, base: str | None = None, token: str | None = None,
          opener: Callable = urllib.request.urlopen, say: Callable[[str], None] = _say, **download_options) -> str:
     """Download a catalog model (every split part) and return the path of its first part."""
+    if entry.get("path") and not os.path.isfile(entry["path"]):
+        raise LookupError(f"{entry.get('name', entry.get('id'))}: its file {entry['path']} is no longer there "
+                          "(it was added from this PC's disk; add it again from where it is now)")
     if "hf_repo" not in entry or "hf_quant" not in entry:
         raise LookupError(f"{entry.get('name', entry.get('id'))} has no download source in the catalog")
     found = find_local(entry, base)
@@ -424,6 +683,13 @@ def find_mtp(entry: dict, base: str | None = None) -> str | None:
     return os.path.join(folder, *f.path.split("/"))
 
 
+def mtp_repo(entry: dict) -> str:
+    """The Hugging Face repository that has a catalog model's MTP head: ``"mtp_repo"`` when the catalog
+    names one (ggml-org's Qwen4-35B-A3B files have no head; unsloth's repository has one that drafts for
+    them), else the model's own repository."""
+    return entry.get("mtp_repo") or entry["hf_repo"]
+
+
 def pull_mtp(entry: dict, base: str | None = None, token: str | None = None,
              opener: Callable = urllib.request.urlopen, say: Callable[[str], None] = _say,
              confirm: Callable[[str], bool] = lambda question: True) -> str:
@@ -438,12 +704,13 @@ def pull_mtp(entry: dict, base: str | None = None, token: str | None = None,
     if entry.get("mtp") is False:
         raise LookupError(f"{entry.get('name', entry['id'])}: the catalog says its MTP head is not used")
     token = token or os.environ.get("HF_TOKEN") or None
-    f = select_mtp(list_repo(entry["hf_repo"], token, opener))
+    repo = mtp_repo(entry)
+    f = select_mtp(list_repo(repo, token, opener))
     if not confirm(f"download the MTP head of {entry.get('name', entry['id'])} "
                    f"({f.size / 1024**3:.2f} GiB) from Hugging Face? It guesses a few tokens ahead and makes "
                    "generating faster"):
         raise LookupError("the MTP head was not downloaded")
     dest = os.path.join(local_path(entry, base), *f.path.split("/"))
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    url = f"{HF}/{entry['hf_repo']}/resolve/main/{urllib.parse.quote(f.path)}"
+    url = f"{HF}/{repo}/resolve/main/{urllib.parse.quote(f.path)}"
     return download(url, dest, f.size, f.sha256, token, opener, say=say)

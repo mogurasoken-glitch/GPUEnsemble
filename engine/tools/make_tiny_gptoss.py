@@ -41,6 +41,15 @@ def main() -> int:
     p.add_argument("--top-k", type=int, default=8, help="qwen4exp: tokens the attention picks, in blocks of 4 (indexer.top_k)")
     p.add_argument("--flat-norms", action="store_true", help="qwen4exp: the norms of the streams as one row (as converted files have them)")
     p.add_argument("--ple-layer", type=int, default=0, help="qwen4exp: the layer with the n-gram embedding (one with linear attention)")
+    p.add_argument("--split-table", action="store_true",
+                   help="qwen4exp: the n-gram table in a second file, as the converted files have it (out must end in "
+                        "-00001-of-00002.gguf)")
+    p.add_argument("--mixed-experts", action="store_true",
+                   help="qwen4exp: the experts of every other layer (the last one among them) in 16 bits")
+    p.add_argument("--mtp", action="store_true",
+                   help="qwen4exp: one more block after the model's own that drafts the token after next "
+                        "(nextn_predict_layers 1, llama.cpp's MTP), as some converted files carry it")
+    p.add_argument("--pre", default="default", help="the tokenizer's name (tokenizer.ggml.pre), e.g. qwen4")
     p.add_argument("--no-qsa", action="store_true", help="qwen4exp: the attention looks at the whole context (no compress ratios)")
     p.add_argument("--tied", action="store_true", help="qwen3, qwen3moe: no output matrix (the token embeddings are used)")
     a = p.parse_args()
@@ -104,7 +113,7 @@ def main() -> int:
     # A vocabulary llama.cpp accepts; the test feeds token ids, not text.
     tokens = [f"<t{i}>".encode() for i in range(a.vocab)]
     g.add_tokenizer_model("gpt2")
-    g.add_tokenizer_pre("default")
+    g.add_tokenizer_pre(a.pre)
     g.add_token_list(tokens)
     g.add_token_types([gguf.TokenType.NORMAL] * a.vocab)
     g.add_token_merges(["< t"])  # the gguf writer drops an empty list and llama.cpp wants the key
@@ -224,7 +233,10 @@ def qwen4exp(a, gguf, np, w, ones) -> int:
     g.add_name("tiny random " + a.arch)
     g.add_context_length(a.ctx)
     g.add_embedding_length(n_embd)
-    g.add_block_count(a.layers)
+    n_blocks = a.layers + (1 if a.mtp else 0)
+    g.add_block_count(n_blocks)
+    if a.mtp:
+        g.add_nextn_predict_layers(1)
     g.add_feed_forward_length(a.ff)
     g.add_expert_feed_forward_length(a.ff)
     g.add_expert_shared_feed_forward_length(a.ff + 8)
@@ -250,7 +262,7 @@ def qwen4exp(a, gguf, np, w, ones) -> int:
     g.add_indexer_head_count(idx_heads)
     g.add_indexer_key_length(idx_dim)
     g.add_indexer_top_k(top_k)
-    g.add_attention_compress_ratios([ratio if (i + 1) % 4 == 0 and not a.no_qsa else 0 for i in range(a.layers)])
+    g.add_attention_compress_ratios([ratio if ((i + 1) % 4 == 0 or i == a.layers) and not a.no_qsa else 0 for i in range(n_blocks)])
     if not a.no_ple:
         g.add_ple_layers([a.ple_layer])
         g.add_ple_ngram_size(ple_ngram)
@@ -265,7 +277,7 @@ def qwen4exp(a, gguf, np, w, ones) -> int:
 
     tokens = [f"<t{i}>".encode() for i in range(a.vocab)]
     g.add_tokenizer_model("gpt2")
-    g.add_tokenizer_pre("default")
+    g.add_tokenizer_pre(a.pre)
     g.add_token_list(tokens)
     g.add_token_types([gguf.TokenType.NORMAL] * a.vocab)
     g.add_token_merges(["< t"])
@@ -279,14 +291,38 @@ def qwen4exp(a, gguf, np, w, ones) -> int:
 
     g.add_tensor("token_embd.weight", w(a.vocab, n_embd, scale=0.5))
     if not a.no_ple:
-        g.add_tensor("per_layer_token_embd.weight", w(ple_heads * ple_vocab, ple_dim, scale=0.5))
+        table = w(ple_heads * ple_vocab, ple_dim, scale=0.5)
+        if a.split_table:
+            first = "-00001-of-00002.gguf"
+            if not a.out.endswith(first):
+                raise SystemExit("--split-table: the name must end in " + first)
+            g2 = gguf.GGUFWriter(a.out[:-len(first)] + "-00002-of-00002.gguf", a.arch)
+            g2.add_uint16("split.no", 1)
+            g2.add_uint16("split.count", 2)
+            g2.add_int32("split.tensors.count", -1)  # (filled in below, in the first file only; llama.cpp reads it there)
+            g2.add_tensor("per_layer_token_embd.weight", table)
+            g2.write_header_to_file()
+            g2.write_kv_data_to_file()
+            g2.write_tensors_to_file()
+            g2.close()
+        else:
+            g.add_tensor("per_layer_token_embd.weight", table)
     g.add_tensor("output_hc_norm.weight", near_ones(hc, n_embd))
     g.add_tensor("output_hc_down.weight", w(lr, hc * n_embd, scale=0.2))
     g.add_tensor("output_hc_up.weight", w(hc * n_embd, lr, scale=0.2))
     if not a.tied:
         g.add_tensor("output.weight", w(a.vocab, n_embd, scale=0.3))
-    for i in range(a.layers):
+    for i in range(n_blocks):
         b = f"blk.{i}."
+        if i == a.layers:
+            # the drafting block: a layer with full attention that reads the model's residual streams and the
+            # embedding of the token just chosen through eh_proj, and has a head mixer of its own
+            g.add_tensor(b + "nextn.eh_proj.weight", w(n_embd, 2 * n_embd, scale=0.3))
+            g.add_tensor(b + "nextn.enorm.weight", near_ones(n_embd))
+            g.add_tensor(b + "nextn.hnorm.weight", near_ones(hc, n_embd))
+            g.add_tensor(b + "nextn.hc_head_norm.weight", near_ones(hc, n_embd))
+            g.add_tensor(b + "nextn.hc_head_down.weight", w(lr, hc * n_embd, scale=0.2))
+            g.add_tensor(b + "nextn.hc_head_up.weight", w(hc * n_embd, lr, scale=0.2))
         for part in ("attn", "ffn"):
             g.add_tensor(b + f"hc_{part}_norm.weight", near_ones(hc, n_embd))
             g.add_tensor(b + f"hc_{part}_up.weight", w(hc * n_embd, lr, scale=0.2))
@@ -296,7 +332,7 @@ def qwen4exp(a, gguf, np, w, ones) -> int:
             else:
                 g.add_tensor(b + f"hc_{part}_down.weight", down)
                 g.add_tensor(b + f"hc_{part}_inject.weight", inject)
-        if (i + 1) % 4 != 0:
+        if (i + 1) % 4 != 0 and i != a.layers:
             qkv, gate = w(2 * key_dim + value_dim, n_embd), w(value_dim, n_embd)
             beta, alpha = w(v_heads, n_embd, scale=0.3), w(v_heads, n_embd, scale=0.3)
             if a.merged:
@@ -330,13 +366,19 @@ def qwen4exp(a, gguf, np, w, ones) -> int:
                 g.add_tensor(b + name + ".weight", near_ones(hc, n_embd))
             g.add_tensor(b + "ple_conv1d.weight", w(hc * n_embd, ple_kern, scale=0.3))
         g.add_tensor(b + "ffn_gate_inp.weight", w(a.experts, n_embd, scale=0.3))
-        g.add_tensor(b + "ffn_gate_exps.weight", w(a.experts, a.ff, n_embd))
-        g.add_tensor(b + "ffn_up_exps.weight", w(a.experts, a.ff, n_embd))
-        g.add_tensor(b + "ffn_down_exps.weight", w(a.experts, n_embd, a.ff))
+        # (--mixed-experts: every other layer keeps its experts in 16 bits, as real files mix types by layer)
+        kind = np.float16 if a.mixed_experts and i % 2 == (a.layers - 1) % 2 else np.float32
+        g.add_tensor(b + "ffn_gate_exps.weight", w(a.experts, a.ff, n_embd).astype(kind))
+        g.add_tensor(b + "ffn_up_exps.weight", w(a.experts, a.ff, n_embd).astype(kind))
+        g.add_tensor(b + "ffn_down_exps.weight", w(a.experts, n_embd, a.ff).astype(kind))
         g.add_tensor(b + "ffn_gate_inp_shexp.weight", w(n_embd, scale=0.3))
         g.add_tensor(b + "ffn_gate_shexp.weight", w(a.ff + 8, n_embd))
         g.add_tensor(b + "ffn_up_shexp.weight", w(a.ff + 8, n_embd))
         g.add_tensor(b + "ffn_down_shexp.weight", w(n_embd, a.ff + 8))
+    if a.arch == "qwen4exp" and a.split_table and not a.no_ple:
+        g.add_uint16("split.no", 0)
+        g.add_uint16("split.count", 2)
+        g.add_int32("split.tensors.count", sum(len(t) for t in g.tensors) + 1)
     g.write_header_to_file()
     g.write_kv_data_to_file()
     g.write_tensors_to_file()

@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
@@ -221,6 +223,23 @@ namespace GPUEnsembleApp
             var parts = n.Split(' ');
             if (parts.Length > 1 && parts[parts.Length - 1].EndsWith("GB", StringComparison.Ordinal)) n = string.Join(" ", parts, 0, parts.Length - 1);
             return n;
+        }
+
+        /// <summary>
+        /// <see cref="ShortGpu"/>, with the card's number added ("RTX 2080 SUPER (GPU1)") when another card in
+        /// <paramref name="all"/> has the same short name, so that two cards of one model can be told apart.
+        /// The number is the one nvidia-smi and the planner give it ("GPU1 NVIDIA GeForce ..." / "Vulkan1 ...").
+        /// </summary>
+        public static string ShortGpu(string name, IEnumerable<string> all)
+        {
+            var shortName = ShortGpu(name);
+            if (all.Count(o => ShortGpu(o) == shortName) < 2) return shortName;
+            var space = name.IndexOf(' ');
+            var head = space > 0 ? name.Substring(0, space) : "";
+            foreach (var prefix in new[] { "GPU", "Vulkan" })
+                if (head.Length > prefix.Length && head.StartsWith(prefix, StringComparison.Ordinal) && head.Substring(prefix.Length).All(char.IsDigit))
+                    return $"{shortName} ({head})";
+            return shortName;
         }
     }
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
 import socket
 import sys
 import threading
@@ -325,9 +326,53 @@ def lent_ram_threads() -> int:
     return max(1, min(topology[1], logical) if topology else logical // 2)
 
 
-def lent_ram_command(exe: str, host: str, port: int, threads: int) -> list[str]:
-    """The RPC server whose only device is this PC's CPU: what it is sent stays in this PC's RAM."""
-    return [exe, "-H", host, "-p", str(port), "-d", "CPU", "-t", str(threads)]
+def lent_ram_command(exe: str, host: str, port: int, threads: int, cache: bool = False) -> list[str]:
+    """The RPC server whose only device is this PC's CPU: what it is sent stays in this PC's RAM.
+
+    With ``cache`` it also keeps a copy of those weights on this PC's disk, in the same folder as the
+    cards' server (``rpc_cache_dir``): the next load of the same model sends only their hashes, and
+    the server reads the weights from the disk. In the hand-made Fortissimo runs, sending the layers
+    for the RAM was most of the 17-21 minutes a load took (50-58 MB/s, 2026-12-04).
+    """
+    argv = [exe, "-H", host, "-p", str(port), "-d", "CPU", "-t", str(threads)]
+    if cache:
+        argv.append("-c")
+    return argv
+
+
+def cached_bytes(folder: str | None = None) -> int:
+    """Bytes of the weights the RPC servers keep in their cache folder (0: none, or it cannot be read)."""
+    total = 0
+    try:
+        with os.scandir(folder or rpc_cache_dir()) as entries:
+            for e in entries:
+                try:
+                    if e.is_file(follow_symlinks=False):
+                        total += e.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return total
+
+
+# Disk space a worker leaves free beside the copies of the lent RAM's weights: the cards' share, a
+# download in progress and Windows need room too.
+LENT_RAM_DISK_MARGIN = 10 * GIB
+
+
+def cache_disk_free(folder: str | None = None) -> int | None:
+    """Bytes free on the disk that holds the RPC servers' cache folder (None: it cannot be read)."""
+    folder = folder or rpc_cache_dir()
+    while folder and not os.path.isdir(folder):
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            break
+        folder = parent
+    try:
+        return shutil.disk_usage(folder).free
+    except OSError:
+        return None
 
 
 class Beside:
@@ -337,7 +382,7 @@ class Beside:
         self.log = log
         self.closed = False
         self.ended = False  # it ended by itself: nothing is lent through it any more
-        self.proc, guard = spawn(argv, server_env(False))
+        self.proc, guard = spawn(argv, server_env("-c" in argv[1:]))
         if not guard.active:
             log(f"note: if this program is killed, {os.path.basename(argv[0])} may keep running ({guard.how})")
         threading.Thread(target=self._watch, daemon=True).start()
@@ -446,7 +491,9 @@ def start(host: str, port: int, wanted: list[str] | None, cache: bool,
           serve: bool = False, launch: Callable[..., int] = serving.launch,
           trust_lan: homelan.HomeLan | None = None,
           read_cards: Callable[[], list[dict]] | None = None, lend_ram: bool = False,
-          beside: Callable[[list[str], Callable[[str], None]], object] = Beside) -> int:
+          beside: Callable[[list[str], Callable[[str], None]], object] = Beside,
+          disk_free: Callable[[], int | None] = cache_disk_free,
+          cached: Callable[[], int] | None = None) -> int:
     """Everything ``gpuensemble worker`` does; the callables are for tests.
 
     ``lan`` listens on every network behind the gate, answers main PCs that
@@ -472,7 +519,11 @@ def start(host: str, port: int, wanted: list[str] | None, cache: bool,
     server whose only device is the CPU listens on ``devices.lent_ram_port(port)``,
     behind a gate of its own that lets in the same PCs. A main PC started in that
     mode puts whole layers there that fit on no card, and this PC's CPU computes
-    them. ``beside`` starts that server (``Beside``).
+    them. ``beside`` starts that server (``Beside``). With ``cache`` too, that server keeps
+    what it is sent on this PC's disk, so that later loads of the same model send only hashes,
+    and this PC may download that share itself (``fetch``), like the cards' share; not when
+    ``disk_free`` and the weights already ``cached`` leave no room for all the RAM it lends
+    (``LENT_RAM_DISK_MARGIN``).
     """
     log = log or (lambda s: print(s, file=sys.stderr, flush=True))
     read_cards = read_cards or read_gpus
@@ -519,6 +570,10 @@ def start(host: str, port: int, wanted: list[str] | None, cache: bool,
             # (RAM the lent layers already fill is no longer free: a main PC that asks while another one's
             # model is loaded here is told what is left)
             lent = {"port": lent_ram_port(port), "ram_gib": round(free / GIB, 2), "threads": lend_threads}
+            if ram_cache:
+                lent["cache"] = True
+                if fetch:
+                    lent["fetch"] = True
         return rig_entries(cards, endpoint, gate=nets is not None, cache=cache, fetch=fetch, serve=serve,
                            pc_ram_bytes=free if serve else None, pc_threads=os.cpu_count(),
                            pc_models=downloaded_models() if serve else None, lend_ram=lent)
@@ -529,6 +584,23 @@ def start(host: str, port: int, wanted: list[str] | None, cache: bool,
     ram_servers: list = []  # the RPC server for this PC's RAM, once it runs
     if lend_ram and not lend_threads:
         log("note: --lend-ram: this PC's RAM could not be read; only its GPUs are lent")
+    ram_cache = False
+    if lend_threads and cache:
+        room = disk_free()
+        need = share + LENT_RAM_DISK_MARGIN
+        # What the cache holds already counts as room: the model a main PC loaded here before is in it, and
+        # loading it again writes nothing new (on the laptop, the 40 GiB of Flash-Next's share kept from the
+        # first load left 32 GiB free, and the next start would otherwise have sent it all again).
+        kept = (cached or cached_bytes)() if room is not None else 0
+        ram_cache = room is not None and room + kept >= need
+        if ram_cache:
+            log(f"the weights a main PC keeps in this PC's RAM are kept on its disk too ({rpc_cache_dir()}, "
+                f"up to {share / GIB:.0f} GiB a model): later loads of the same model send only their hashes")
+        else:
+            free_text = "cannot be read" if room is None else \
+                f"has {room / GIB:.0f} GiB free (and {kept / GIB:.0f} GiB in the cache)"
+            log(f"note: --lend-ram: the disk of {rpc_cache_dir()} {free_text}, less than the {need / GIB:.0f} GiB "
+                "a copy of the lent RAM's weights may take; they are not kept, and every load sends them again")
     entries = entries_of(devices)
     if lan:
         log(f"main PCs on the LAN find these GPUs with `{os.environ.get('GPUENSEMBLE_PROG') or 'gpuensemble'} "
@@ -645,10 +717,10 @@ def start(host: str, port: int, wanted: list[str] | None, cache: bool,
             ram_gate = None
             try:
                 if nets is None:
-                    ram_argv = lent_ram_command(exe, host, ram_port, lend_threads)
+                    ram_argv = lent_ram_command(exe, host, ram_port, lend_threads, ram_cache)
                 else:
                     ram_inner = free_port()
-                    ram_argv = lent_ram_command(exe, "127.0.0.1", ram_inner, lend_threads)
+                    ram_argv = lent_ram_command(exe, "127.0.0.1", ram_inner, lend_threads, ram_cache)
                     ram_gate = Gate((host, ram_port), ("127.0.0.1", ram_inner), nets, log,
                                     what="the RPC server for this PC's RAM").start()
                 log("starting: " + " ".join(ram_argv))

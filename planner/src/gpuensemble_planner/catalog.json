@@ -139,6 +139,8 @@
         "version": "0.1.5",
         "hf_repo": "ggml-org/Qwen4-35B-A3B-GGUF",
         "hf_quant": "Q4_K_M",
+        "mtp_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "_mtp_source": "ggml-org's files have no MTP block; unsloth's MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (2.0 GB, qwen4exp, nextn_predict_layers 1) drafts for them with --mtp auto. Not on by default: on the RTX 4090 alone through GPUEnsemble (llama.cpp b12375, Q4_K_M all on the card, 2026-12-08) it was slower, code 125 -> 115 tokens/s and prose 126 -> 70, although 81 % / 41 % of the drafts were right. With llama.cpp b13037 and ISTA IQ3_XXS it was faster (code 145 -> 224, prose 142 -> 156): measure again after a llama.cpp update, then add \"mtp\": \"auto\" here",
         "profile": {
           "name": "Qwen4-35B-A3B Q4_K_M",
           "architecture": "qwen4exp",

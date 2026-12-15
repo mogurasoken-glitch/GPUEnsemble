@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 
-from . import chatstore, gate, web
+from . import cadenza as cadenza_mod, chatstore, gate, preview, runaway, thinking, web
 
 CHAT_PATHS = ("/v1/chat/completions", "/chat/completions")
 PAGE_PATHS = ("/", "/index.html")  # the page here only when the server behind has none (``root``)
@@ -303,6 +303,12 @@ class Store:
                     pass
 
 
+class BackendError(RuntimeError):
+    def __init__(self, path: str, status: int, raw: bytes) -> None:
+        super().__init__(f"{path}: HTTP {status}: {raw[:300]!r}")
+        self.status, self.text = status, raw.decode("utf-8", "replace")
+
+
 class Backend:
     """llama-server's own endpoints, for counting tokens and writing the memo."""
 
@@ -311,6 +317,10 @@ class Backend:
         self._context: int | None = None
 
     def post(self, path: str, payload: dict, timeout: float = 1800) -> dict:
+        return thinking.send(f"{self.host}:{self.port}", payload, lambda body: self._post(path, body, timeout),
+                             lambda e: isinstance(e, BackendError) and thinking.refused(e.status, e.text))
+
+    def _post(self, path: str, payload: dict, timeout: float) -> dict:
         conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
         try:
             conn.request("POST", path, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -318,7 +328,7 @@ class Backend:
             r = conn.getresponse()
             raw = r.read()
             if r.status >= 400:
-                raise RuntimeError(f"{path}: HTTP {r.status}: {raw[:300]!r}")
+                raise BackendError(path, r.status, raw)
             return json.loads(raw)
         finally:
             conn.close()
@@ -350,14 +360,14 @@ class Backend:
     def tokens(self, text: str) -> int:
         return len(self.post("/tokenize", {"content": text}, timeout=300)["tokens"])
 
-    def write(self, system: str, user: str, max_tokens: int) -> str:
+    def write(self, system: str, user: str, max_tokens: int, temperature: float = 0.3) -> str:
         out = self.post("/v1/chat/completions", {
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "max_tokens": max_tokens,
-            "temperature": 0.3,
+            "temperature": temperature,
             "stream": False,
             # no long thinking before the memo: Qwen's switch, and gpt-oss's effort
-            "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "low"},
+            **thinking.OFF,
         })
         choice = out["choices"][0]
         text = strip_thinking(choice["message"].get("content") or "")
@@ -393,6 +403,19 @@ class Handoff:
             sys_msg = {"role": "system", "content": note}
         return [sys_msg] + recent
 
+    def write_clean(self, system: str, user: str, max_tokens: int) -> str:
+        """A memo (``Backend.write``) that did not run into repeating itself: one that did is written again
+        once, warmer, and what is left of a repetition then is cut (``runaway.collapse``). The memo goes into
+        every later request's system prompt, where a repetition would be copied into the answers."""
+        text = self.backend.write(system, user, max_tokens)
+        clean, cut = runaway.collapse(text)
+        if not cut:
+            return text
+        self.log(f"handoff: the memo repeated itself ({cut} run(s)); writing it again")
+        again = self.backend.write(system, user, max_tokens, temperature=0.8)
+        clean2, cut2 = runaway.collapse(again)
+        return again if not cut2 else (clean2 if len(clean2) > len(clean) else clean)
+
     def summarize(self, previous: str | None, messages: list[dict], sizes: Sizes, lang: str) -> str:
         """A rolling memo over ``messages``, in chunks that each fit the context."""
         rendered = render_for_summary(messages, sizes, lang)
@@ -418,7 +441,7 @@ class Handoff:
             if memo:
                 user += before + memo
             user += record.format(i=i + 1, n=len(chunks)) + body + end
-            text = self.backend.write(SUMMARY_SYSTEM[lang], user, sizes.summary_max_tokens)
+            text = self.write_clean(SUMMARY_SYSTEM[lang], user, sizes.summary_max_tokens)
             if not text:
                 raise RuntimeError("the model wrote an empty memo")
             memo = text
@@ -441,7 +464,7 @@ class Handoff:
             if out:
                 user += before + out
             user += record.format(i=i + 1, n=len(chunks)) + chunk + end
-            out = self.backend.write(DIGEST_SYSTEM[lang], user, sizes.summary_max_tokens)
+            out = self.write_clean(DIGEST_SYSTEM[lang], user, sizes.summary_max_tokens)
             if not out:
                 raise RuntimeError("the model wrote an empty summary of a long message")
         self.store.put(key, {"summary": out, "created": time.strftime("%Y-%m-%d %H:%M:%S")})
@@ -627,6 +650,14 @@ def note_chunk(text: str, model: str | None) -> bytes:
                 "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]})
 
 
+def stopped_end(found: tuple[str, int], lang: str, model: str | None) -> bytes:
+    """The end of a streamed answer stopped for repeating itself (``runaway``): the note, a last chunk that
+    says it stopped, and [DONE]."""
+    last = sse({"id": "gpuensemble-runaway", "object": "chat.completion.chunk", "created": int(time.time()),
+                "model": model or "gpuensemble", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+    return note_chunk(runaway.note(found, lang), model) + last + b"data: [DONE]\n\n"
+
+
 def done_note(info: dict | None) -> str | None:
     """The line shown in the chat after a new memo or a long message rewritten shorter, or None."""
     if not info or info.get("handoff") not in ("new", "digest"):
@@ -642,6 +673,35 @@ def working_note(payload: dict) -> str:
     return NOTE_WORKING[language_of(payload.get("messages") or [])]
 
 
+SETUP_FIELD = "gpuensemble_setup"  # the chat page's request: tell the model what it is and where it runs
+
+
+def setup_note(model: str, gpus: list[str], pcs: int) -> str:
+    """What the chat page's model is told about itself, in one system line. Viewers asked it which model it was
+    and whether it ran on GPUEnsemble, and it did not know (2026-12-01 on gpt-oss-120b, 2026-12-14 on
+    Qwen4-35B-A3B); the concerto conductor is told its team (``conductor.team_briefing``)."""
+    if not model:
+        return ""
+    where = ""
+    if gpus:
+        where = (f" Here it links {len(gpus)} GPU{'s' if len(gpus) > 1 else ''} ({', '.join(gpus)})"
+                 + (f" on {pcs} PCs" if pcs > 1 else "") + " to run you.")
+    return (f"You are {model}, a language model running locally on the user's own PC with GPUEnsemble, an "
+            f"open-source app that links the GPUs of one or more PCs to run one model together.{where} When asked "
+            "what you are or what you run on, say so; otherwise there is no need to mention it.")
+
+
+def with_setup(payload: dict, note: str) -> dict:
+    """The request without the page's switch, and with ``note`` as its system message when it has none (a
+    client that sends its own system message keeps it as it is)."""
+    out = {k: v for k, v in payload.items() if k != SETUP_FIELD}
+    messages = out.get("messages")
+    if note and payload.get(SETUP_FIELD) and isinstance(messages, list) and not any(
+            isinstance(m, dict) and m.get("role") == "system" for m in messages):
+        out["messages"] = [{"role": "system", "content": note}, *messages]
+    return out
+
+
 class Front(gate.ExclusiveHTTPServer):
     """The HTTP proxy in front of llama-server (see the module's notes)."""
 
@@ -649,8 +709,18 @@ class Front(gate.ExclusiveHTTPServer):
 
     def __init__(self, listen: tuple[str, int], backend: tuple[str, int], handoff: Handoff | None,
                  log: Callable[[str], None] = lambda s: None, notify: bool = True, page: str | None = None,
-                 root: bool = True, chats=None, home: str | None = None) -> None:
+                 root: bool = True, chats=None, home: str | None = None, cadenza=None,
+                 foreign: "runaway.ForeignTokens | None" = None, resume: bool = False, setup: str = "") -> None:
         self.backend = backend
+        self.setup = setup  # the model's note on itself for the chat page's requests (``setup_note``)
+        # an answer that ran away is cut and continued once: llama-server goes on writing an unfinished last
+        # assistant message (``runaway.continuation``); with ``resume_turn`` (gpue-server, which cannot) the
+        # model is asked in a short user turn to go on (``runaway.continuation_turn``)
+        self.resume = resume
+        self.resume_turn = False
+        # the model's Chinese/Korean tokens, kept out of Japanese answers (``runaway``); None: nothing is banned
+        self.foreign = foreign
+        self.cadenza = cadenza  # cadenza.Cadenza: the model may speak first (/gpuensemble/cadenza)
         self.home = home  # where the web search settings are kept (``web``)
         self.page = page  # GPUEnsemble's chat page, at /chat
         self.root = root  # ... and at / (the server behind has no page of its own: gpue-server)
@@ -667,6 +737,8 @@ class Front(gate.ExclusiveHTTPServer):
         return self
 
     def close(self) -> None:
+        if self.cadenza is not None:
+            self.cadenza.stop()
         if self._thread is not None:
             self.shutdown()
         self.server_close()
@@ -715,6 +787,24 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, {"status": "ok", "backend": f"{host}:{port}", "handoff": h is not None,
                              **({"trigger_tokens": h.sizes().trigger_tokens} if h else {})})
             return
+        if path == cadenza_mod.PREFIX or path.startswith(cadenza_mod.PREFIX + "/"):
+            if cadenza_mod.is_events(path) and self.command == "GET":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+
+                def write(data: bytes) -> None:
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                cadenza_mod.stream(front.cadenza, urllib.parse.urlsplit(self.path).query, write,
+                                   self.client_address[0])
+                self.close_connection = True
+                return
+            answer = cadenza_mod.handle(front.cadenza, self.command, path, self._body(), self.client_address[0])
+            if answer is not None:
+                self._json(*answer)
+                return
         if path == chatstore.PREFIX or path.startswith(chatstore.PREFIX + "/"):
             answer = chatstore.handle(front.chats, self.command, path, self._body(), self.client_address[0])
             if answer is not None:
@@ -738,9 +828,28 @@ class _Handler(BaseHTTPRequestHandler):
             return
         raw = self._body()
         chat = self.command == "POST" and path in CHAT_PATHS and bool(raw)
+        if chat and SETUP_FIELD.encode() in raw:
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and SETUP_FIELD in payload:
+                raw = json.dumps(with_setup(payload, front.setup), ensure_ascii=False).encode("utf-8")
         started = stream = False
         info = None
         model = None
+        if chat:
+            # an earlier answer that ran away, kept in the history, would be read (and summarized into a memo)
+            # as it is, and the model tends to repeat it once more: its runs are cut first (``runaway``)
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
+                messages, cut = runaway.collapse_history(payload["messages"])
+                if cut:
+                    front.log(f"runaway: cut {cut} repeated run(s) out of the answers in the history")
+                    raw = json.dumps(dict(payload, messages=messages), ensure_ascii=False).encode("utf-8")
         if chat and front.handoff is not None:
             try:
                 payload = json.loads(raw)
@@ -777,6 +886,26 @@ class _Handler(BaseHTTPRequestHandler):
                 if new is not payload:
                     raw = json.dumps(new, ensure_ascii=False).encode("utf-8")
 
+        # Answers that run away (``runaway``): a streamed answer is watched for one word repeated over and
+        # over, and a Japanese chat gets the model's Chinese/Korean tokens banned.
+        loop = None
+        lang = "en"
+        if chat:
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                stream = bool(payload.get("stream"))
+                model = payload.get("model")
+                lang = language_of(payload.get("messages") or [])
+                if stream:
+                    loop = runaway.StreamWatch()
+                if front.foreign is not None:
+                    new = front.foreign.apply(payload, text_of)
+                    if new is not payload:
+                        raw = json.dumps(new, ensure_ascii=False).encode("utf-8")
+
         if chat and web.FIELD.encode() in raw:
             try:
                 payload = json.loads(raw)
@@ -785,7 +914,7 @@ class _Handler(BaseHTTPRequestHandler):
             if isinstance(payload, dict) and web.FIELD in payload:
                 on = web.wanted(payload)
                 if on is not None and payload.get("stream"):
-                    self._web(payload, on, started, done_note(info) if front.notify else None)
+                    self._web(payload, on, started, done_note(info) if front.notify else None, loop, lang)
                     return
                 raw = json.dumps(web.without_field(payload), ensure_ascii=False).encode("utf-8")
 
@@ -838,13 +967,68 @@ class _Handler(BaseHTTPRequestHandler):
 
             if chat:
                 threading.Thread(target=watch, daemon=True).start()
+            reader = runaway.SSEReader() if loop is not None and resp.status < 400 else None
+            resumed = False
             try:
                 while True:
                     chunk = resp.read1(65536)
                     if not chunk:
                         break
-                    self.wfile.write(chunk)
+                    if reader is None:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                        continue
+                    whole, chunks = reader.feed(chunk)
+                    if whole:
+                        self.wfile.write(whole)
+                        self.wfile.flush()
+                    for c in chunks:
+                        loop.chunk(c)
+                    if not loop.found:
+                        continue
+                    # one word over and over: stop the model
+                    found = loop.found
+                    if up_sock:
+                        try:
+                            up_sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    conn.close()
+                    unit, times = found
+                    said = loop.text
+                    kept = runaway.before_run(said, unit) if loop.where == "content" else ""
+                    if front.resume and not resumed and kept.strip():
+                        # ... cut the repetition, and let the model read its answer so far and go on (once)
+                        resumed = True
+                        front.log(f"runaway: cut an answer repeating {unit!r} x{times}, continuing it")
+                        self.wfile.write(sse({"object": "chat.completion.chunk", "choices": [],
+                                              "x_runaway": {"cut": len(said) - len(kept),
+                                                            "note": runaway.resume_note(found, lang)}}))
+                        self.wfile.flush()
+                        body = (runaway.continuation_turn(json.loads(raw), kept, lang) if front.resume_turn
+                                else runaway.continuation(json.loads(raw), kept))
+                        conn = http.client.HTTPConnection(host, port, timeout=3600)
+                        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                        conn.request("POST", self.path, data, dict(headers, **{"Content-Length": str(len(data))}))
+                        up_sock = conn.sock
+                        resp = conn.getresponse()
+                        if resp.status < 400:
+                            reader = runaway.SSEReader()
+                            loop = runaway.StreamWatch(before=kept)
+                            continue
+                        front.log(f"runaway: the continuation was refused ({resp.status})")
+                    else:
+                        front.log(f"runaway: stopped an answer repeating {unit!r} x{times}")
+                    # ... or end the answer here, with a note
+                    self.wfile.write(stopped_end(found, lang, model))
                     self.wfile.flush()
+                    reader = None
+                    break
+                if reader is not None:
+                    rest = reader.rest()
+                    if rest:
+                        self.wfile.write(rest)
+                        self.wfile.flush()
             finally:
                 finished.set()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -860,7 +1044,8 @@ class _Handler(BaseHTTPRequestHandler):
             conn.close()
             self.close_connection = True
 
-    def _web(self, payload: dict, on: dict, started: bool, said: str | None = None) -> None:
+    def _web(self, payload: dict, on: dict, started: bool, said: str | None = None,
+             loop: "runaway.StreamWatch | None" = None, lang: str = "en") -> None:
         """A streamed answer with the web tools (``web.run_ensemble``): the model's chunks go on to the page,
         the user is asked in the same stream before anything goes out."""
         front = self.server
@@ -876,16 +1061,28 @@ class _Handler(BaseHTTPRequestHandler):
             with lock:
                 self.wfile.write(sse(chunk))
                 self.wfile.flush()
+            if loop is not None and loop.chunk(chunk):
+                raise runaway.Stopped(loop.found)
 
         def emit(obj: dict) -> None:
-            send({"object": "chat.completion.chunk", "choices": [], "x_web": obj})
+            with lock:
+                self.wfile.write(sse({"object": "chat.completion.chunk", "choices": [], "x_web": obj}))
+                self.wfile.flush()
 
         if said:
             self.wfile.write(note_chunk(said, payload.get("model")))
         turn = web.Turn(web.load_settings(front.home), emit, ask=on.get("ask") is not False,
                         lang=language_of(payload.get("messages") or []))
         try:
-            web.run_ensemble(payload, lambda body: stream_chunks(host, port, body), send, turn)
+            try:
+                web.run_ensemble(payload, lambda body: stream_chunks(host, port, body), send, turn)
+            except runaway.Stopped as e:
+                front.log(f"runaway: stopped an answer repeating {e.found[0]!r} x{e.found[1]}")
+                with lock:
+                    self.wfile.write(stopped_end(e.found, lang, payload.get("model")))
+                    self.wfile.flush()
+                self.close_connection = True
+                return
             with lock:
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
@@ -900,6 +1097,15 @@ class _Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_HEAD = handle_any
+
+    def do_POST(self) -> None:  # noqa: N802
+        """A chat request keeps Cadenza quiet while it is answered."""
+        aria = self.server.cadenza
+        if aria is None or urllib.parse.urlsplit(self.path).path not in CHAT_PATHS:
+            self.handle_any()
+            return
+        with aria.working():
+            self.handle_any()
 
 
 def stream_chunks(host: str, port: int, body: dict):
@@ -955,7 +1161,7 @@ def memo_folder(home: str) -> str:
 
 def start_front(listen: tuple[str, int], backend_port: int, context: int, home: str,
                 log: Callable[[str], None] = lambda s: None, page: str | None = None, carry: bool = True,
-                root: bool = True) -> Front:
+                root: bool = True, cadenza_on: bool = True, model: str = "", setup: str = "") -> Front:
     """The proxy on ``listen``, in front of the model's server on 127.0.0.1:``backend_port``.
 
     ``page`` is GPUEnsemble's chat page, answered at ``/chat`` and, with ``root`` (gpue-server, which has
@@ -964,5 +1170,15 @@ def start_front(listen: tuple[str, int], backend_port: int, context: int, home: 
     handoff = None
     if carry:
         handoff = Handoff(Backend("127.0.0.1", backend_port), Store(memo_folder(home)), context, log)
-    return Front(listen, ("127.0.0.1", backend_port), handoff, log, page=page, root=root,
-                 chats=chatstore.Store(chatstore.folder_of(home)), home=home).start()
+    chats = chatstore.Store(chatstore.folder_of(home))
+    aria = None
+    if cadenza_on and preview.CADENZA and page is not None:  # preview.py
+        # Cadenza: the model may speak first (off until the user turns it on in the chat page)
+        aria = cadenza_mod.Cadenza(home, cadenza_mod.llama_ask(backend_port), chats=chats,
+                                   page_url=f"http://127.0.0.1:{listen[1]}/chat", model=model, mode="ensemble",
+                                   log=log)
+    front = Front(listen, ("127.0.0.1", backend_port), handoff, log, page=page, root=root,
+                  chats=chats, home=home, cadenza=aria, setup=setup).start()
+    if aria is not None:
+        aria.start()
+    return front

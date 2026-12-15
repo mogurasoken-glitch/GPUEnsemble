@@ -35,7 +35,7 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import catalogs, web
+from . import cadenza as cadenza_mod, catalogs, debate, runaway, thinking, web
 from .devices import GIB, Device, Host
 from .imagegen import SIZES, VIDEO_SHAPES
 
@@ -323,8 +323,9 @@ class Seat:
         return self.device.is_remote
 
 
-# VRAM a projector needs beyond its file while it reads a picture (its compute buffer); a guess to be
-# measured, on the safe side.
+# VRAM a projector needs beyond its file while it reads a picture (its compute buffers), on the safe side.
+# Measured once, on an RTX 3050 Laptop with Qwen3.5-4B's reader (mmproj-F16, 641 MiB; 2026-12-14): 871 MiB
+# once loaded and 945 MiB while it read a 1280x960 picture, so about 300 MiB beyond the file.
 PROJECTOR_WORK_BYTES = 512 * 1024**2
 
 
@@ -581,20 +582,24 @@ def team_briefing(team: Team) -> str:
     return "\n".join(lines)
 
 
+def _open(port: int, body: dict, timeout: float):
+    """The open answer to a chat request to a member's llama-server (see thinking.send for the one retry)."""
+    def call(body: dict):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                                     data=json.dumps(body).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        return urllib.request.urlopen(req, timeout=timeout)
+    return thinking.send(f"127.0.0.1:{port}", body, call, thinking.urllib_refusal)
+
+
 def post_json(port: int, body: dict, timeout: float = AGENT_TIMEOUT) -> dict:
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
-                                 data=json.dumps(body).encode("utf-8"),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _open(port, body, timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
 def stream_json(port: int, body: dict, timeout: float = AGENT_TIMEOUT):
     """The chunks of a streamed chat request to a member's llama-server, as they come."""
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
-                                 data=json.dumps(body).encode("utf-8"),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _open(port, body, timeout) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
@@ -1147,13 +1152,24 @@ class Orchestra:
             if on_text is not None and self.post_stream is not None:
                 parts: list[str] = []
                 finish = None
-                for chunk in self.post_stream(agent.port, dict(body, stream=True)):
+                loop = runaway.StreamWatch()
+                stream = self.post_stream(agent.port, dict(body, stream=True))
+                for chunk in stream:
                     for c in chunk.get("choices") or []:
                         piece = (c.get("delta") or {}).get("content")
                         if piece:
                             parts.append(piece)
                             on_text(piece)
                         finish = c.get("finish_reason") or finish
+                    if loop.chunk(chunk):
+                        # one word over and over (``runaway``): stop the member and say so
+                        close = getattr(stream, "close", None)
+                        if close is not None:
+                            close()
+                        lang = "ja" if re.search(r"[\u3040-\u30ff]", task) else "en"
+                        on_text(runaway.note(loop.found, lang))
+                        finish = "stop"
+                        break
                 choice = {"message": {"content": "".join(parts)}, "finish_reason": finish}
             else:
                 reply = self.post(agent.port, dict(body, stream=False))
@@ -1273,6 +1289,8 @@ class Orchestra:
         note = NoteFilter(on_text)
         own = OwnMediaFilter(note.feed)
         stream = self.post_stream(self.team.conductor.port, dict(body, stream=True))
+        loop = runaway.StreamWatch()
+        stopped = None
         for chunk in stream:
             usage = chunk.get("usage") or usage
             for choice in chunk.get("choices") or []:
@@ -1286,14 +1304,18 @@ class Orchestra:
                     f = tc.get("function") or {}
                     c["function"]["name"] += f.get("name") or ""
                     c["function"]["arguments"] += f.get("arguments") or ""
-            if own.dropped >= 2:
-                # copying picture lines again and again: it will not stop by itself (the E5, 2026-12-04)
+            if own.dropped >= 2 or loop.chunk(chunk):
+                # copying picture lines again and again: it will not stop by itself (the E5, 2026-12-04);
+                # or one word over and over (``runaway``)
+                stopped = loop.found
                 close = getattr(stream, "close", None)
                 if close is not None:
                     close()
                 break
         own.flush()
         note.flush()
+        if stopped is not None and on_text is not None:
+            on_text(runaway.note(stopped, "ja" if language_of(body.get("messages") or []) == "Japanese" else "en"))
         content = ["".join(content).replace(MEDIA_NOTE, "")]
         msg = {"role": "assistant", "content": "".join(content)}
         if calls:
@@ -1540,11 +1562,17 @@ def _event(base: dict, delta: dict, finish: str | None = None) -> bytes:
 
 def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[], bool] = lambda: True,
                  log: Callable[[str], None] = lambda s: None, handoff=None, chats=None,
-                 home: str | None = None) -> ThreadingHTTPServer:
+                 home: str | None = None, cadenza=None) -> ThreadingHTTPServer:
     """``handoff`` (a ``handoff.Handoff`` on the conductor's llama-server) carries long chats on: the older
     part of a chat that nears the end of the conductor's context is summarized into a memo first.
-    ``chats`` (a ``chatstore.Store``) keeps the chat page's conversations, under ``/gpuensemble/chats``."""
+    ``chats`` (a ``chatstore.Store``) keeps the chat page's conversations, under ``/gpuensemble/chats``.
+    ``cadenza`` (a ``cadenza.Cadenza``) lets the conductor speak first, under ``/gpuensemble/cadenza``."""
+    from contextlib import nullcontext
+
     from . import chatstore
+
+    def working():
+        return cadenza.working() if cadenza is not None else nullcontext()
 
     team = orchestra.team
 
@@ -1583,8 +1611,31 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
             self._send(*web.handle(self.command, path, body, self.client_address[0], home))
             return True
 
+        def _cadenza(self) -> bool:
+            """A request for Cadenza (Aria speaking first), answered here: True."""
+            path, _, query = self.path.partition("?")
+            if path != cadenza_mod.PREFIX and not path.startswith(cadenza_mod.PREFIX + "/"):
+                return False
+            if cadenza_mod.is_events(path) and self.command == "GET":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+
+                def write(data: bytes) -> None:
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                cadenza_mod.stream(cadenza, query, write, self.client_address[0])
+                return True
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else None
+            self._send(*cadenza_mod.handle(cadenza, self.command, path, body, self.client_address[0]))
+            return True
+
         def do_PUT(self):  # noqa: N802
-            if not self._chats() and not self._web():
+            if not self._chats() and not self._web() and not self._cadenza():
                 self._proxy("PUT")
 
         do_PATCH = do_PUT
@@ -1594,7 +1645,7 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
                 self._proxy("DELETE")
 
         def do_GET(self):  # noqa: N802
-            if self._chats() or self._web():
+            if self._chats() or self._web() or self._cadenza():
                 return
             if self.path == "/health":
                 ok = ready()
@@ -1628,7 +1679,7 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
                 b = orchestra.board
                 with b.lock:
                     self._send(200, {
-                        "members": [{"name": m.name, "role": m.label, "role_key": m.role or "", "model": m.model, "gpu": m.gpu,
+                        "members": [{"name": m.name, "role": m.label, "role_key": m.role or "", "model": debate.model_name(m.model), "gpu": m.gpu,
                                      "port": m.port, "conductor": m.conductor, "image": m.is_image, "video": m.is_video, "see": m.see}
                                     for m in team.members],
                         "active": [{"agent": t.agent, "task": t.task[:200], "progress": t.progress,
@@ -1665,7 +1716,7 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
             self.wfile.write(body)
 
         def do_POST(self):  # noqa: N802
-            if self._web():
+            if self._web() or self._cadenza():
                 return
             if self.path not in ("/v1/chat/completions", "/chat/completions"):
                 self._proxy("POST")
@@ -1683,12 +1734,17 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
                 self._pass_through(request)
                 return
             if request.get("stream"):
-                self._stream(request)
+                with working():
+                    self._stream(request)
                 return
             if handoff is not None:
                 request, _ = handoff.prepare_waiting(request, lambda: None, lambda: None)
             try:
-                completion = orchestra.answer(request)
+                with working():
+                    if debate.wanted(request):
+                        completion = debate.run(orchestra, request)
+                    else:
+                        completion = orchestra.answer(request)
             except (OSError, ValueError, urllib.error.URLError) as e:
                 log(f"conductor: error: {e}")
                 self._send(502, {"error": {"message": f"the conductor failed: {e}"}})
@@ -1730,7 +1786,7 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
                     request, info = handoff.prepare_waiting(request, lambda: on_text(note), keepalive)
                     on_text(done_note(info) or "")
                 turn = None
-                on = web.wanted(request)
+                on = None if debate.wanted(request) else web.wanted(request)
                 if on is not None:
                     lock = threading.Lock()
 
@@ -1744,7 +1800,10 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
                     turn = web.Turn(web.load_settings(home), emit, ask=on.get("ask") is not False,
                                     lang=lang_of(request.get("messages") or []))
                 try:
-                    completion = orchestra.answer(request, on_text=on_text, web_turn=turn)
+                    if debate.wanted(request):
+                        completion = debate.run(orchestra, request, on_text=on_text)
+                    else:
+                        completion = orchestra.answer(request, on_text=on_text, web_turn=turn)
                     self._said(completion)
                     end["x_conductor"] = completion["x_conductor"]  # who was asked, on the last chunk
                 except (ValueError, urllib.error.URLError) as e:

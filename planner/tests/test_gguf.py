@@ -176,7 +176,7 @@ class ReadGGUFTest(unittest.TestCase):
             "qwen35.ssm.conv_kernel": 4,
         }
         tensors = [("token_embd.weight", 1024)] + [(f"blk.{i}.attn_q.weight", 640) for i in range(4)]
-        tensors += [("blk.4.nextn.eh_proj.weight", 640), ("blk.4.attn_q.weight", 320),
+        tensors += [("blk.4.nextn.eh_proj.weight", 640), ("blk.4.attn_q.weight", 320), ("blk.4.ffn_up_exps.weight", 256),
                     ("output_norm.weight", 64), ("output.weight", 1024)]
         p = self.path("hybrid.gguf")
         write_gguf(p, meta, tensors)
@@ -186,6 +186,9 @@ class ReadGGUFTest(unittest.TestCase):
         # ...but loads nothing of it,
         self.assertEqual([layer.dense_bytes for layer in prof.layers], [640] * 4 + [0])
         self.assertEqual(prof.head_bytes, 64 + 1024)
+        # (the own engine can generate with that block: how many blocks and their bytes are kept)
+        # (and how much of that is its experts, which the engine can keep in RAM)
+        self.assertEqual((prof.draft_layers, prof.draft_bytes, prof.draft_expert_bytes), (1, 640 + 320 + 256, 256))
         # and only the one layer that looks back at every token has a KV cache: 2 heads x (16 + 16) x 2 bytes.
         self.assertEqual([layer.kv_bytes_per_token for layer in prof.layers], [0, 0, 0, 128, 0])
         # The other layers keep, for each sequence, a state (4 x 24) and three inputs of their

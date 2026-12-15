@@ -153,6 +153,15 @@ MOE_CHUNK_GEN_COST = 0.13
 # (engine/prototype/RESULTS-server-stock.md).
 CHUNK_BYTES_PER_TOKEN = 0.4 * 2**20
 CHUNK_BYTES_PER_TOKEN_WITH_HEAD = 0.45 * 2**20
+# A MoE model's chunk copies each expert tensor kept in RAM to the card in turn, so the buffer is at
+# least the largest of them plus a part for each token. gpt-oss-120b (538 MiB a tensor) on the E5 rig:
+# 730 MiB at 1024 tokens, 865 at 2048, 1182 at 4096, that is the tensor plus 0.16 MiB a token (0.2
+# here, for every token of the chunk). The rate above covers that only from about 3600 tokens on,
+# so plans with chunks of 4096 are as they were: with chunks of 1024 the plan set 205 MiB
+# aside, filled the card with the display to its cap (other programs held RAM that morning, so more
+# experts went to the cards) and llama.cpp could not allocate its buffers there (2026-12-15, the same
+# with b12375 and b13263: "failed to allocate compute pp buffers" / cublasCreate failed).
+CHUNK_BYTES_PER_TOKEN_WITH_EXPERTS = 0.2 * 2**20
 # Logits per token when the vocabulary size is not known.
 DEFAULT_LOGITS_BYTES = 0.8 * 2**20
 
@@ -164,12 +173,14 @@ DEFAULT_LOGITS_BYTES = 0.8 * 2**20
 # 18 GiB of RAM for them; benchmarks/fortissimo-one-pc.md) read DISK_REUSE of the uniform amount.
 DISK_REUSE = 0.15
 # That holds while the RAM keeps the experts used most. With less RAM for them than DISK_HOT_SHARE of
-# the experts, those fall out too and nearly every expert a token uses is read again: the same model
-# as UD-Q8_K_XL (269 GiB of experts, 16 GiB of RAM for them: 6%) read 3.4 GiB a token, 0.8 of what
-# the token used, and gave 0.4 tokens/s. The share read goes from DISK_REUSE of the uniform amount at
-# DISK_HOT_SHARE up along a line that reaches DISK_COLD at no RAM (never above the uniform amount).
-DISK_HOT_SHARE = 0.18
-DISK_COLD = 1.2
+# the experts, those fall out too, and with very little nearly every expert a token uses is read
+# again. The same model in larger files on the same PC: UD-IQ2_XXS (136 GiB of experts off the card,
+# 18.8 GiB of RAM for them: 14%) read 0.3 to 0.5 GiB a token, about 0.2 of what the token used, and
+# gave 2.3 to 2.8 tokens/s; UD-Q8_K_XL (265 GiB, 16 GiB: 6%) read 3.4 GiB, 0.8 of it, and gave 0.4.
+# The share read goes from DISK_REUSE of the uniform amount up along the line through those two
+# (DISK_COLD at no RAM; never above the uniform amount).
+DISK_HOT_SHARE = 0.165
+DISK_COLD = 1.26
 # Between a plan that reads experts from this PC's drive and one that keeps layers in other PCs' RAM,
 # the drive is taken unless the other PCs' RAM is faster by more than this, by the estimate. The model
 # then starts in under a minute instead of after sending the other PCs their layers (17 minutes for
@@ -291,9 +302,11 @@ class _Prefix:
         self.compute = context * (widest + MASK_BYTES_PER_TOKEN)
         # What a chunk longer than 512 tokens adds to it: on every GPU, and on the one with the head.
         extra = max(0, ubatch - UBATCH)
-        self.chunk = int(extra * CHUNK_BYTES_PER_TOKEN)
+        # ... and at least the largest expert tensor a chunk copies to the card (see the constant)
+        copied = int(model.largest_expert_tensor + ubatch * CHUNK_BYTES_PER_TOKEN_WITH_EXPERTS) if extra and model.is_moe else 0
+        self.chunk = max(int(extra * CHUNK_BYTES_PER_TOKEN), copied)
         logits = (model.logits_bytes or DEFAULT_LOGITS_BYTES) if all_logits else 0
-        self.chunk_with_head = int(extra * (CHUNK_BYTES_PER_TOKEN_WITH_HEAD + logits))
+        self.chunk_with_head = max(int(extra * (CHUNK_BYTES_PER_TOKEN_WITH_HEAD + logits)), copied + int(extra * logits))
         for w in {layer.kv_window for layer in model.layers if layer.kv_window > 0}:
             self.windows[w] = [0.0]
         for layer in model.layers:
@@ -737,9 +750,17 @@ def lent_ram_note(plan: Plan, devices: list[Device]) -> str:
                   if not d.rpc_cache and not is_loopback(d.rpc or ""))
     whose = f"the RAM of {len(in_ram)} other PCs and computed by their CPUs" if len(in_ram) > 1 else \
         "the RAM of another PC and computed by its CPU"
-    return (f"Fortissimo mode: {sum(s.weight_bytes for s, _ in in_ram) / GIB:.1f} GiB of the model are kept in "
-            f"{whose}; every start sends the other PCs their layers first, about {_load_time(seconds)} over "
-            "1 Gb/s Ethernet (longer between sites), and generating is slow: every token waits for each of them")
+    kept = f"Fortissimo mode: {sum(s.weight_bytes for s, _ in in_ram) / GIB:.1f} GiB of the model are kept in {whose}"
+    slow = "generating is slow: every token waits for each of them"
+    if not seconds:
+        # Their workers keep what they are sent (worker --cache --lend-ram): only the first load sends it.
+        first = sum(s.weight_bytes / (d.network_bandwidth or DEFAULT_NETWORK_BANDWIDTH) for s, d in used
+                    if not is_loopback(d.rpc or ""))
+        return (f"{kept}; the first start sends the other PCs their layers, about {_load_time(first)} over "
+                "1 Gb/s Ethernet (longer between sites), and they keep them on their disks, so later starts "
+                f"send only hashes; {slow}")
+    return (f"{kept}; every start sends the other PCs their layers first, about {_load_time(seconds)} over "
+            f"1 Gb/s Ethernet (longer between sites), and {slow}")
 
 
 def fortissimo_note(plan: Plan, devices: list[Device], without_disk: "Plan | None" = None) -> str:
@@ -1178,11 +1199,14 @@ def _make_plan(
             # Prompt batches stream the CPU's weights over the first GPU's link,
             # so among plans about as fast, take the one with the fastest link first
             # (phase 1a: Qwen3-32B pp 199 -> 278 tokens/s, tg 7.62 -> 7.54).
+            # (among plans of the same kind: a plan that reads experts from the drive is compared with the
+            # other drive plans. With `plans` alone the list was empty when only drive plans held the model,
+            # and `state --fortissimo` and `up --mode fortissimo` ended with an error, 2026-12-09.)
             close = [
-                p for p in plans
+                p for p in (drives if best.disk_bytes else plans)
                 if (p.cpu_layers > 0 or p.expert_ram_bytes) and p.seconds_per_token <= best.seconds_per_token * (1 + PROMPT_TIE)
             ]
-            fastest_link = max(close, key=lambda p: (_first_link(p, devices), -p.seconds_per_token))
+            fastest_link = max(close, key=lambda p: (_first_link(p, devices), -p.seconds_per_token), default=best)
             if _first_link(fastest_link, devices) > _first_link(best, devices):
                 fastest_link.notes.append(
                     "the GPU with the fastest PCIe link goes first: prompt batches copy the CPU's "

@@ -68,8 +68,10 @@ class UpCase(unittest.TestCase):
             self.addCleanup(p.stop)
         self.pulled: list[str] = []
 
-    def fake_front(self, listen, backend_port, context, home, log=None, page=None, carry=True, root=True):
+    def fake_front(self, listen, backend_port, context, home, log=None, page=None, carry=True, root=True, model="",
+                   setup=""):
         front = FakeFront(listen, backend_port, context, home, page, carry, root)
+        front.setup = setup
         self.fronts.append(front)
         return front
 
@@ -319,6 +321,10 @@ class UpTest(UpCase):
         self.assertEqual(self.pulled, [])
         cli.setup.assert_not_called()
         self.assertEqual(cli.run.call_args.args[3][-2], "Qwen3-32B-Q4_K_M")
+        # the chat page's model is told its name and the cards it runs on
+        self.assertIn("You are Qwen3-32B-Q4_K_M", self.fronts[-1].setup)
+        self.assertIn("GPUEnsemble", self.fronts[-1].setup)
+        self.assertIn(" GPU", self.fronts[-1].setup)
 
     def test_unknown_model(self) -> None:
         code, err = self.up("--model", "no-such-model")
@@ -649,7 +655,7 @@ class CatalogIdTest(unittest.TestCase):
     def test_neither_a_file_nor_in_the_catalog(self) -> None:
         code, _, err = self.cli("plan", "no-such-model", "--rig", RIG)
         self.assertEqual(code, 1)
-        self.assertIn("there is no file no-such-model, and no-such-model is not in the catalog; choose one of:", err)
+        self.assertIn("there is no file no-such-model, and no-such-model is not in the catalog; `", err)
         # A file name that does not exist is still reported as a missing file.
         code, _, err = self.cli("plan", "missing.gguf", "--rig", RIG)
         self.assertEqual(code, 1)

@@ -141,6 +141,27 @@ def rpc_device_names(plan: Plan, devices: list[Device]) -> tuple[list[str], dict
     return servers, names
 
 
+# The fewest tokens a picture is given by a Qwen picture reader. llama-server says so itself when it loads
+# one ("Qwen-VL models require at minimum 1024 image tokens ... try adding --image-min-tokens 1024"): a small
+# picture otherwise gets a few hundred tokens and its digits are misread. Measured with Qwen3.5-4B on a laptop
+# (2026-12-14): "4721" in a 640x480 picture was read right in 6 of 6 answers with it and in 3 of 5 without;
+# the picture goes from 438 to 1174 tokens, 2 s more to read on the card (12 s more with the reader on the
+# CPU). A picture of 1280x960 has 1338 tokens either way.
+QWEN_IMAGE_MIN_TOKENS = 1024
+
+
+def reader_args(mmproj: str, model: str, given: list[str] | tuple = ()) -> list[str]:
+    """llama-server's arguments for a model started with its picture reader (the projector, ``--mmproj``).
+
+    ``model`` is whatever names the model (its catalog id, file, architecture): a Qwen model's reader is told
+    its fewest tokens per picture (``QWEN_IMAGE_MIN_TOKENS``) unless the user's own arguments (``given``) do.
+    """
+    args = ["--mmproj", mmproj]
+    if "qwen" in model.lower() and "--image-min-tokens" not in given:
+        args += ["--image-min-tokens", str(QWEN_IMAGE_MIN_TOKENS)]
+    return args
+
+
 def llama_command(
     plan: Plan,
     model: ModelProfile,
@@ -224,10 +245,23 @@ def llama_command(
             working_set = ram_bytes - WORKING_SET_MARGIN
         # (a long prompt uses nearly every expert, so the usual warm-up would read most of them from the drive)
         warmup_sizes = WARMUP_PROMPTS_SHORT
+    elif tool == "server" and model.lookup_on_disk(ram_bytes) and model.total_weight_bytes > ram_bytes \
+            and lazy_lookup(model):
+        # A model with a per-layer lookup table that llama.cpp reads lazily (Qwen3.8-Flash-Next: 27 GiB of
+        # rows of which a token reads 16): the table stays mapped and only the rows tokens ask for come in,
+        # also with -lm none (llama.cpp's --lazy-mode auto maps tensors flagged for it above 4 GiB). The
+        # rest is read into RAM: mapped on Windows, every page read while loading (the cards' and other
+        # PCs' layers too) stays in llama-server's working set. With 15 layers on the CPU and 25 in the
+        # laptop's RAM, the E5's free RAM fell from 52 to 0.3 GiB while Flash-Next Q4_K_XL loaded, the
+        # CPU's layers were paged in from the drive and it generated 0.45 tok/s for an estimate of 3.9;
+        # read into RAM with a similar split (ff2, 2026-12-04) 38 GiB stayed free and it made 5.2 tok/s.
+        args += ["-lm", "none", "--no-host"]
+        notes.append(f"the model is read into RAM instead of memory-mapped, except its {model.lookup_bytes / GIB:.1f} GiB "
+                     "of lookup tables, which stay on the disk and are read a few rows at a time")
     elif tool == "server" and model.lookup_on_disk(ram_bytes) and model.total_weight_bytes > ram_bytes:
-        # A model with lookup tables (Qwen3.8-Flash-Next: 27 GiB of n-gram rows of which a token reads 16),
-        # whose plan keeps the rest within the RAM for weights. Mapped, the rows no token has asked for stay on the disk; read into
-        # RAM, the tables alone would take more than half of a 64 GiB PC.
+        # A model with lookup tables that llama.cpp does not read lazily, whose plan keeps the rest within
+        # the RAM for weights. Mapped, the rows no token has asked for stay on the disk; read into RAM, the
+        # tables alone would take more than half of a 64 GiB PC.
         notes.append(f"the model file is memory-mapped: its {model.lookup_bytes / 1024**3:.1f} GiB of lookup tables "
                      "stay on the disk and are read a few rows at a time")
     elif tool == "server" and ram_bytes and model.total_weight_bytes > ram_bytes:
@@ -250,6 +284,18 @@ def llama_command(
         env["GGML_OP_OFFLOAD_MIN_BATCH"] = str(offload_min_batch(plan))
     return LlamaCommand(args=args, env=env, cpu_expert_layers=cpu_experts, notes=notes,
                         rpc_servers=servers, working_set_bytes=working_set, warmup_sizes=warmup_sizes)
+
+
+# Architectures whose per-layer lookup table llama.cpp flags for lazy reading (TENSOR_READ_LAZY in
+# src/models of b12375): with --lazy-mode auto, its default, such a table above LAZY_MIN_BYTES stays
+# mapped whatever the load mode, and only the rows tokens look up are read.
+LAZY_LOOKUP_ARCHITECTURES = ("qwen4exp", "deepseek41", "gemma4")
+LAZY_MIN_BYTES = 4 * GIB
+
+
+def lazy_lookup(model: ModelProfile) -> bool:
+    """Whether llama.cpp leaves the model's lookup tables on the disk also when it reads the rest into RAM."""
+    return model.architecture in LAZY_LOOKUP_ARCHITECTURES and model.lookup_bytes > LAZY_MIN_BYTES
 
 
 def _server_address(args: list[str]) -> tuple[str, int]:

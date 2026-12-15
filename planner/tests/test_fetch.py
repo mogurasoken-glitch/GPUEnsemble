@@ -496,6 +496,22 @@ class MainPcTest(unittest.TestCase):
         cli.fetch_on_workers(self.plan, path or self.path, self.entry, self.base, [self.local, self.far],
                              list(cpu_experts), mode, self.logs.append, ask=ask or self.ask, every=every)
 
+    def test_the_ram_a_far_worker_lends_is_asked_for_at_its_cards_server(self) -> None:
+        # Fortissimo mode: layers 2-3 kept in that PC's RAM, whose server listens on port + 3; the
+        # worker answers beside its cards' server, and the layers go there whole
+        ram = Device("RAM on 100.64.0.2", int(40 * GIB), 20 * GIB, reserve_bytes=0, llama_device="CPU",
+                     rpc="100.64.0.2:50055", ram=True, rpc_cache=True, rpc_fetch=True,
+                     rpc_fetch_at="100.64.0.2:50052", rpc_rtt=0.007)
+        self.plan.stages[1].device = ram.name
+        cli.fetch_on_workers(self.plan, self.path, self.entry, self.base, [self.local, ram], [2], "auto",
+                             self.logs.append, ask=self.ask, every=0.0)
+        [(address, port, pieces)] = self.asked
+        self.assertEqual((address, port), ("100.64.0.2", 50053))
+        g = read_model(self.path)
+        names = {t.name for t in g.tensors for p in pieces if (t.start, t.size) == (p.offset, p.size)}
+        self.assertIn("blk.2.ffn_gate_exps.weight", names)
+        self.assertIn("output.weight", names)
+
     def test_a_far_worker_is_asked_for_its_stage(self) -> None:
         self.run_it(cpu_experts=[2])
         [(address, port, pieces)] = self.asked

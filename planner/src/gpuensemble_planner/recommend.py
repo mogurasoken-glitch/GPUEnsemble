@@ -91,6 +91,19 @@ def pick(candidates: list[Candidate], min_speed: float = MIN_SPEED) -> Candidate
     return max(fitting, key=lambda c: c.speed, default=None)
 
 
+def pick_downloaded_first(candidates: list[Candidate], min_speed: float, have) -> Candidate | None:
+    """What Fortissimo mode starts by itself: the best-ranked model already on this PC that is fast
+    enough (``have(entry)`` says which are), else as ``pick``.
+
+    These models are tens to hundreds of GiB, and the app starts the mode with --yes: a better-ranked
+    model would be downloaded without a question while a model that runs sits on the drive (seen on
+    2026-12-09: 59 GiB picked with 750 GiB of models on the PC). The user names another one with --model."""
+    best = pick([c for c in candidates if have(c.entry)], min_speed)
+    if best is not None and best.speed >= min_speed:
+        return best
+    return pick(candidates, min_speed)
+
+
 def _placement(c: Candidate) -> str:
     if c.plan is None:
         return "does not fit"
@@ -120,10 +133,14 @@ def _placement(c: Candidate) -> str:
 
 
 def format_table(candidates: list[Candidate], best: Candidate | None, context: int, min_speed: float) -> str:
+    # (a column as wide as the longest name: "Qwen3.8-27B Uncensored Q4_K_M (JonathanColetti) [uncensored]" pushed
+    # its row's other columns out of line)
+    names = {id(c): c.entry["name"] + "".join(f" [{t}]" for t in tags_of(c.entry)) for c in candidates}
+    wide = max([32] + [len(n) for n in names.values()])
     lines = [
         f"context {context} tokens; speeds are estimated tokens/s with an empty / half-full / full context",
         "",
-        f"   {'model':<32} {'size GiB':>8}  {'speed':>16}  placement",
+        f"   {'model':<{wide}} {'size GiB':>8}  {'speed':>16}  placement",
     ]
     for c in candidates:
         mark = "*" if c is best else " "
@@ -133,8 +150,7 @@ def format_table(candidates: list[Candidate], best: Candidate | None, context: i
             speed = f"{empty:4.1f} /{half:5.1f} /{full:5.1f}"
         else:
             speed = "-"
-        name = c.entry["name"] + "".join(f" [{t}]" for t in tags_of(c.entry))
-        lines.append(f" {mark} {name:<32} {size:8.1f}  {speed:>16}  {_placement(c)}")
+        lines.append(f" {mark} {names[id(c)]:<{wide}} {size:8.1f}  {speed:>16}  {_placement(c)}")
     lines.append("")
     if best is None:
         lines.append("nothing in the catalog fits on this PC")

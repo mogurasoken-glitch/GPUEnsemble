@@ -61,6 +61,24 @@ class ModelProfile:
     max_context: int = 0
     # The file's tokenizer.ggml.pre: how llama.cpp splits text before it looks up tokens ("" if none).
     tokenizer_pre: str = ""
+    # The blocks at the end that only guess tokens further ahead (MTP): how many of ``layers`` they are
+    # (llama.cpp counts them, and they are empty there) and the bytes of their tensors, experts included.
+    draft_layers: int = 0
+    draft_bytes: int = 0
+    # ... and of those bytes, the blocks' routed expert weights (the own engine can keep them in RAM)
+    draft_expert_bytes: int = 0
+    # The largest single tensor of routed expert weights (one layer's ffn_up_exps, say; 0: not known).
+    # A prompt chunk long enough to be computed on a card copies each such tensor kept in RAM to the
+    # card in turn, so the card's compute buffer has room for the largest (``plan._Prefix``).
+    expert_tensor_bytes: int = 0
+
+    @property
+    def largest_expert_tensor(self) -> int:
+        """``expert_tensor_bytes``, or a third of the largest layer's experts when the file was not read
+        (the usual layer has three tensors of the same size: gate, up and down)."""
+        if self.expert_tensor_bytes:
+            return self.expert_tensor_bytes
+        return max((layer.expert_bytes for layer in self.layers), default=0) // 3
 
     def expert_rate_factor(self, rates: dict[str, float]) -> float:
         """How fast the CPU runs this model's experts per byte, as a share of its rate for the usual
@@ -248,6 +266,8 @@ def profile_from_gguf(g: GGUFFile, kv_bytes_per_element: int = 2) -> ModelProfil
     head = 0
     embed = 0
     not_loaded = 0
+    not_loaded_experts = 0
+    expert_tensor = 0
     has_output = False
     token_embed = 0
     lookup = 0
@@ -269,9 +289,12 @@ def profile_from_gguf(g: GGUFFile, kv_bytes_per_element: int = 2) -> ModelProfil
                 continue
             if i >= used_layers:
                 not_loaded += t.nbytes
+                if "_exps." in t.name:
+                    not_loaded_experts += t.nbytes
                 continue
             if "_exps." in t.name:
                 experts[i] += t.nbytes
+                expert_tensor = max(expert_tensor, t.nbytes)
                 name = type_name(t.ggml_type)
                 expert_types[name] = expert_types.get(name, 0) + t.nbytes
             else:
@@ -398,4 +421,8 @@ def profile_from_gguf(g: GGUFFile, kv_bytes_per_element: int = 2) -> ModelProfil
         expert_types=expert_types,
         max_context=int(g.arch_key("context_length", 0) or 0),
         tokenizer_pre=str(g.metadata.get("tokenizer.ggml.pre", "") or ""),
+        draft_layers=ahead,
+        draft_bytes=not_loaded,
+        draft_expert_bytes=not_loaded_experts,
+        expert_tensor_bytes=expert_tensor,
     )

@@ -150,6 +150,53 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual([s["ms"] for s in snap["stages"]], [60.0, 100.0, 20.0])
         self.assertTrue(any("generating at 5 tokens/s, below the estimate of 10" in n for n in snap["notes"]))
 
+    def slow(self, smi: str, ram: dict | None, tokens: int = 40) -> dict:
+        """A reading while the model makes ``tokens`` tokens in 10 s against an estimate of 10 tokens/s."""
+        metrics = {monitor.TOKENS: tokens, monitor.TOKEN_SECONDS: 10}
+        rates = monitor.Rates()
+        run = self.run_info()
+        rates.update(metrics, run)
+        return monitor.snapshot(run, monitor.parse_gpus(smi), metrics, rates, ram=ram)
+
+    def test_a_full_card_is_named_when_the_model_is_far_below_its_estimate(self) -> None:
+        # A GTX 1070 with 8 MiB left (a viewer's 2080 SUPER + 1070 ran Qwen4 at 4.18 of 31.6 tokens/s).
+        full = SMI.replace("7302, 8192", "8184, 8192")
+        snap = self.slow(full, {"free_gib": 20.0, "total_gib": 63.9})
+        self.assertEqual([(r["kind"], r["gpu"]) for r in snap["slow_reasons"]],
+                         [("vram_full", "NVIDIA GeForce RTX 2080 SUPER")])
+        self.assertTrue(any("moves part of the model into the PC's RAM" in n for n in snap["notes"]))
+        self.assertEqual(snap["ram"]["total_gib"], 63.9)
+        json.dumps(snap)
+
+    def test_ram_nearly_used_up_is_named(self) -> None:
+        snap = self.slow(SMI, {"free_gib": 0.6, "total_gib": 31.9})
+        self.assertEqual([r["kind"] for r in snap["slow_reasons"]], ["ram_short"])
+        self.assertTrue(any("only 0.6 GiB of RAM is left" in n for n in snap["notes"]))
+
+    def test_no_reason_is_guessed_near_the_estimate(self) -> None:
+        full = SMI.replace("7302, 8192", "8184, 8192")
+        # 6 of 10 tokens/s: below the estimate, not below half of it
+        snap = self.slow(full, {"free_gib": 0.6, "total_gib": 31.9}, tokens=60)
+        self.assertEqual(snap["slow_reasons"], [])
+        self.assertFalse(any("GiB in use" in n or "RAM is left" in n for n in snap["notes"]))
+
+    def test_a_full_card_without_layers_is_not_a_reason(self) -> None:
+        p = plan()
+        p.stages = p.stages[1:]  # the SUPER holds nothing
+        info = ready(monitor.run_info(p, DEVICES, "m", "127.0.0.1", 8080), warm={})
+        metrics = {monitor.TOKENS: 40, monitor.TOKEN_SECONDS: 10}
+        rates = monitor.Rates()
+        rates.update(metrics, info)
+        snap = monitor.snapshot(info, monitor.parse_gpus(SMI.replace("7302, 8192", "8184, 8192")), metrics, rates,
+                                ram={"free_gib": 20.0, "total_gib": 63.9})
+        self.assertEqual(snap["slow_reasons"], [])
+
+    def test_watch_reads_the_ram(self) -> None:
+        got = []
+        monitor.watch(0, 1, got.append, read_run_=self.run_info, read_gpus_=lambda: [],
+                      read_metrics_=lambda h, p: None, read_ram_=lambda: {"free_gib": 1.0, "total_gib": 2.0})
+        self.assertEqual(got[0]["ram"], {"free_gib": 1.0, "total_gib": 2.0})
+
     def test_an_idle_card_is_not_said_to_be_slowed_down(self) -> None:
         snap = self.snap(SMI.replace(", 31, 390,", ", 0, 390,"), {monitor.PROCESSING: 0})
         self.assertFalse(snap["gpus"][1]["clock_down"])
@@ -472,6 +519,21 @@ class OwnEngineTest(unittest.TestCase):
         self.assertIn("  RTX 2080 Ti 11GB: layers 1-35 in turn (18), experts of 15 of them in RAM\n", text)
         self.assertNotIn("ms per token", text)
         self.assertNotIn("slowest", text)
+
+    def test_the_plans_speed_is_the_yardstick(self) -> None:
+        # the own engine's run file carries llama.cpp's plan speed for the model: the slow-run checks work
+        # (before, estimate was null and the app said "estimate 0.0 tokens/s", 2026-12-14 on the E5)
+        info = dict(self.info(), estimate_seconds=1 / 36.4)
+        slow = monitor.Rates()
+        slow.speed = 15.0
+        snap = monitor.snapshot(info, self.gpus("P3", "P8"), {monitor.PROCESSING: 1}, slow,
+                                ram={"free_gib": 0.5, "total_gib": 64})
+        self.assertEqual(snap["estimate"], 36.4)
+        self.assertIsNone(snap["slowest"])
+        self.assertEqual([s["share"] for s in snap["stages"]], [None, None])
+        self.assertIn("generating at 15 tokens/s, below the estimate of 36.4", snap["notes"])
+        self.assertEqual([r["kind"] for r in snap["slow_reasons"]], ["ram_short"])
+        self.assertIn("(GPUEnsemble's own engine, estimate 36.4)", monitor.format_text(snap))
 
     def test_p3_is_how_the_engine_generates(self) -> None:
         snap = self.snap(ti="P3", sup="P8")

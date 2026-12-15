@@ -104,6 +104,47 @@ class HeadFileTest(unittest.TestCase):
             with self.assertRaisesRegex(LookupError, "not used"):
                 hub.pull_mtp(off, base, opener=opener)
 
+    def test_head_from_another_repository(self):
+        # ggml-org's Qwen4-35B-A3B files have no head; the catalog names unsloth's repository for it, and
+        # the head still lands beside the model
+        entry = {"id": "qwen4-35b-a3b", "name": "Qwen4", "hf_repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+                 "mtp": "auto", "mtp_repo": "unsloth/Qwen4-35B-A3B-GGUF"}
+        listing = [{"type": "file", "path": p, "size": 5} for p in
+                   ("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf",
+                    "MTP/mtp-Qwen4-35B-A3B-BF16.gguf")]
+
+        class Response(io.BytesIO):
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.close()
+        urls = []
+
+        def opener(req, timeout=None):
+            urls.append(req.full_url)
+            return Response(json.dumps(listing).encode() if "/api/" in req.full_url else b"12345")
+        with tempfile.TemporaryDirectory() as base:
+            path = hub.pull_mtp(entry, base, opener=opener, say=lambda s: None)
+            self.assertEqual(path, os.path.join(hub.local_path(entry, base), "MTP", "mtp-Qwen4-35B-A3B-Q8_0.gguf"))
+            self.assertIn("/api/models/unsloth/Qwen4-35B-A3B-GGUF/", urls[0])
+            self.assertTrue(urls[-1].endswith("/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"))
+            self.assertEqual(hub.find_mtp(entry, base), path)
+
+    def test_qwen4_in_the_catalog(self):
+        from gpuensemble_planner import catalogs
+        with open(catalogs.BUNDLED, encoding="utf-8") as f:
+            [qwen4] = [e for e in json.load(f)["models"] if e["id"] == "qwen4-35b-a3b"]
+        usable = catalogs.usable_here(qwen4)
+        # its head comes from unsloth's repository with --mtp auto; not by default (slower on b12375 with
+        # the whole model on one RTX 4090, 2026-12-08)
+        self.assertEqual(hub.mtp_repo(usable), "unsloth/Qwen4-35B-A3B-GGUF")
+        self.assertNotIn("mtp", usable)
+        # (under requires: versions before 0.1.5 never see the model, nor its head)
+        self.assertNotIn("mtp", qwen4)
+
 
 class HeadPlaceTest(unittest.TestCase):
     def test_read_head(self):
@@ -172,5 +213,90 @@ class UpTest(unittest.TestCase):
             self.assertIn("RAM", said[-1])
 
 
+try:  # run by discover (-s tests) or by name (tests.test_mtp)
+    from test_up import UpCase
+except ImportError:
+    from tests.test_up import UpCase
+
+
+class CatalogDefaultTest(UpCase):
+    """A catalog model marked ``"mtp": "auto"`` gets its head in the usual mode too, unless --mtp off."""
+
+    def up_with(self, entry_more: dict, *args: str):
+        from unittest import mock
+        from gpuensemble_planner import cli
+        real = cli._find_entry
+        path = os.path.join(self.home, "mtp-head-Q8_0.gguf")
+        found = mtp.MtpHead(path, card_bytes=1 * GIB, ram_bytes=2 * GIB)
+        with mock.patch.object(cli, "_find_entry", side_effect=lambda m, c: dict(real(m, c), **entry_more)), \
+                mock.patch.object(cli.hub, "pull_mtp", return_value=path) as pull, \
+                mock.patch.object(cli.mtp, "read_head", return_value=found):
+            code, err = self.up("--model", "qwen3-32b", "--ctx", "4096", *args)
+        self.assertEqual(code, 0, err)
+        return cli.run.call_args.args[3], pull, err
+
+    def test_marked_model(self):
+        extra, pull, err = self.up_with({"mtp": "auto"})
+        pull.assert_called_once()
+        self.assertEqual(extra[extra.index("-md") + 1], os.path.join(self.home, "mtp-head-Q8_0.gguf"))
+        self.assertIn("--spec-type", extra)
+        self.assertIn("drafts 3 tokens ahead", err)
+
+    def test_turned_off(self):
+        extra, pull, _ = self.up_with({"mtp": "auto"}, "--mtp", "off")
+        pull.assert_not_called()
+        self.assertNotIn("-md", extra)
+
+    def test_unmarked_model(self):
+        extra, pull, _ = self.up_with({})
+        pull.assert_not_called()
+        self.assertNotIn("-md", extra)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class DraftStatesTest(unittest.TestCase):
+    """llama.cpp keeps a copy of each recurrent state for every drafted token (n_rs_seq): the plan counts them."""
+
+    def model(self, architecture="qwen4exp"):
+        from gpuensemble_planner.model import LayerProfile, ModelProfile
+        # Flash-Next-like: three of every four layers recurrent (3.1 MiB of state each), the fourth attention
+        layers = [LayerProfile(100 * MIB, 600 * MIB, 0 if i % 4 != 3 else 4096, int(3.1 * MIB) if i % 4 != 3 else 0)
+                  for i in range(48)]
+        return ModelProfile("m", architecture, layers, head_bytes=600 * MIB, embed_bytes=600 * MIB,
+                            n_expert=512, n_expert_used=10)
+
+    def test_counted_four_times(self):
+        m = self.model()
+        d = mtp.with_draft_states(m)
+        self.assertEqual([lp.state_bytes for lp in d.layers[:4]], [4 * int(3.1 * MIB)] * 3 + [0])
+        self.assertEqual(m.layers[0].state_bytes, int(3.1 * MIB))  # (the model itself is left as it was)
+        # layers 12-34 of the E5's failed start: 18 recurrent layers x 3.1 MiB x 4 sequences x 3 copies
+        self.assertEqual(mtp.draft_state_bytes(m, 12, 34), 18 * int(3.1 * MIB) * 4 * 3)
+        self.assertGreater(mtp.draft_state_bytes(m), 1.2 * GIB)  # (all 36 recurrent layers)
+        # a model llama.cpp does not take back keeps no copies
+        other = self.model("gpt-oss")
+        self.assertIs(mtp.with_draft_states(other), other)
+        self.assertEqual(mtp.draft_state_bytes(other), 0)
+
+    def test_plan_leaves_room(self):
+        from gpuensemble_planner.plan import make_plan
+        m = self.model()
+        devices = [Device(f"GPU{i}", vram_bytes=8 * GIB, bandwidth=400e9, llama_device=f"CUDA{i}") for i in range(2)]
+        host = Host(ram_bytes=60 * GIB, cpu_bandwidth=50e9, expert_bandwidth=50e9)
+        plain = make_plan(m, devices, host, context=16384)
+        drafting = make_plan(mtp.with_draft_states(m), devices, host, context=16384)
+        for s in drafting.stages:
+            if s.n_layers:
+                # what the plan holds on each card covers the copies of its own layers
+                self.assertLessEqual(s.used_bytes, s.capacity_bytes)
+        # ... which the plan without them does not
+        on_cards = lambda p: sum(s.kv_bytes for s in p.stages if not s.device.startswith("CPU"))
+        self.assertGreater(on_cards(drafting), on_cards(plain))
+        # a plan made without them is short where its cards are full
+        full = plan_on([Stage("GPU0", 12, 34, int(6.2 * GIB), int(0.4 * GIB), 0, int(6.7 * GIB), 0.05)])
+        self.assertEqual(mtp.short_of_draft_states(full, m), ["GPU0"])
+        roomy = plan_on([Stage("GPU0", 12, 34, int(5.2 * GIB), int(0.4 * GIB), 0, int(6.7 * GIB), 0.05)])
+        self.assertEqual(mtp.short_of_draft_states(roomy, m), [])

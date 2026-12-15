@@ -56,7 +56,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-from . import hub
+from . import __version__, hub
 from .devices import is_loopback, rpc_overhead_from_rtt
 from .gate import exclusive
 
@@ -206,7 +206,10 @@ class Responder:
             allowed = self.is_allowed(peer)  # on_request lets its user's own PC in at once
         reply = {MAGIC: "worker", "v": VERSION, "name": self.name, "port": self.rpc_port, "allowed": allowed}
         if allowed:
-            reply.update(gate=self.gate, gpus=[{k: v for k, v in g.items() if k != "rpc"} for g in self.gpus()])
+            # "app": this GPUEnsemble's version, so the main PC can tell a PC that runs an older one (since
+            # 0.1.6; older workers do not send it). Like the cards, only for a PC that is let in.
+            reply.update(gate=self.gate, gpus=[{k: v for k, v in g.items() if k != "rpc"} for g in self.gpus()],
+                         app=__version__)
         else:
             reply["asking"] = asking
         return json.dumps(reply).encode("utf-8")
@@ -314,6 +317,7 @@ class Found:
     gpus: list[dict] = field(default_factory=list)
     asking: bool = False  # its user was just asked to let this PC in
     rtt: float | None = None  # seconds for a question and its answer, when measured
+    app: str = ""  # the GPUEnsemble version it runs ("" from a version before 0.1.6, which did not say)
 
     @property
     def endpoint(self) -> str:
@@ -396,7 +400,7 @@ def parse_reply(data: bytes, peer: str) -> Found | None:
     if not isinstance(gpus, list) or not all(isinstance(g, dict) for g in gpus):
         return None
     return Found(peer, port, str(reply.get("name", peer))[:64], bool(reply.get("allowed")),
-                 bool(reply.get("gate")), gpus, bool(reply.get("asking")))
+                 bool(reply.get("gate")), gpus, bool(reply.get("asking")), app=str(reply.get("app") or "")[:32])
 
 
 def measure_rtt(worker: Found, tries: int = 5, timeout: float = 1.0, name: str | None = None) -> float | None:
@@ -528,4 +532,18 @@ def ask_cards(endpoints: list[str], timeout: float = 1.0) -> dict[str, tuple[str
                 continue
             endpoint = waiting.pop(key)
             out[endpoint] = (str(reply.get("name", ""))[:64], [c for c in cards if isinstance(c, dict)])
+    return out
+
+
+def older_version_note(workers: list[Found], mine: str = __version__) -> list[str]:
+    """Notes on the PCs that run an older GPUEnsemble than this one: their llama.cpp may not match this PC's
+    (llama.cpp's RPC changes between its versions), and a mismatch fails in ways that do not say why."""
+    from .updates import version_tuple
+
+    out = []
+    for w in workers:
+        theirs = version_tuple(w.app) if w.app else ()
+        if not theirs or theirs < version_tuple(mine):
+            out.append(f"PC '{w.name}' runs " + (f"GPUEnsemble {w.app}" if w.app else "a GPUEnsemble older than 0.1.6")
+                       + f", this PC {mine}: update it to the same version if linking it fails")
     return out

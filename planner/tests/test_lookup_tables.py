@@ -1,11 +1,12 @@
 """Lookup tables left on the disk: Qwen3.8-Flash-Next's 27 GiB of n-gram rows (per_layer_token_embd)."""
 
+import dataclasses
 import os
 import unittest
 
 from gpuensemble_planner.devices import GIB, load_rig
 from gpuensemble_planner.gguf import GGUFFile, TensorInfo
-from gpuensemble_planner.llamacpp import llama_command
+from gpuensemble_planner.llamacpp import lazy_lookup, llama_command
 from gpuensemble_planner.model import ModelProfile, profile_from_gguf
 from gpuensemble_planner.plan import PlanError, make_plan
 
@@ -84,8 +85,22 @@ class E5Test(unittest.TestCase):
         self.assertLess(plan.cpu_bytes, host.ram_bytes)
         self.assertGreater(plan.tokens_per_second, 0)
         cmd = llama_command(plan, m, devices, tool="server", threads=host.threads, ram_bytes=host.ram_bytes)
-        self.assertNotIn("-lm", cmd.args)
-        self.assertTrue(any("memory-mapped" in n for n in cmd.notes))
+        # the rest is read into RAM; llama.cpp leaves the table mapped (lazy) also then
+        self.assertEqual(cmd.args[cmd.args.index("-lm") + 1], "none")
+        self.assertIn("--no-host", cmd.args)
+        self.assertTrue(any("except its 26.8 GiB of lookup tables, which stay on the disk" in n for n in cmd.notes))
+
+    def test_tables_llama_cpp_does_not_read_lazily_keep_the_file_mapped(self) -> None:
+        devices, host = e5()
+        m = ModelProfile.from_json_file(ISTA)
+        plan = make_plan(m, devices, host, context=8192)
+        for arch, lookup in (("other", m.lookup_bytes), ("qwen4exp", 3 * GIB)):
+            other = dataclasses.replace(m, architecture=arch, lookup_bytes=lookup)
+            self.assertFalse(lazy_lookup(other))
+            cmd = llama_command(plan, other, devices, tool="server", threads=host.threads, ram_bytes=host.ram_bytes)
+            self.assertNotIn("-lm", cmd.args)
+            self.assertTrue(any("memory-mapped" in n for n in cmd.notes))
+        self.assertTrue(lazy_lookup(m))
 
     def test_with_the_table_in_ram_it_does_not_fit(self) -> None:
         devices, host = e5()

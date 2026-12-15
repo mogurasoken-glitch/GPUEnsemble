@@ -217,6 +217,12 @@ STYLE = r"""
 """
 
 SCRIPT = r"""
+// A model as people read it: llama-server names a model by the path it was given (C:\\...\\gpt-oss-120b-mxfp4-00001-of-00003.gguf);
+// the page shows the file's name, without .gguf and the part number of a split file.
+function shortModel(s) {
+  const base = String(s || "").split(/[\\/]/).pop();
+  return base.replace(/\.gguf$/i, "").replace(/-\d{5}-of-\d{5}$/, "");
+}
 const Chats = (() => {
   const API = "/gpuensemble/chats";
   const JA_ = (navigator.language || "ja").toLowerCase().startsWith("ja");
@@ -259,7 +265,7 @@ const Chats = (() => {
       const div = document.createElement("div");
       div.className = "chatitem" + (current && current.id === c.id ? " on" : "");
       div.innerHTML = `<div class="t" title="${esc_(c.title)}">${esc_(c.title || "…")}</div>` +
-        `<div class="d">${esc_(when(c.updated))}${c.model ? " · " + esc_(c.model) : ""}</div>` +
+        `<div class="d">${esc_(when(c.updated))}${c.model ? " · " + esc_(shortModel(c.model)) : ""}</div>` +
         `<div class="acts"><button type="button" title="${T.rename}">✎</button><button type="button" title="${T.del}">🗑</button></div>`;
       div.onclick = () => open(c.id);
       const [ren, del] = div.querySelectorAll(".acts button");
@@ -356,7 +362,7 @@ const Chats = (() => {
       if (m && usable) open(m[1]);  // a reload keeps the conversation it showed
     });
   }
-  return {init, save, fresh};
+  return {init, save, fresh, refresh, id: () => current && current.id};
 })();
 """
 

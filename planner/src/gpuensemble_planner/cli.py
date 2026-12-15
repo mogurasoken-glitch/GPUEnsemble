@@ -17,9 +17,17 @@
                                      asks them as agents (experimental; the team is picked
                                      from the cards and the catalog unless a file is given)
     team [--save FILE]               the team conductor mode would pick for these cards
+    up --mode fortissimo             the largest model the PCs hold together: the RAM that other
+                                     PCs lend (worker --lend-ram) and this PC's drive count too
+    up --engine auto                 run the model with GPUEnsemble's own engine (beta) where it
+                                     can, llama.cpp otherwise (gpt-oss and Qwen-family models)
+    up --see                         start a model that reads pictures with its picture reader, so
+                                     that the chat page can attach pictures (off unless given)
     models                           list the catalog and which models are downloaded
+    models --delete ID               delete a downloaded model's files
     catalog --update                 bring the list of models up to date (repository, Hugging Face)
     catalog --add REPO [--quant Q]   put any GGUF model on Hugging Face on this PC's own list
+    catalog --add FILE.gguf          put a .gguf file that is on this PC already on that list
     worker [--host ADDRESS]          lend this PC's GPUs to the main PC (llama.cpp RPC server);
                                      prints them as rig entries for --remote on the main PC
     worker --lan                     lend them to main PCs on the LAN that find them
@@ -51,6 +59,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import re
 import os
 import sys
 import time
@@ -58,24 +67,28 @@ import webbrowser
 
 from .devices import (GIB, Device, Host, available_ram_bytes, detect_gpus, detect_host, is_loopback, leave_out, lent_ram, load_gpus, load_rig, other_cards,
                       ram_for_weights_now)
-from .discovery import discovery_port, find_workers, is_this_pc, measure_rtt, one_address_each
+from .discovery import discovery_port, find_workers, is_this_pc, measure_rtt, older_version_note, one_address_each
 from .fetch import Piece, ask_to_fetch, stage_tensors
 from .gguf import GGUFError, read_model
 from .hub import find_local, home_dir, models_dir, pull, source_url
 from .llamabin import DEFAULT_TAG, installed, setup
 from .model import ModelProfile, profile_from_gguf
-from .llamacpp import READY_TIMEOUT, LineLog, llama_command, run
-from .ownengine import (CHUNK, Placement, engine_command, engine_features, engine_placement, engine_runtime_folders,
+from .llamacpp import PRE_TOKENIZER_ALIASES, READY_TIMEOUT, LineLog, llama_command, reader_args, run
+from .ownengine import (Placement, engine_command, engine_features, engine_placement, engine_runtime_folders,
                         find_engine)
 from .ownengine import auto_context as engine_auto_context
 from .ownengine import runs as engine_runs
 from .ownengine import ARCHITECTURES as ENGINE_ARCHITECTURES
+from .ownengine import CHECKED_PLACED_ARCHITECTURES as ENGINE_CHECKED_PLACED
+from .ownengine import DRAFT_HOST_FEATURE as ENGINE_DRAFT_HOST
+from .ownengine import PRE_ALIAS_FEATURE as ENGINE_PRE_ALIAS
+from .ownengine import can_draft as engine_can_draft
 from .plan import (AUTO_CONTEXT_BASE, Plan, PlanError, auto_context, fortissimo_note, make_plan, other_pc_cards,
                    remote_load_seconds, serving_pc)
-from .recommend import MIN_SPEED, evaluate, format_table, load_catalog, pick
+from .recommend import MIN_SPEED, evaluate, format_table, load_catalog, pick, pick_downloaded_first
 from .remote import profile_of
 from . import __version__
-from . import appstate, boost, cardhold, cardkick, catalogs, chatstore, comfyvideo, conductor, diskprobe, enginepage, handoff, homelan, hub, imagegen, monitor, mtp, preview, serving, tailscale, teamchoice, worker
+from . import appstate, boost, cadenza, cardhold, cardkick, catalogs, chatstore, comfyvideo, conductor, debate, diskprobe, enginepage, handoff, homelan, hub, imagegen, monitor, mtp, preview, runaway, serving, tailscale, teamchoice, updates, worker
 
 # How the user starts this program, for the commands it suggests. The Windows
 # zip's launcher sets it to gpuensemble.cmd.
@@ -172,7 +185,7 @@ def format_placement(p: Placement) -> str:
     lw = max([6] + [len(layers(share)) for share in p.cards])
     lines = [
         f"model:   {p.model}",
-        f"engine:  GPUEnsemble's own (experimental)   context: {p.context} tokens   prompt chunk: {CHUNK} tokens",
+        f"engine:  GPUEnsemble's own (experimental)   context: {p.context} tokens   prompt chunk: {p.chunk} tokens",
         "",
         f"{'card':<{w}} {'layers':>{lw}} {'experts':>8} {'weights':>8} {'KV':>6} {'work':>6} {'copies':>7} {'used/cap GiB':>14}",
     ]
@@ -258,6 +271,20 @@ def _hardware(args: argparse.Namespace, wait: float = 0.0, install: bool = False
     return devices, host
 
 
+PCS_FILE = "pcs.json"
+
+
+def saved_addresses(home: str | None = None) -> list[str]:
+    """The other PCs' addresses the user added by hand (the app's 「アドレスで追加」), from <home>/pcs.json."""
+    try:
+        with open(os.path.join(home or home_dir(), PCS_FILE), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    items = data.get("addresses") if isinstance(data, dict) else None
+    return [str(a).strip() for a in items or [] if isinstance(a, str) and str(a).strip()][:32]
+
+
 def _find(spec: str, port: int = worker.DEFAULT_PORT):
     """The workers that answer: at the addresses of auto:ADDR,..., else on the LAN and this PC's tailnet."""
     if ":" in spec:
@@ -275,8 +302,10 @@ def _find(spec: str, port: int = worker.DEFAULT_PORT):
         for p, at in by_port.items():
             found += find_workers(at=at, port=discovery_port(p))
         return found
-    # A broadcast does not cross Tailscale: ask each PC of the tailnet that is online.
-    also = [p.address for p in tailscale.peers(tailscale.read_status())]
+    # A broadcast does not cross Tailscale: ask each PC of the tailnet that is online. A broadcast does not
+    # reach another subnet either (a guest Wi-Fi, a second router): the addresses the user typed in the app
+    # (<home>/pcs.json) are asked as well.
+    also = [p.address for p in tailscale.peers(tailscale.read_status())] + saved_addresses()
     workers = find_workers(port=discovery_port(port), also=also)
     return one_address_each(workers, tailscale.is_tailnet_address)
 
@@ -347,6 +376,8 @@ def found_remote(spec: str, wait: float = 0.0, sleep=time.sleep, workers=None, p
             gpus = load_gpus(entries) + (lent_ram(entries) if pool_ram else [])
             devices += gpus
             print(f"remote: {w.name} at {w.endpoint}{far}: " + ", ".join(d.name for d in gpus), file=sys.stderr)
+            for note in older_version_note([w]):
+                print(f"note: {note}", file=sys.stderr)
         else:
             print(f"remote: {w.name} at {w.endpoint} has not let this PC in yet; type y in its worker window "
                   "and start again", file=sys.stderr)
@@ -385,8 +416,13 @@ def fetch_on_workers(plan: Plan, path: str, entry: dict, base: str | None, devic
                 return  # not where pull put it: its source is not known
             # For the worker to see that the file on Hugging Face is this one, before it downloads from it.
             sizes = {url: os.path.getsize(part) for url, part in zip(urls, model.parts)}
-        tensors = stage_tensors(model, s.first_layer, s.last_layer, cpu_experts, head=s is stages[-1])
-        wanted.setdefault(dev.rpc, []).extend(Piece(urls[t.part], t.start, t.size) for t in tensors)
+        # (layers kept in another PC's RAM go there whole: ``cpu_experts`` are this PC's)
+        tensors = stage_tensors(model, s.first_layer, s.last_layer, [] if dev.ram else cpu_experts,
+                                head=s is stages[-1])
+        # The worker answers beside its cards' server, also for the RAM it lends (Fortissimo mode):
+        # both servers keep the weights in the same folder.
+        wanted.setdefault(dev.rpc_fetch_at or dev.rpc, []).extend(
+            Piece(urls[t.part], t.start, t.size) for t in tensors)
     for endpoint, pieces in wanted.items():
         if not pieces:
             continue
@@ -452,7 +488,10 @@ def _wait_for_approval(workers, wait: float, sleep) -> list:
 def _find_cmd(args: argparse.Namespace) -> int:
     workers = _find("auto:" + args.at if args.at else "auto", args.port)
     if not workers:
-        print("no worker answered on the LAN or this PC's Tailscale network "
+        # (the addresses typed in the app are asked too: say so, or a saved address looks ignored)
+        typed = [] if args.at else saved_addresses()
+        asked = f", nor at the saved address{'es' if len(typed) > 1 else ''} {', '.join(typed)}" if typed else ""
+        print(f"no worker answered on the LAN or this PC's Tailscale network{asked} "
               "(start `worker --lan` on the other PC)", file=sys.stderr)
         return 1
     for w in workers:
@@ -518,7 +557,18 @@ def _find_entry(model_id: str, catalog: str | None) -> dict:
     for e in entries:
         if e["id"] == model_id:
             return e
-    raise LookupError(f"{model_id} is not in the catalog; choose one of: " + ", ".join(e["id"] for e in entries))
+    raise LookupError(unknown_id(model_id, entries))
+
+
+def unknown_id(model_id: str, entries: list[dict]) -> str:
+    """The error for an id the catalog does not have: the closest ids, not all of them (the list has about 60)."""
+    import difflib
+
+    ids = [e["id"] for e in entries]
+    close = difflib.get_close_matches(model_id.lower(), ids, n=3, cutoff=0.7)
+    close += [i for i in ids if model_id.lower() in i and i not in close][: 5 - len(close)]
+    hint = f"did you mean: {', '.join(close)}? " if close else ""
+    return f"{model_id} is not in the catalog; {hint}`{PROG} models` lists every id"
 
 
 def _pull(args: argparse.Namespace) -> int:
@@ -556,6 +606,90 @@ def _default_exe(tool: str) -> str | None:
     return inst.tool("llama-bench" if tool == "bench" else "llama-server")
 
 
+def reserve_for_projector(plan_on, devices: list, room: int):
+    """Room for a model's projector (``up --see``): (devices, plan's first card or None, problem or None).
+
+    llama-server loads the projector on the first card of ``-dev``, the plan's first stage with layers, so
+    ``room`` bytes are kept free there and the model is planned again until that card is the one with the
+    room (the planner may pick another first card once the room is gone, as ``conductor.plan_with_projector``
+    found). A first card on another PC is a problem ("remote"): its projector is not this PC's to load.
+    ``plan_on(devices)`` plans the model and may raise PlanError (problem "fit").
+    """
+    start, reserved = devices, set()
+    while True:
+        try:
+            plan = plan_on(devices)
+        except PlanError:
+            return start, None, "fit"
+        first = next((s.device for s in plan.stages if s.n_layers), None)
+        card = next((d for d in devices if d.name == first), None)
+        if card is None:
+            return devices, None, None  # all on the CPU: the projector is too
+        if card.is_remote:
+            return start, None, "remote"
+        if first in reserved:
+            return devices, first, None
+        reserved.add(first)
+        devices = [dataclasses.replace(d, reserve_bytes=d.reserve_bytes + room) if d.name == first else d
+                   for d in devices]
+
+
+# `up --see`: the picture reader goes on the card beside the model only where the model keeps this share of
+# its speed with the reader's room taken from the card. Otherwise it runs on the CPU (llama-server's
+# --no-mmproj-offload) and every layer stays where it was: reading a picture then takes longer, but each
+# answer keeps its speed. Measured on a 4 GB RTX 3050 Laptop with Qwen3.5-4B (2026-12-14): the reader's room
+# moved 15 of 32 layers to the CPU, 51 -> 18 tokens/s for every answer, pictures or not.
+SEE_KEEPS = 0.85
+
+
+def place_projector(plan_on, devices: list, room: int):
+    """Where the picture reader of ``up --see`` goes: (devices, card, why not on a card).
+
+    On a card: ``card`` is the one llama-server loads it on, and ``devices`` keep ``room`` bytes free there
+    (``reserve_for_projector``). On the CPU: ``card`` is None, ``devices`` are as given, and the third value
+    says why in words for a note: the model would lose too much speed beside it (``SEE_KEEPS``), the two do
+    not fit together, the plan's first card is on another PC, or no layer is on a card at all.
+    """
+    try:
+        plain = plan_on(devices)
+    except PlanError:
+        return devices, None, "the model does not fit on the cards as it is"  # (`up` says so next)
+    kept, card, problem = reserve_for_projector(plan_on, devices, room)
+    if problem == "remote":
+        return devices, None, "the model's first layers are on another PC's card"
+    if problem:
+        return devices, None, f"the model and the reader ({room / GIB:.1f} GiB) do not fit on the cards together"
+    if card is None:
+        return devices, None, "no layer of the model is on a card"
+    beside = plan_on(kept)
+    if beside.tokens_per_second < SEE_KEEPS * plain.tokens_per_second:
+        return devices, None, (f"beside the model on {card} it would slow every answer to about "
+                               f"{beside.tokens_per_second:.0f} from {plain.tokens_per_second:.0f} tokens/s")
+    return kept, card, None
+
+
+def projector_for(entry: dict | None, path: str, args: argparse.Namespace, log) -> str | None:
+    """The projector (mmproj .gguf) that lets a model read pictures: next to a model file the user named or
+    added from this PC, else the catalog model's own, downloaded after a yes. None, with a note, when the
+    model has none."""
+    folder = os.path.dirname(os.path.abspath(path))
+    near = sorted(f for f in os.listdir(folder) if hub.is_projector(f)) if os.path.isdir(folder) else []
+    if entry is None or entry.get("path"):
+        if near:
+            return os.path.join(folder, near[0])
+        log(f"note: --see: no projector (an mmproj .gguf file) next to {os.path.basename(path)}; "
+            "the model starts without reading pictures")
+        return None
+    if not conductor.can_see(entry):
+        log(f"note: --see: {entry['name']} does not read pictures; it starts as usual")
+        return None
+    try:
+        return hub.pull_mmproj(entry, base=args.dir, confirm=lambda question: _confirm(question, args.yes))
+    except (LookupError, OSError) as e:
+        log(f"note: --see: {e}; the model starts without reading pictures")
+        return None
+
+
 def _confirm(question: str, yes: bool) -> bool:
     if yes or not sys.stdin.isatty():
         return True
@@ -586,6 +720,11 @@ def _start_there(args: argparse.Namespace, entry: dict, devices, host, log, auto
     except PlanError:
         return None  # said in full on the usual way
     there = serving_pc(plan, devices)
+    if there is not None and getattr(args, "see", False) and args.run != "there":
+        # (the projector is loaded by this PC's llama-server; a model started by another PC's worker has none)
+        log("note: --see: the model starts on this PC with the other PC's cards, not on the other PC itself, "
+            "so that it can read pictures")
+        return None
     if there is None:
         if args.run == "there":
             log(f"error: --run there: {entry['name']} is not a model that fits on one other PC that runs models "
@@ -624,10 +763,11 @@ def _start_there(args: argparse.Namespace, entry: dict, devices, host, log, auto
     try:
         front = handoff.start_front((args.host, args.port), relay_at[1], ctx, home_dir(), log,
                                     page=enginepage.page(False), root=False,
-                                    carry=not getattr(args, "no_handoff", False))
+                                    carry=not getattr(args, "no_handoff", False), model=entry["name"])
     except OSError as e:
         log(f"error: this PC cannot listen on {args.host}:{args.port} ({e}); choose another --port")
         return 1
+    front.resume = True  # (llama-server on the other PC)
     try:
         relay = serving.Relay(relay_at, (address, serving.api_port(rpc_port)), log)
     except OSError as e:
@@ -665,7 +805,7 @@ def _start_there(args: argparse.Namespace, entry: dict, devices, host, log, auto
             log(f"error: the other PC did not start it ({e})")
             return 1
         log(f"note: the other PC did not start it ({e}); starting it on this PC with that PC's cards")
-        if entry.get("mine"):
+        if entry.get("mine") and entry.get("hf_repo"):
             log(f"  {entry['name']} was added on this PC only: `{PROG} catalog --add {entry['hf_repo']} --quant "
                 f"{entry['hf_quant']}` on the other PC too lets it run there by itself")
         return None
@@ -738,11 +878,16 @@ def _mtp_args(head, card, log) -> list[str]:
     return mtp.draft_args(head.path, card)
 
 
-def _mtp_extra(choice: str, entry: dict | None, path: str, plan, devices, host, args, log) -> list[str]:
+def _mtp_extra(choice: str, entry: dict | None, path: str, plan, devices, host, args, log, model=None) -> list[str]:
     """llama-server arguments for drafting with the model's MTP head (``--mtp auto``); [] when it is off,
     the model has no separate head, or this PC has no room left for it (``_mtp_head`` finds the head)."""
     head = _mtp_head(choice, entry, path, args, log)
     if head is None:
+        return []
+    short = mtp.short_of_draft_states(plan, model, mtp.DRAFT_TOKENS) if model is not None else []
+    if short:
+        log(f"note: generating without the MTP head: drafting keeps copies of the recurrent layers' states, and "
+            f"{', '.join(short)} has no room left for them")
         return []
     card = mtp.draft_card(plan, devices, head)
     if not mtp.fits_in_ram(plan, host, head, card):
@@ -792,7 +937,7 @@ def _up(args: argparse.Namespace) -> int:
         args.pool_ram = True
     if getattr(args, "min_speed", None) is None:
         args.min_speed = FORTISSIMO_MIN_SPEED if fortissimo else MIN_SPEED
-    mtp_choice = getattr(args, "mtp", None) or ("auto" if fortissimo else "off")
+    mtp_choice = getattr(args, "mtp", None)  # (None: the default, chosen below once the model is known)
     if getattr(args, "mode", "ensemble") == "conductor":
         return _up_conductor(args, log)
     # GPUEnsemble's own engine instead of llama-server: asked for (own), or used when it can run this
@@ -801,6 +946,23 @@ def _up(args: argparse.Namespace) -> int:
     if fortissimo and engine != "llama.cpp":
         log("note: Fortissimo mode runs the model with llama.cpp: GPUEnsemble's own engine does not use "
             "other PCs' RAM")
+        engine = args.engine = "llama.cpp"
+    see = bool(getattr(args, "see", False))
+    if see and fortissimo:
+        log("note: --see is not used in Fortissimo mode: the model takes all the room there is")
+        see = False
+    if see and args.model and not args.model.lower().endswith(".gguf"):
+        try:
+            asked = _find_entry(args.model, args.catalog)
+        except LookupError:
+            asked = None  # said below
+        if asked is not None and not asked.get("path") and not conductor.can_see(asked):
+            log(f"note: --see: {asked['name']} does not read pictures; it starts as usual")
+            see = False
+    args.see = see
+    if see and engine != "llama.cpp":
+        # (gpue-server reads text only)
+        log("note: --see: llama.cpp runs the model, as GPUEnsemble's own engine does not read pictures")
         engine = args.engine = "llama.cpp"
     own, auto = engine in ("own", "auto"), engine == "auto"
     engine_exe = None
@@ -830,6 +992,14 @@ def _up(args: argparse.Namespace) -> int:
             entries = load_catalog(args.catalog)
             candidates = evaluate(entries, devices, host, args.ctx)
             best = pick(candidates, args.min_speed)
+            if fortissimo:
+                # (a model already on this PC first: recommend.pick_downloaded_first)
+                ranked, best = best, pick_downloaded_first(candidates, args.min_speed,
+                                                           lambda e: find_local(e, args.dir) is not None)
+                if best is not None and ranked is not None and best is not ranked:
+                    log(f"note: Fortissimo mode starts {best.entry['name']}, which is on this PC; "
+                        f"{ranked.entry['name']} ranks higher and would be downloaded "
+                        f"(`{PROG} up --mode fortissimo --model {ranked.entry['id']}` starts that one)")
             log(format_table(candidates, best, args.ctx, args.min_speed))
             unread = unread_note(entries, candidates)
             if unread:
@@ -858,32 +1028,79 @@ def _up(args: argparse.Namespace) -> int:
                              + os.path.join(home_dir(), "engine"))
         log(f"model: {path}")
         model = _load_model(path)
+        plan_model = model  # (llama.cpp's plans: with the states MTP drafting keeps, when it drafts)
         _drive(args, host, path, log)
-        if fortissimo and mtp_choice != "off":
+        # --see: the model's projector, with its room kept free on the card llama-server loads it on, or on
+        # the CPU where the card has no room to spare (place_projector)
+        see_file, see_card, see_on_cpu = (projector_for(entry, path, args, log) if see else None), None, None
+        if see_file:
+            room = os.path.getsize(see_file) + conductor.PROJECTOR_WORK_BYTES
+            base_ctx = min(args.ctx, model.max_context or args.ctx)
+            devices, see_card, see_on_cpu = place_projector(
+                lambda cards: make_plan(model, cards, host, context=base_ctx, kv_type=args.kv,
+                                        chunk=getattr(args, "chunk", "auto")), devices, room)
+        # MTP by default: in Fortissimo mode, and for a catalog model marked "mtp": "auto" once its head is
+        # measured to help on one PC's cards too (none yet: Qwen4-35B-A3B with unsloth's head was faster on
+        # llama.cpp b13037, code 145 -> 224 tokens/s, but slower on the bundled b12375, 125 -> 115; see its
+        # _mtp_source). Never in Concerto mode, which serves several requests at once: there drafting cost
+        # more than it gave (4 requests at once on b13037: 349-360 -> 196-307 tokens/s in all).
+        catalog_mtp = entry is not None and entry.get("mtp") == "auto"
+        if mtp_choice is None:
+            mtp_choice = "auto" if fortissimo or catalog_mtp else "off"
+        reserve_head = fortissimo or (catalog_mtp and mtp_choice != "off")
+        if reserve_head and mtp_choice != "off" and host.disk_bandwidth:
+            # Not when experts are read from the model file: drafting checks several tokens at once, which reads
+            # more experts from the drive for every token kept, and the head takes RAM the experts would stay
+            # in. Flash-Next on one PC, 2026-12-09: 3.60 -> 1.87 and 3.85 -> 2.23 tokens/s with the head (about
+            # half of the drafts kept, 1.6 times the reading per token). Decided before the head is looked for,
+            # so that it is not downloaded for nothing.
+            try:
+                drive = make_plan(model, devices, host, context=min(args.ctx, model.max_context or args.ctx),
+                                  kv_type=args.kv, chunk=getattr(args, "chunk", "auto")).disk_bytes
+            except PlanError:
+                drive = 0  # (no plan at all: said below)
+            if drive:
+                log("note: generating without the MTP head: experts are read from the model file on the drive, "
+                    "where drafting ahead was measured to halve the speed")
+                mtp_choice = "off"
+        if reserve_head and mtp_choice != "off":
             # The model takes nearly all the room there is: keep the head's share free first, on this
             # PC's roomiest card and in its RAM, and place the layers in the rest.
             mtp_head = _mtp_head(mtp_choice, entry, path, args, log)
             if mtp_head is not None:
                 roomy_devices, roomy_host, mtp_card = mtp.reserve(devices, host, mtp_head)
+                # (and the copies of the recurrent layers' states that drafting keeps, on the layers' cards)
+                drafting_model = mtp.with_draft_states(model)
                 try:
-                    make_plan(model, roomy_devices, roomy_host, context=min(args.ctx, model.max_context or args.ctx),
-                              kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
+                    roomy = make_plan(drafting_model, roomy_devices, roomy_host, context=min(args.ctx, model.max_context or args.ctx),
+                                      kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
                 except PlanError:
                     log("note: generating without the MTP head: the model fits only with the room the head "
                         "would take")
                     mtp_head = mtp_card = None
                 else:
-                    devices, host = roomy_devices, roomy_host
+                    if roomy.disk_bytes:
+                        # (the head's room would push experts out of RAM into the file: as above)
+                        log("note: generating without the MTP head: with the room it takes, experts would be read "
+                            "from the model file on the drive")
+                        mtp_head, mtp_card, mtp_choice = None, None, "off"
+                    else:
+                        devices, host, plan_model = roomy_devices, roomy_host, drafting_model
+                        extra = mtp.draft_state_bytes(model)
+                        if extra:
+                            log(f"note: drafting ahead keeps {mtp.DRAFT_TOKENS} more copies of each recurrent layer's "
+                                f"state ({extra / 1024**3:.1f} GiB in all, on the cards that hold those layers); "
+                                "the plan counts them")
         if auto_ctx:
             # (llama.cpp's plan, also when the own engine is to run the model: llama.cpp takes over when it cannot)
-            plan = auto_context(model, devices, host, kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
+            plan = auto_context(plan_model, devices, host, kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
             args.ctx = plan.context
         else:
             if model.max_context and args.ctx > model.max_context:
                 log(f"note: context {args.ctx} is longer than {model.max_context}, the longest this model was trained "
                     f"for; using {model.max_context}")
                 args.ctx = model.max_context
-            plan = make_plan(model, devices, host, context=args.ctx, kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
+            plan = make_plan(plan_model, devices, host, context=args.ctx, kv_type=args.kv, chunk=getattr(args, "chunk", "auto"))
         # The card with the display is set to work now and then while tokens are generated, when the CPU
         # computes part of the model (cardkick). That takes some of the card's memory: plan again without it.
         kick_mode = ("off" if own or args.no_hold_clocks or getattr(args, "no_kick_clocks", False)
@@ -892,7 +1109,7 @@ def _up(args: argparse.Namespace) -> int:
         if kick_cards:
             roomy = cardkick.with_room(devices, kick_cards)
             try:
-                tight = make_plan(model, roomy, host, context=args.ctx, kv_type=args.kv,
+                tight = make_plan(plan_model, roomy, host, context=args.ctx, kv_type=args.kv,
                                   chunk=getattr(args, "chunk", "auto"))
             except PlanError:
                 kick_cards = []  # the model fits only with that memory: it matters more than the clocks
@@ -907,7 +1124,7 @@ def _up(args: argparse.Namespace) -> int:
             try:
                 mine = devices
                 runtime = engine_runtime_folders(engine_exe, lambda: installed() or setup(log=log))
-                if auto and not engine_runs(model.architecture):
+                if auto and not engine_runs(model.architecture) and model.architecture not in ENGINE_CHECKED_PLACED:
                     raise PlanError(f"it is not checked with {model.architecture} models yet (--engine own tries it)"
                                     if model.architecture in ENGINE_ARCHITECTURES
                                     else f"it does not read {model.architecture} models")
@@ -915,17 +1132,52 @@ def _up(args: argparse.Namespace) -> int:
                 word = ENGINE_ARCHITECTURES.get(model.architecture)
                 if word and word not in (features or set()):
                     raise PlanError(f"this gpue-server is an older build that does not read {model.architecture} models")
+                if model.tokenizer_pre in PRE_TOKENIZER_ALIASES and ENGINE_PRE_ALIAS not in (features or set()):
+                    raise PlanError(f"this gpue-server is an older build that does not read the "
+                                    f"'{model.tokenizer_pre}' tokenizer name")
                 if any(d.is_remote for d in devices) and (features is None or "rpc" not in features):
                     mine = [d for d in devices if not d.is_remote]
                     log("note: the own engine leaves the cards on other PCs unused: this gpue-server "
                         + ("did not say what it can do (--features)" if features is None
                            else "was built without GGML_RPC"))
+                # The model's own block that guesses one token ahead (qwen4exp files that carry it): on the
+                # card with the output when the cards have the room for it, else the model runs without it.
+                # By itself where it was measured to pay: a build that keeps the block's experts in RAM, on
+                # cards that do not hold all of the model's own experts. Two 8 GB cards, experiment 110:
+                # 36.6 / 38.6 / 36.2 tokens/s against 31.6 / 31.5 / 32.4 without the block (prose, code,
+                # prose), a 2000-token prompt read as fast. With the whole block on the card it cost two or
+                # three layers of experts and prose came out as fast or slower (experiments 107 and 109);
+                # with every expert on the cards it is not measured yet. Those two only when asked for
+                # (--mtp auto); never with --mtp off.
+                draft_host = ENGINE_DRAFT_HOST in (features or set())
+                asked = getattr(args, "mtp", None)
+                tries = [True, False] if engine_can_draft(model, features) and (
+                    asked == "auto" or (asked is None and draft_host)) else [False]
+                for draft in tries:
+                    try:
+                        if auto_ctx:
+                            # the own engine's longest context with the same placement as AUTO_CONTEXT_BASE tokens
+                            placement = engine_auto_context(model, mine, ram_bytes=host.ram_bytes or None, draft=draft,
+                                                            draft_host=draft_host)
+                        else:
+                            placement = engine_placement(model, mine, args.ctx, ram_bytes=host.ram_bytes or None,
+                                                         draft=draft, draft_host=draft_host)
+                    except PlanError:
+                        if not draft:
+                            raise
+                        continue
+                    if draft and asked is None and not placement.draft_host:
+                        continue  # (the whole block on a card: only when asked for)
+                    break
+                if auto and (not engine_runs(model.architecture, placement)
+                             or (not engine_runs(model.architecture) and len(mine) != len(devices))):
+                    # (a type taken by itself in the placement it was measured in only: Qwen4-35B-A3B with
+                    # part of its experts in RAM beside this PC's cards; with a card on another PC that
+                    # this build would leave unused, llama.cpp bundles them all)
+                    raise PlanError(f"it is checked with {model.architecture} models only where this PC's cards "
+                                    "hold most of the experts and the rest stay in RAM (--engine own tries it)")
                 if auto_ctx:
-                    # the own engine's longest context with the same placement as AUTO_CONTEXT_BASE tokens
-                    placement = engine_auto_context(model, mine, ram_bytes=host.ram_bytes or None)
                     args.ctx = placement.context
-                else:
-                    placement = engine_placement(model, mine, args.ctx, ram_bytes=host.ram_bytes or None)
                 command = engine_command(model, mine, args.ctx, threads=host.threads, placement=placement,
                                          gen_threads=None if getattr(args, "threads", None) else host.package_cores)
                 command.notes = []  # format_placement shows them
@@ -943,6 +1195,12 @@ def _up(args: argparse.Namespace) -> int:
         if auto_ctx:
             log(f"context: {args.ctx} tokens, the longest this PC holds at about the same speed as {AUTO_CONTEXT_BASE} "
                 f"(the model's own limit: {model.max_context or 'not known'}; --ctx N chooses)")
+        if see_file and see_card:
+            # (the context chosen since, or the room kept for the clocks, may have moved the first card)
+            first = next((s.device for s in plan.stages if s.n_layers), None)
+            if first != see_card:
+                see_card, see_on_cpu = None, (f"the final placement begins on {first or 'the CPU'}, not on the card "
+                                              "where its room was kept")
         if not own:
             if exe is None:
                 inst = installed() or setup(log=log)
@@ -950,8 +1208,8 @@ def _up(args: argparse.Namespace) -> int:
             command = llama_command(plan, model, devices, tool="server", threads=host.threads, ram_bytes=host.ram_bytes)
             if mtp_head is not None:
                 mtp_extra = _mtp_args(mtp_head, mtp_card, log)  # (its room was kept free before the plan)
-            elif not fortissimo:
-                mtp_extra = _mtp_extra(mtp_choice, entry, path, plan, devices, host, args, log)
+            elif not reserve_head:
+                mtp_extra = _mtp_extra(mtp_choice, entry, path, plan, devices, host, args, log, model)
     except KeyboardInterrupt:
         log("\nstopped; run up again to continue where it stopped")
         return 130
@@ -995,16 +1253,35 @@ def _up(args: argparse.Namespace) -> int:
         log("note: long chats are not carried on: this gpue-server cannot count tokens for the handoff "
             "(an older build)")
     server_host, server_port = "127.0.0.1", handoff.free_port()
+    gpus, pcs = _cards_running(mine if own else devices, None if own else plan)
+    about = handoff.setup_note(entry["name"] if entry else name, gpus, pcs)
     try:
         front = handoff.start_front((args.host, args.port), server_port, args.ctx, home_dir(), log,
-                                    page=enginepage.page(own), root=own, carry=carry)
+                                    page=enginepage.page(own, see=bool(see_file)), root=own, carry=carry, model=name,
+                                    setup=about)
     except OSError as e:
         log(f"error: this PC cannot listen on {args.host}:{args.port} ({e}); choose another --port")
         return 1
+    if path and (not own or "logit-bias" in (own_features or set())):
+        # Chinese/Korean words kept out of Japanese answers (llama-server, or a gpue-server that reads
+        # logit_bias: an older build ignores it)
+        front.foreign = runaway.ForeignTokens(path, log)
+    # an answer that ran away is cut and continued once: llama-server goes on writing an unfinished answer,
+    # gpue-server is asked to go on in a short user turn
+    front.resume = True
+    front.resume_turn = own
     if carry:
         log(f"note: long chats are carried on: past {handoff.Sizes.for_context(args.ctx).trigger_tokens} "
             "tokens the older part is summarized into a handoff memo (--no-handoff turns it off)")
     extra = ["--host", server_host, "--port", str(server_port), "-a", name]
+    if see_file:
+        # reads the pictures the user attaches in the chat page
+        extra += reader_args(see_file, f"{name} {path} {model.architecture}", args.extra)
+        log(f"note: pictures: the model reads the pictures attached in the chat page ({os.path.basename(see_file)})")
+        if see_card is None:
+            extra += ["--no-mmproj-offload"]
+            log(f"note: pictures: the picture reader runs on the CPU ({see_on_cpu}): reading a picture takes "
+                "longer, the answers keep their speed")
     if own:
         pass  # gpue-server keeps one conversation on the cards and nothing in RAM; its counters are always on
     elif any(not is_loopback(server) for server in command.rpc_servers) and not {"--cache-ram", "-cram"} & set(args.extra):
@@ -1041,7 +1318,8 @@ def _up(args: argparse.Namespace) -> int:
     boosted = boost.start_for(plan, devices, log) if args.boost else None
     run_path = None
     try:
-        info = (monitor.run_info_own(placement, devices, name, args.host, args.port) if own
+        info = (monitor.run_info_own(placement, devices, name, args.host, args.port,
+                                     estimate_seconds=plan.seconds_per_token if plan is not None else None) if own
                 else monitor.run_info(plan, devices, name, args.host, args.port))
         run_path = monitor.write_run(info)
     except OSError as e:
@@ -1090,6 +1368,20 @@ def _up(args: argparse.Namespace) -> int:
             args.ctx = None  # llama.cpp's plan picks the context again
         return _up(args)
     return code
+
+
+def _cards_running(devices, plan=None) -> tuple[list[str], int]:
+    """The cards that hold part of the model (those of ``plan``'s stages with layers, else all of ``devices``)
+    as people name them ("NVIDIA GeForce RTX 2080 SUPER", without llama.cpp's "GPU0"), and on how many PCs,
+    for the model's note on itself (``handoff.setup_note``)."""
+    used = {s.device for s in plan.stages if s.n_layers} if plan is not None else None
+    names, pcs = [], set()
+    for d in devices:
+        if d.ram or (used is not None and d.name not in used):
+            continue
+        names.append(re.sub(r"^GPU\d+\s+", "", d.name))
+        pcs.add(d.rpc.rpartition(":")[0] if d.rpc else "")
+    return names, len(pcs)
 
 
 class _Prefixed(LineLog):
@@ -1379,7 +1671,8 @@ def _up_conductor(args: argparse.Namespace, log) -> int:
         # --jinja: the model's own chat template, which carries tool calls (the conductor's way to ask)
         extra = ["--host", "127.0.0.1", "--port", str(m.port), "-a", m.name, "--jinja", "--metrics", *args.extra]
         if seat.mmproj:
-            extra[:0] = ["--mmproj", seat.mmproj]  # reads the pictures the user attaches
+            # reads the pictures the user attaches
+            extra[:0] = reader_args(seat.mmproj, f"{m.name} {m.model} {seat.path}", args.extra)
         log(f"starting {m.name}: " + command.shell(exe, model=seat.path, extra=extra))
 
         def member(seat=seat, command=command, extra=extra) -> None:
@@ -1415,8 +1708,18 @@ def _up_conductor(args: argparse.Namespace, log) -> int:
             # long chats are carried on with the conductor's own model writing the memo
             talk = handoff.Handoff(handoff.Backend("127.0.0.1", team.conductor.port),
                                    handoff.Store(handoff.memo_folder(home_dir())), args.ctx, shared.say)
+        chats = chatstore.Store(chatstore.folder_of(home_dir()))
+        # Cadenza: the conductor may speak first (off until the user turns it on in the chat page)
+        aria = None
+        if preview.CADENZA:  # not in the public release yet (preview.py)
+            aria = cadenza.Cadenza(home_dir(), cadenza.llama_ask(team.conductor.port),
+                                   busy=lambda: "the team is at work" if orchestra.board.active else None,
+                                   chats=chats, page_url=f"http://127.0.0.1:{args.port}/chat",
+                                   model=debate.model_name(team.conductor.model), mode="concerto", log=shared.say)
         gateway = conductor.make_gateway(orchestra, args.host, args.port, ready, log=shared.say, handoff=talk,
-                                         chats=chatstore.Store(chatstore.folder_of(home_dir())), home=home_dir())
+                                         chats=chats, home=home_dir(), cadenza=aria)
+        if aria is not None:
+            aria.start()
     except OSError as e:
         stop.set()
         log(f"error: port {args.port}: {e}")
@@ -1576,13 +1879,27 @@ def _state(args: argparse.Namespace) -> int:
             return {"members": [], "error": str(e), "better": []}
         return conductor.team_state(chosen, picks, pcs, better)
 
+    local_paths = {e["id"]: find_local(e, args.dir) for e in entries}
+    # --fortissimo (the app asks when that mode is chosen): the model `up --mode fortissimo` would start
+    # by itself, planned once more with the drive the models are on (experts may stay in their file).
+    # The RAM that other PCs lend is not asked for here, so with lenders the start may pick a larger one.
+    fortissimo_pick = None
+    if getattr(args, "fortissimo", False) and preview.FORTISSIMO:
+        f_host = dataclasses.replace(host)
+        f_args = argparse.Namespace(pool_ram=True, disk_gbs=getattr(args, "disk_gbs", None))
+        _drive(f_args, f_host, diskprobe.largest_gguf(args.dir or models_dir()), notes.append)
+        f_candidates = evaluate(entries, devices, f_host, args.ctx) if f_host.disk_bandwidth else candidates
+        fortissimo_pick = pick_downloaded_first(f_candidates, FORTISSIMO_MIN_SPEED,
+                                                lambda e: local_paths.get(e["id"]) is not None)
     state = appstate.build(
-        every, host, candidates, best, skipped=skipped,
-        local_paths={e["id"]: find_local(e, args.dir) for e in entries},
+        every, host, candidates, best, skipped=skipped, fortissimo_pick=fortissimo_pick,
+        local_paths=local_paths,
         workers=[(w, is_this_pc(w)) for w in found],
         context=args.ctx, home=home_dir(), models_dir=args.dir or models_dir(),
         llama_cpp=installed() is not None, notes=notes, team=team if preview.CONCERTO else None,
         own_engine=bool(os.environ.get("GPUENSEMBLE_ENGINE_EXE") or find_engine(home_dir())))
+    state["app_version"] = __version__
+    state["latest"] = updates.notice()  # a newer GPUEnsemble that is out, from `catalog --update`'s check
     out = json.dumps(state, ensure_ascii=False, indent=1)
     # The app reads UTF-8 whatever the console's code page is.
     sys.stdout.buffer.write(out.encode("utf-8") + b"\n")
@@ -1710,15 +2027,21 @@ def load_team_file(path: str, entries: list[dict], base_port: int):
 
 def _catalog(args: argparse.Namespace) -> int:
     if args.add:
+        local = catalogs.is_local_path(args.add)
+        before = {e.get("id") for e in catalogs.mine()}
         try:
-            entry, notes = catalogs.add_mine(args.add, args.quant, args.name)
+            entry, notes = catalogs.add_local(args.add, args.name) if local else \
+                catalogs.add_mine(args.add, args.quant, args.name)
         except (LookupError, ValueError, OSError) as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
-        print(f"added {entry['id']}: {entry['name']} from {entry['hf_repo']}, {entry['file_gib']:.1f} GiB")
+        # (the same file or repository again keeps its id: say so instead of "added" a second time)
+        said = "already on this PC's list, read again:" if entry["id"] in before else "added"
+        print(f"{said} {entry['id']}: {entry['name']} from {entry.get('hf_repo') or entry['path']}, "
+              f"{entry['file_gib']:.1f} GiB")
         for n in notes:
             print(f"note: {n}")
-        print(f"  `{PROG} up --model {entry['id']}` downloads and starts it")
+        print(f"  `{PROG} up --model {entry['id']}` " + ("starts it" if local else "downloads and starts it"))
         return 0
     if args.remove:
         if not catalogs.remove_mine(args.remove):
@@ -1727,6 +2050,7 @@ def _catalog(args: argparse.Namespace) -> int:
         print(f"removed {args.remove} from this PC's list (a downloaded file is kept)")
         return 0
     if args.update:
+        updates.check()  # (the app runs this at each start: whether a newer GPUEnsemble is out, for Home)
         return catalogs.update(discover=not args.no_discover)
     checked = catalogs.checked_list()
     found = sum(1 for e in catalogs.load_all() if e.get("new"))
@@ -1735,13 +2059,27 @@ def _catalog(args: argparse.Namespace) -> int:
     added = catalogs.mine()
     print(f"added on this PC: {len(added)} models ({catalogs.mine_path()})")
     for e in added:
-        print(f"  {e['id']}: {e['hf_repo']} {e['hf_quant']}")
+        print(f"  {e['id']}: " + (f"{e['hf_repo']} {e['hf_quant']}" if e.get("hf_repo") else str(e.get("path"))))
     return 0
 
 
 def _models(args: argparse.Namespace) -> int:
-    print(f"models folder: {args.dir or models_dir()}")
     entries = load_catalog(args.catalog)
+    if getattr(args, "delete", None):
+        try:
+            entry = _find_entry(args.delete, args.catalog)
+            removed, freed = hub.delete_local(entry, args.dir, keep=entries)
+        except (LookupError, OSError) as e:
+            # (Windows: a file that a running model holds open cannot be deleted)
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        if not removed:
+            print(f"{entry['name']} is not downloaded in {args.dir or models_dir()}; nothing deleted")
+            return 0
+        size = f"{freed / GIB:.1f} GiB" if freed >= 0.1 * GIB else f"{freed / 1024**2:.0f} MiB"
+        print(f"deleted {entry['name']}: {len(removed)} file(s), {size} freed")
+        return 0
+    print(f"models folder: {args.dir or models_dir()}")
     sources = [f"{e.get('hf_repo', '-')} {e.get('hf_quant', '')}".strip() for e in entries]
     width = max(len(s) for s in sources + ["source"])
     id_width = max(len(e["id"]) for e in entries + [{"id": "id"}])
@@ -1770,12 +2108,13 @@ def _break_is_ctrl_c() -> None:
 
 def _description() -> str:
     """The module's text for --help, without the commands of features the release leaves out (preview.py)."""
-    if preview.CONCERTO:
+    if preview.CONCERTO and preview.FORTISSIMO:
         return __doc__
     out, skip = [], False
     for line in __doc__.splitlines():
         if line.startswith("    ") and not line.startswith("     "):
-            skip = line.split()[0] == "team" or line.strip().startswith("up --mode conductor")
+            skip = (not preview.CONCERTO and (line.split()[0] == "team" or line.strip().startswith("up --mode conductor"))) \
+                or (not preview.FORTISSIMO and line.strip().startswith("up --mode fortissimo"))
         if not skip:
             out.append(line)
     return "\n".join(out)
@@ -1854,8 +2193,9 @@ def main(argv: list[str] | None = None) -> int:
                            "repository, new models found on Hugging Face, and the start of each one's file")
     p_cat.add_argument("--update", action="store_true", help="fetch and read (without it: show where the list is)")
     p_cat.add_argument("--no-discover", action="store_true", help="do not look for new models on Hugging Face")
-    p_cat.add_argument("--add", metavar="REPO", help="put a model from Hugging Face on this PC's own list: "
-                       "owner/name, or a link to the repository or to one of its .gguf files")
+    p_cat.add_argument("--add", metavar="REPO|FILE", help="put a model on this PC's own list: one from Hugging Face "
+                       "(owner/name, or a link to the repository or to one of its .gguf files), or a .gguf file "
+                       "that is on this PC already (it stays where it is)")
     p_cat.add_argument("--quant", help="the quantization to take with --add (default: the one in the file "
                        "link, else Q4_K_M)")
     p_cat.add_argument("--name", help="the name shown for a model added with --add")
@@ -1865,6 +2205,8 @@ def main(argv: list[str] | None = None) -> int:
     p_pull = sub.add_parser("pull", help="download a catalog model from Hugging Face")
     p_pull.add_argument("model_id", help="catalog id, as `models` or `recommend` lists it")
     p_list = sub.add_parser("models", help="list the catalog and what is downloaded")
+    p_list.add_argument("--delete", metavar="ID", help="delete a downloaded model's files from the models folder "
+                        "(also one still downloading); another quantization in the same folder is kept")
     for p in (p_pull, p_list):
         p.add_argument("--dir", default=None,
                        help="models folder (default: GPUENSEMBLE_HOME\\models, else %%LOCALAPPDATA%%\\GPUEnsemble\\models "
@@ -1898,11 +2240,13 @@ def main(argv: list[str] | None = None) -> int:
                       help="CPU threads for the model (-t; default: every logical processor of this PC; the own engine "
                            "then generates with the cores of one processor)")
     p_up.add_argument("--engine", choices=["llama.cpp", "own", "auto"], default="llama.cpp",
-                      help="what runs the model: llama.cpp (default), or own = GPUEnsemble's own engine (experimental: "
-                           "gpt-oss on this PC's NVIDIA cards, faster on long prompts, slower at generating; a card on "
+                      help="what runs the model: llama.cpp (default), or own = GPUEnsemble's own engine (beta: "
+                           "gpt-oss and Qwen-family models on this PC's NVIDIA cards; it reads long prompts faster, "
+                           "and how fast it generates depends on the model; a card on "
                            "another PC is used too when gpue-server was built with GGML_RPC), or auto = the own "
                            "engine when a gpue-server is on this PC and can run the model, llama.cpp otherwise "
-                           "and when the engine does not start (the app's choice for gpt-oss models)")
+                           "and when the engine does not start (the app's choice for gpt-oss models, and for "
+                           "Qwen4-35B-A3B where this PC's cards hold most of its experts and the rest stay in RAM)")
     p_up.add_argument("--engine-exe", default=None,
                       help="with --engine own or auto: path of gpue-server (default: the GPUENSEMBLE_ENGINE_EXE "
                            "variable, then gpue-server in the engine folder of the GPUEnsemble home)")
@@ -1941,14 +2285,25 @@ def main(argv: list[str] | None = None) -> int:
                       help="boost mode: lock the graphics clocks of this PC's cards that run the model (nvidia-smi "
                            "-lgc) until it stops, so that they do not slow down while they wait; asks for "
                            "administrator rights; Windows; more power")
+    p_up.add_argument("--see", action="store_true",
+                      help="let the model read pictures attached in the chat page, when it can: its picture reader "
+                           "(projector, mmproj) is downloaded and loaded with it. It takes its file size and about "
+                           "0.3 GiB more of the first card where the model keeps its speed beside it; on a card "
+                           "without that room it runs on the CPU, where the answers keep their speed and each "
+                           "picture takes some 15 s to read (llama.cpp only; not in Fortissimo mode)")
     p_up.add_argument("--mtp", choices=["auto", "off"], default=None,
                       help="draft a few tokens ahead with the model's MTP head and let the model check them in one "
                            "pass (llama.cpp --spec-type draft-mtp): auto downloads the head when the model's "
                            "repository has one (asks first) and uses it when this PC has room (its experts stay in "
                            "RAM, about 3.4 GiB for Qwen3.8-Flash-Next, the rest takes about 1 GiB of a card); "
                            "the answers stay the same. Measured with Flash-Next on three PCs: 1.2-1.7x faster "
-                           "generating (default off: not measured yet with the whole model on one PC's cards; "
-                           "auto with --mode fortissimo, where every token waits for other PCs)")
+                           "generating. Default: auto with --mode fortissimo, where every token waits for other "
+                           "PCs, and for the catalog's models marked for it; off otherwise (with the whole model "
+                           "on one card it can be slower: Qwen4-35B-A3B on an RTX 4090, prose 126 -> 70 tokens/s). "
+                           "With --engine own, the block inside the model's own file is used (qwen4exp files "
+                           "that carry it; nothing is downloaded): by itself when the cards do not hold all of "
+                           "the model's experts (the block's then stay in RAM too), with auto whenever the "
+                           "cards have the room for it, with off never")
     p_up.add_argument("extra", nargs="*", help="extra arguments passed to llama-server (after --)")
     concerto: list[argparse.ArgumentParser] = []
     modes = ["ensemble"] + (["conductor"] if preview.CONCERTO else []) + (["fortissimo"] if preview.FORTISSIMO else [])
@@ -2019,6 +2374,10 @@ def main(argv: list[str] | None = None) -> int:
         p_check.add_argument("--skip-gpu", action="append", metavar="NAME",
                              help="as given to the `state` it follows (another set of cards needs `state` again)")
         p_check.add_argument("--remote", action="append", metavar="FILE|auto", help="as given to the `state` it follows")
+    if preview.FORTISSIMO:
+        p_state.add_argument("--fortissimo", action="store_true",
+                             help="also tell the model `up --mode fortissimo` would start by itself "
+                                  "(fortissimo_pick; planned with this PC's drive, a second pass over the list)")
     for p in (p_plan, p_args, p_run, p_rec, p_up, p_state, *concerto):
         p.add_argument("--remote", action="append", metavar="FILE|auto",
                        help="GPUs on another PC: a file as `worker` prints it, or auto to find workers started "

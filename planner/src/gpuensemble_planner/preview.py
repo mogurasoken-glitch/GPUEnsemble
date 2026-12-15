@@ -8,3 +8,5 @@ stays, but the command line, ``state`` and the Windows app no longer offer them.
 CONCERTO = True
 # Fortissimo mode (``up --mode fortissimo``, ``worker --lend-ram``, ``--pool-ram``): other PCs' RAM too.
 FORTISSIMO = True
+# Cadenza (Aria speaks first in the chat pages). Off: no Cadenza object, so the page hides its button.
+CADENZA = False

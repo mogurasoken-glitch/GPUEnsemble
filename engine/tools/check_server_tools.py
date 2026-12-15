@@ -97,6 +97,8 @@ def joined_stream(events):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", required=True)
+    parser.add_argument("--no-hold", action="store_true",
+                        help="with --scripted qwen: the server runs with GPUE_THINK_NO_EOS=0")
     parser.add_argument("--scripted", choices=["qwen", "gpt-oss"])
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--max-tokens", type=int, default=None)
@@ -179,6 +181,43 @@ def main():
             assert msg["content"].startswith("The weather is fine."), msg
             return note
         case("tools offered, a plain answer", no_call)
+
+        if qwen:
+            def no_end_after_thinking():
+                # the model wants to stop right behind its thinking: the server holds the end until
+                # something of an answer is there (GPUE_THINK_NO_EOS=0 on the server turns this off)
+                status, answer = ask({"messages": WEATHER, "max_tokens": 24}, "<think>\nLet me think.\n</think>\n\n")
+                assert status == 200, "status %s: %s" % (status, str(answer)[:300])
+                msg = answer["choices"][0]["message"]
+                held = answer.get("timings", {}).get("gpue_end_held_n")
+                if args.no_hold:
+                    assert not (msg.get("content") or "").strip(), msg
+                    return "the end was not held, as asked"
+                assert held and held >= 1, "gpue_end_held_n is %s" % held
+                assert (msg.get("content") or "").strip(), msg
+                assert msg.get("reasoning_content", "").strip() == "Let me think.", msg
+                return "the end was held %d times" % held
+            case("no end of the answer right after the thinking", no_end_after_thinking)
+
+        def banned_token():
+            # logit_bias (GPUEnsemble's chat proxy bans other languages' tokens so): a banned token never
+            # comes, even where the model is made to prefer it; both of llama-server's forms
+            req = urllib.request.Request(args.url.rstrip("/") + "/tokenize",
+                                         data=json.dumps({"content": " fine"}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=args.timeout) as r:
+                ids = json.loads(r.read())["tokens"]
+            assert len(ids) == 1, ids
+            note = None
+            # (-10000: the test makes the model prefer a token by +1000 over the rest)
+            for bias in ([[ids[0], -10000.0]], {str(ids[0]): False}):
+                msg, _, note = message({"messages": WEATHER, "logit_bias": bias}, text)
+                content = msg.get("content") or ""
+                assert content and " fine" not in content, msg
+            msg, _, _ = message({"messages": WEATHER, "logit_bias": [[ids[0], 0.0]]}, text)
+            assert " fine" in (msg.get("content") or ""), msg
+            return note
+        case("a token banned with logit_bias does not come", banned_token)
 
         def held_to_schema():
             # the model wants "kelvin"; the tool's schema allows "c" and "f"

@@ -11,9 +11,12 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace gpue {
@@ -92,6 +95,10 @@ struct hparams {
     // its last whole block.
     int32_t qsa_ratio = 0, qsa_top_k = 0, idx_dim = 0, idx_heads = 0;
     int64_t ple_history() const { return (int64_t) (ple_kernel - 1) * ple_ngram; }  // tokens the convolution looks back
+    // qwen4exp: one more block after the model's own that drafts the token after the next one (llama.cpp's
+    // MTP, see model::draft_layer). n_draft is 1 when the file has it; draft_qsa: its attention picks blocks.
+    int32_t n_draft = 0;
+    bool    draft_qsa = false;
 
     bool    recurrent() const { return std::find(is_recr.begin(), is_recr.end(), true) != is_recr.end(); }
     bool    recr(int il) const { return il < (int) is_recr.size() && is_recr[il]; }
@@ -139,6 +146,12 @@ struct layer {
     // qwen35moe: one more feed-forward block that every token passes, beside the picked experts, with a gate of its own
     ggml_tensor * ffn_gate_inp_shexp = nullptr;
     ggml_tensor * ffn_gate_shexp = nullptr, * ffn_up_shexp = nullptr, * ffn_down_shexp = nullptr;
+    // A layer whose experts are in RAM may keep the experts most tokens pick on its device as well
+    // (placement::hot): three tables of those experts alone, and for every expert its place in them
+    // (-1: only in RAM). A generated token then computes the picked experts that are in the tables on
+    // the device and only the others on the CPU (see moe in forward.cpp).
+    ggml_tensor * hot_gate_exps = nullptr, * hot_up_exps = nullptr, * hot_down_exps = nullptr;
+    std::shared_ptr<std::vector<int32_t>> hot_slot;
 };
 
 // Every weight of a layer but its experts (or feed-forward block), as the addresses of the pointers.
@@ -151,8 +164,20 @@ inline std::vector<ggml_tensor **> small_tensors(layer & l) {
             &l.hc_attn_norm, &l.hc_attn_up, &l.hc_attn_down, &l.hc_attn_inject, &l.hc_attn_down_inject,
             &l.hc_ffn_norm, &l.hc_ffn_up, &l.hc_ffn_down, &l.hc_ffn_inject, &l.hc_ffn_down_inject,
             &l.idx_q, &l.idx_k, &l.idx_q_norm, &l.idx_k_norm,
-            &l.ple_table, &l.ple_key, &l.ple_value, &l.ple_norm_key, &l.ple_norm_query, &l.ple_norm_conv, &l.ple_conv1d};
+            &l.ple_key, &l.ple_value, &l.ple_norm_key, &l.ple_norm_query, &l.ple_norm_conv, &l.ple_conv1d};
 }
+// (not among them: ple_table. The n-gram table of a real file is tens of GB, of which a token reads a few
+// rows, so it stays pages of its file wherever its layer goes.)
+
+// One more file of a model that comes as several (name-00002-of-00003.gguf ...), mapped like the first.
+struct file_part {
+    std::string           path;
+    gguf_context *        gguf   = nullptr;
+    ggml_context *        ctx    = nullptr;
+    ggml_backend_buffer_t buffer = nullptr;
+    void *                map    = nullptr;
+    size_t                map_size = 0;
+};
 
 // A model file mapped into memory: the tensors point into the mapping (nothing is copied).
 struct model {
@@ -161,7 +186,15 @@ struct model {
     ggml_tensor *        output_norm = nullptr;
     ggml_tensor *        output      = nullptr;
     ggml_tensor *        hc_head_norm = nullptr, * hc_head_down = nullptr, * hc_head_up = nullptr;  // qwen4exp: in place of output_norm
-    std::vector<layer>   layers;
+    std::vector<layer>   layers;              // n_layer of them, then the draft block when the file has one
+    // The draft block (hparams::n_draft): a layer with the usual attention and experts that reads the
+    // residual streams the model's last layer left for a token (before the output mixer) and the embedding
+    // of the token that was sampled next, and gives the logits of the token after that one. eh_proj
+    // ([2 * n_embd, n_embd]) reads the two, each after a norm of its own; the block has its own output mixer.
+    ggml_tensor *        nextn_eh_proj = nullptr, * nextn_enorm = nullptr, * nextn_hnorm = nullptr;
+    ggml_tensor *        nextn_head_norm = nullptr, * nextn_head_down = nullptr, * nextn_head_up = nullptr;
+    bool has_draft() const { return hp.n_draft > 0; }
+    const layer & draft_layer() const { return layers[(size_t) hp.n_layer]; }
 
     gguf_context *        gguf   = nullptr;
     ggml_context *        ctx    = nullptr;  // tensor headers
@@ -169,6 +202,23 @@ struct model {
     void *                map    = nullptr;
     std::string           path;               // the file, for load_into_ram
     size_t                map_size = 0;
+    std::vector<file_part> parts;             // the other files of a split model
+
+    // The n-gram table's own view of its file, once load_into_ram has let go of the rest (see small_tensors).
+    ggml_backend_buffer_t table_buffer = nullptr;
+    void *                table_map    = nullptr;
+    size_t                table_map_size = 0;
+
+    // Whether t is a weight still read through a mapping of its file (or, after load_into_ram, in the
+    // host memory that took the mapping's place).
+    bool in_file_buffer(const ggml_tensor * t) const {
+        if (t == nullptr || t->buffer == nullptr) return false;
+        if (t->buffer == buffer) return true;
+        for (const file_part & p : parts) {
+            if (t->buffer == p.buffer) return true;
+        }
+        return false;
+    }
 
     // Set by place_model. layer_device[il] is the index (into the device list given to place_model) of
     // the device that holds layer il, or -1 for the host; entry n_layer is the output norm and matrix.
@@ -189,7 +239,20 @@ void load_model(const std::string & path, model & m);
 struct placement {
     std::vector<int>  layer_device;     // per layer and one more entry for the output: device index or -1
     std::vector<bool> experts_on_host;  // per layer: keep the expert matrices and biases in RAM
+    // per layer whose experts stay in RAM (empty: none): the experts its device gets a copy of (see layer::hot_slot)
+    std::vector<std::vector<int32_t>> hot;
+    // the draft block (model::draft_layer) goes to the device of the output, experts and all; else it
+    // stays in the file (a session can still compute it on the host)
+    bool draft = false;
+    // ... but its expert matrices stay in RAM, as those of a layer with experts_on_host (the block's
+    // experts are about as large as two layers' on the real file, and are picked once a guess)
+    bool draft_experts_on_host = false;
 };
+
+// For placement::hot: the n experts of each layer with experts_on_host that were picked most often
+// according to `stats` (a file GPUE_EXPERT_STATS wrote; empty, or a layer it does not name: the first n).
+std::vector<std::vector<int32_t>> hot_experts(const model & m, const std::vector<bool> & experts_on_host, int n,
+                                              const std::string & stats);
 
 // Copies the weights of the placed layers to their devices. Call once, before any session is made.
 // The devices must outlive the model.
@@ -209,6 +272,7 @@ struct direct;  // one graph over all layers, kept from call to call (forward.cp
 // One conversation: remembers the keys and values of the tokens read so far, so that each call computes
 // only the new tokens. Reading a prompt in chunks, then generating token by token, is a series of decode calls.
 struct kept_states;
+struct state_backs;
 
 class session {
 public:
@@ -236,7 +300,27 @@ public:
     int  can_rewind(int n_past) const;
     void remember();  // keeps the recurrent state of this position (nothing to do for other models)
 
+    // The draft block (a model that has one, see model::draft_layer). After enable_draft, decode also keeps
+    // what the block reads of the tokens it was given: hidden() is n_act numbers for each token of the last
+    // decode. The block has keys and values of its own, one row per position: draft(tokens, h) reads
+    // positions draft_past().. on, where position p takes token p and the hidden row of token p - 1 (zeros
+    // for position 0), and returns the logits of the token after the next (of the last position, or of
+    // all). So after decode read tokens up to position q and token q + 1 was sampled, draft({that token},
+    // hidden row of q) gives the logits of token q + 2.
+    void enable_draft();
+    const std::vector<float> & hidden() const;
+    // own: also the block's own row of the last position, which a chained guess reads in place of the model's
+    std::vector<float> draft(const std::vector<int32_t> & tokens, const std::vector<float> & h, bool all_logits = false,
+            std::vector<float> * own = nullptr);
+    int  draft_past() const { return n_draft_past_; }
+    void draft_rewind(int n_past);
+
 private:
+    std::unique_ptr<struct drafter> drafter_;
+    int                        n_draft_past_ = 0;
+    int                        draft_threads_ = 1;
+    std::vector<ggml_backend_t> draft_devices_;
+    bool                       draft_f16_ = false;
     const model &              m_;
     int                        n_ctx_  = 0;
     int                        n_past_ = 0;
@@ -269,12 +353,31 @@ struct run_times {
     std::atomic<int64_t> small_n[4] = {};
 };
 run_times & run_time_totals();
+// picked experts of generated tokens so far that were in a device's tables (layer::hot_slot), and that were only in RAM
+void hot_counts(int64_t & hits, int64_t & misses);
+
+// (split.h) GPUE_SPLIT has groups of processors compute a generated token's experts in RAM; the time spent
+// there so far; and the experiment that leaves out the experts a token picked `rank`-th or later (0: none).
+bool    split_on();
+int64_t split_ns();
+void    split_tail_rank(int rank);
+int     split_tail_rank();
+int64_t split_tail_skipped();
 
 // Per-operation times, for finding where a token's time goes (gpue-compare --profile). While on, graphs
 // compute one node at a time and wait for the device after each, so the whole is slower than usual;
 // compare the shares, not the totals. op_profile_node is the scheduler's eval callback (user_data unused).
 void op_profile(bool on);
 bool op_profile_node(struct ggml_tensor * t, bool ask, void * user_data);
+
+// GPUE_TRACE=1 (gpue-compare prints the result): what each layer hands on, kept by name as the graphs are
+// computed, to find the first place where the engine and llama.cpp differ. The names are llama.cpp's
+// ("hc_combine-3", "ffn_out-3", "l_last-3", "l_out-3"). trace_node is an eval callback for either side;
+// user_data is the map to fill.
+using trace_map = std::map<std::string, std::vector<float>>;
+bool trace_on();
+trace_map & engine_trace();
+bool trace_node(struct ggml_tensor * t, bool ask, void * user_data);
 void op_profile_print(const char * title);  // prints and clears
 
 // The staged executor: the layers are cut into stages where the device changes, and each stage has its
@@ -290,7 +393,10 @@ public:
     // The stages on one device share its scheduler, ring and one worker thread. With the layers placed on
     // two devices in turn, one device computes a layer while the other takes in the next layer's experts.
     pipeline(const model & m, int n_ctx, int n_threads, const std::vector<ggml_backend_t> & devices = {},
-             bool op_offload = false, int ring_slots = 0, int min_batch = 600, bool kv_f16 = false);
+             bool op_offload = false, int ring_slots = 0, int min_batch = 600, bool kv_f16 = false, int state_back = 1);
+    // state_back: how many tokens back the recurrent layers' states are kept by a step of a few tokens
+    // (1, or 2 for steps with two guesses: see step_back; each recurrent layer's states take one more
+    // row for it).
     // kv_f16: the keys and values are kept in 16-bit, as llama.cpp keeps them. Flash attention reads
     // them in 16-bit anyway, so with it the results are the same, the memory is half, and nothing is
     // converted again for every token.
@@ -345,11 +451,60 @@ public:
     // The keep-awake threads (the experiment GPUE_AWAKE, when it is set) work or rest.
     void keep_awake(bool on);
 
+    // The draft block of a model that has one (model::draft_layer; see `speculation` for its use). After
+    // enable_draft (before the first token is read) the pipeline keeps what the block reads of the tokens
+    // it decodes. draft(pending): the model has read n_past() tokens and `pending` are the next ones, not
+    // read yet (the last of them was just sampled); returns the block's logits for the token after them,
+    // or nothing when it cannot tell. The block's own cache follows by itself, also through rewind.
+    // A decode of two or three tokens (in one chunk) also keeps the state before its last token: step_back()
+    // then makes the pipeline one that has not read that token, without reading anything again
+    // (can_step_back: right after such a decode only). A decode of three tokens by a pipeline made with
+    // state_back 2 also keeps the state before its last two: step_back(2).
+    // draft_more(guess), right after draft(pending) gave its logits: the block's logits for the token
+    // after `guess`, were it the token after the pending ones. The block reads its own output of the
+    // step before in place of the model's (as llama.cpp's draft-mtp chains its guesses); what it writes
+    // to its cache for that position is written again when the model has read the token there.
+    void enable_draft();
+    bool has_draft() const { return drafter_ != nullptr; }
+    std::vector<float> draft(const std::vector<int32_t> & pending, bool more = false);  // more: draft_more may follow
+    std::vector<float> draft_more(int32_t guess);
+    // The way one token back alone, without the block (a model that has none, or does not use it): for
+    // guesses that come from elsewhere (speculation::copy_min). Before the first token is read; enable_draft
+    // includes it.
+    void enable_steps();
+    bool has_steps() const { return backs_ != nullptr; }
+    // the tokens read so far (the first n_past() of them)
+    const std::vector<int32_t> & tokens() const { return seen_; }
+    // The state of a conversation as a file, so that going back to it later needs no reading again (after
+    // Strata's session files). state_position(): the position that can be saved, the remembered one for a
+    // model with recurrent layers and n_past() otherwise (0 or less: none). save_state writes the tokens
+    // before `at` (state_position() when below 0; a model without recurrent layers can save any position
+    // it has read), their keys and values, the recurrent states and the draft block's part (when the row
+    // the block reads next is still there); false when there is nothing to save or the file cannot be
+    // written. load_state: when the file is of this model (`tag`, the caller's name for it) and its tokens
+    // are the start of `prompt` with at least one more to read, the pipeline becomes one that has read them
+    // and remembers that position; returns the position, -1 when the file does not fit (nothing was
+    // touched; also a file without the block's part for a pipeline with the block), 0 when it was cut
+    // short (back at the start).
+    int  state_position() const;
+    bool save_state(const std::string & path, uint64_t tag, int at = -1);
+    int  load_state(const std::string & path, uint64_t tag, const std::vector<int32_t> & prompt);
+    // for tests: a recurrent layer's two states as they are now, one after the other (empty for other layers)
+    std::vector<float> state_now(int il);
+    bool can_step_back(int n = 1) const;
+    void step_back(int n = 1);
+    int  state_back() const { return state_back_; }
+    // what the block's calls took so far, in ns: setting its inputs, computing and fetching its logits;
+    // and the positions it read
+    void draft_times(int64_t & in_ns, int64_t & run_ns, int64_t & n_read) const;
+    int  n_ctx() const { return n_ctx_; }
+
 private:
     struct stage;
     struct job {
         std::vector<int32_t> tokens;   // for the first stage
         std::vector<float>   act;      // for the others; the last stage leaves its result here
+        std::vector<float>   hidden;   // with the draft block: what it reads of the chunk's tokens (the last stage leaves it)
         int64_t              n_past = 0;
         bool                 last_only = false;
         bool                 stop = false;
@@ -360,6 +515,8 @@ private:
     void push(size_t i, job && j);
     void release();
     bool streams(const stage & s, const job & j) const;
+    bool fits(int count, int64_t at, bool last_only);
+    int  fitting_chunk(int n, int chunk, bool all_logits);
     struct gen_plan;
     void sync_kv(bool to_gen);
     void kv_home();
@@ -379,6 +536,9 @@ private:
     int64_t                             next_id_    = 1;
     bool                                flash_      = false;
     std::unique_ptr<direct>             small_;        // for a few tokens: one graph over all layers
+    std::vector<std::unique_ptr<direct>> small_more_;  // with the draft block: the same for two and for three tokens
+    std::vector<ggml_backend_t>         devices_;
+    bool                                op_offload_ = false;
     int                                 small_max_ = 1 << 30;  // the most tokens it is tried for (0: it failed)
     std::unique_ptr<gen_plan>           gen_;          // generation on one device (generate_on)
     int64_t                             last_token_ns_ = 0;  // when the last generated token was through (0: another chunk since)
@@ -393,6 +553,109 @@ private:
     int                                 kept_at_ = -1;  // remember(): position and copies of the recurrent states
     std::shared_ptr<struct kept_states> states_;
     std::vector<int32_t>                seen_;          // the tokens read so far (a model that hashes token n-grams reads them)
+    // the draft block (see enable_draft in forward.cpp)
+    void hidden_zero();
+    void hidden_add(int at, const std::vector<int32_t> & tokens, const std::vector<float> & rows);
+    std::vector<float> hidden_row(int at) const;
+    std::vector<float> draft_read(const std::vector<int32_t> & all, int read, bool more = false);
+    std::unique_ptr<struct drafter>     drafter_;
+    std::shared_ptr<struct state_backs> backs_;
+    int                                 back_at_ = -1;   // step_back(): the position one token back (-1: nowhere)
+    int                                 back_n_ = 0;     // how many tokens back the last decode left a way
+    int                                 state_back_ = 1;
+    std::vector<float>                  chain_h_;       // draft(): the block's own row of its last position
+    int                                 chain_at_ = -1; // and the position after it (-1: none), for draft_more
+    bool                                draft_f16_ = false;
+    std::vector<int32_t>                draft_seen_;    // the tokens of the positions the block's cache holds
+    int                                 h_base_ = -1;   // the position of the first row of h_rows_
+    std::vector<int32_t>                h_tok_;         // per row: the token of its position
+    std::vector<float>                  h_rows_;
+    std::vector<float>                  kept_h_;        // remember(): the row before the remembered position
+    bool                                h_lost_ = false;
+    // The positions the block reads at once when it catches up with a prompt. Its graph for 1024 positions
+    // took 230 MiB on the block's card, which a card filled by the planner did not have (two 8 GB cards,
+    // context 16384, experiment 114); the block is one layer, so reading fewer at a time costs little.
+    // (GPUE_DRAFT_STEP sets it; it is halved when a graph still does not fit.)
+    int                                 draft_step_ = 256;
+};
+
+// the tokens of a file that pipeline::save_state wrote with this tag; empty when it is not one
+std::vector<int32_t> state_file_tokens(const std::string & path, uint64_t tag);
+
+// Generation with the draft block: every step the block guesses the token after the next, the model
+// reads the next token and the guess together, and when the model's own choice is the guess, two tokens
+// came out of one step. The tokens are the ones the model would have made alone.
+//   start(logits of the token after the prompt); then, token after token:
+//   tok = sample(logits()); accept(tok);   and finish() when no more are wanted.
+// After finish the pipeline has read n_past() tokens: the prompt and the accepted tokens up to there (the
+// last ones may not have been read).
+class speculation {
+public:
+    explicit speculation(pipeline & p, int n_vocab) : p_(p), n_vocab_(n_vocab) {}
+    void start(std::vector<float> logits);
+    const std::vector<float> & logits();
+    void accept(int32_t token);
+    void finish();
+    int64_t drafted = 0, accepted = 0;
+    // A guess is read with the pending tokens only when the block gives it at least this share of its
+    // probability (0: always). A step with a guess costs more than one without: a guess that is likely
+    // wrong is not worth it. `skipped` counts the guesses left out.
+    float   p_min = 0;
+    int64_t skipped = 0;
+    // called for every guess once the token it stood for is known: the block's share for it, whether it
+    // was right, and whether the model had read it
+    std::function<void(float, bool, bool)> seen;
+    // where a run's time went, in ns: the block's guesses, going back over a wrong one, and the model's own
+    // steps (steps of them, which read step_tokens tokens, guesses included)
+    int64_t draft_ns = 0, back_ns = 0, decode_ns = 0, steps = 0, step_tokens = 0;
+    // for tests: may replace the guess (pending tokens, the guess or -1 when there is none) -> the guess to use
+    std::function<int32_t(const std::vector<int32_t> &, int32_t)> guess;
+    // Guesses copied from the text so far (after Strata's suffix drafter; 0: off). When the last copy_min
+    // tokens or more stand somewhere earlier in what the model has read and written, the token that followed
+    // them there (at their latest earlier place) is the guess. It costs nothing to make, so it also serves a
+    // model without a draft block (pipeline::enable_steps). Such a guess is read while those guesses keep
+    // being right: every one of them is scored when the token it stood for is known, read or not, and
+    // copy_share follows the share that were right (each new one counts 1/8). Read when copy_share is at
+    // least copy_need; with a draft block, the block is then not asked for that token.
+    int     copy_min = 0;
+    float   copy_need = 0.6f, copy_share = 0.75f;
+    int64_t copied = 0, copied_right = 0;         // copied guesses the model read, and those of them that were right
+    int64_t copy_found = 0, copy_found_right = 0; // all that were found and scored
+    // A second guess behind the first (0: off; after llama.cpp's draft-mtp, which chains its guesses, and
+    // Strata's draft length that follows the hit rate). A step then reads the pending token and two
+    // guesses, and three tokens come out of it when both are right; a wrong first guess takes the model
+    // two tokens back (a pipeline made with state_back 2). A third token makes the step dearer, so the
+    // second guess is asked for only when the first has at least this share (the block's own share of its
+    // guess, or copy_share for copied guesses), and read only when it has it too. The block makes it from
+    // its own output for the first guess (pipeline::draft_more).
+    float   two_min = 0;
+    int64_t two = 0, two_right = 0;  // steps with two guesses, and second guesses that were right
+    // (drafted and accepted count every guess read, also the second ones)
+    int     asked = 0;               // for the `guess` hook: 1 while it is asked for a second guess
+
+private:
+    enum state_t { HAVE, NEED, WAIT };
+    pipeline &           p_;
+    int                  n_vocab_;
+    state_t              state_ = HAVE;
+    std::vector<int32_t> pending_;        // accepted tokens the model has not read (or read together with a guess)
+    std::vector<float>   cur_, next_;     // logits of the next token; WAIT: and of the one after the guess
+    std::vector<float>   next2_;          // WAIT with a second guess: the logits of the token after it
+    int32_t              guess_ = -1;         // the guess for the token after the pending ones (-1: none)
+    float                guess_p_ = 0;
+    int32_t              guess2_ = -1;        // WAIT: the guess the model read behind guess_ (-1: none)
+    float                guess2_p_ = 0;
+    bool                 second_ = false;     // WAIT: guess_ was read as a second guess
+    bool                 copy_two_ = false;   // the step's guesses were both copied
+    // for the copied guesses: every token so far (read or pending), the latest place each run of COPY_KEY
+    // tokens ended at (by a hash of the run), the copied guess for the token after the pending ones (-1:
+    // none) and whether the model is reading it
+    std::vector<int32_t>              text_;
+    std::unordered_map<uint64_t, int> ends_;
+    int32_t                           copy_guess_ = -1, copy_guess2_ = -1;
+    bool                              copy_read_ = false;
+    void    text_add(int32_t token);
+    int32_t copy_find();
 };
 
 } // namespace gpue

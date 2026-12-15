@@ -158,7 +158,7 @@ def mine(home: str | None = None) -> list[dict]:
     """The models the user added on this PC (``catalog --add``)."""
     data = _read(mine_path(home)) or {"models": []}
     return [e for e in data["models"]
-            if isinstance(e, dict) and e.get("id") and e.get("hf_repo") and e.get("hf_quant")]
+            if isinstance(e, dict) and e.get("id") and ((e.get("hf_repo") and e.get("hf_quant")) or e.get("path"))]
 
 
 def load_all(home: str | None = None) -> list[dict]:
@@ -430,6 +430,85 @@ def add_mine(source: str, quant: str | None = None, name: str | None = None, hom
     if prof.architecture not in KNOWN_ARCHITECTURES:
         notes.append(f"its model type ({prof.architecture}) has not been tried with GPUEnsemble; the "
                      f"llama.cpp it installs may not run it, and the estimates may be off")
+    models = others + [entry]
+    for i, e in enumerate(models):
+        e["rank"] = MINE_RANK + i
+    _write(mine_path(home), {"models": models})
+    return entry, notes
+
+
+def is_local_file(source: str) -> bool:
+    """Whether what the user gave to ``catalog --add`` is a .gguf file on this PC (not a repository or a link)."""
+    s = source.strip().strip('"')
+    return s.lower().endswith(".gguf") and not re.match(r"^(https?://|hf\.co/|huggingface\.co/)", s, re.IGNORECASE) \
+        and os.path.isfile(s)
+
+
+def is_local_path(source: str) -> bool:
+    """Whether what the user gave to ``catalog --add`` means a file on this PC, there or not, rather than a
+    repository or a link: a .gguf name, a drive letter, a backslash, a path from the root, the home folder or
+    here, or a file that exists. A mistyped path then hears "there is no file", not that it "is not a Hugging
+    Face repository", which sent the reader to the wrong place (the laptop, 2026-12-14)."""
+    s = source.strip().strip('"')
+    if re.match(r"^(https?://|hf\.co/|huggingface\.co/)", s, re.IGNORECASE):
+        return False
+    return bool(s.lower().endswith(".gguf") or re.match(r"^([A-Za-z]:[\\/]|\\\\|[/~.])", s) or "\\" in s
+                or os.path.isfile(s))
+
+
+def add_local(path: str, name: str | None = None, home: str | None = None) -> tuple[dict, list[str]]:
+    """``catalog --add FILE.gguf``: put a .gguf file that is on this PC already on this PC's own list.
+
+    A model downloaded with another program (LM Studio, a browser) could only be used by moving it into a
+    folder named like its repository (2026-12-14). The file stays where it is: the entry keeps its path
+    (``path``, the first part of a split model) and the profile read from its header, so it is planned and
+    started like any other model; nothing is downloaded and `models --delete` never touches it.
+    """
+    from dataclasses import asdict
+
+    from .gguf import read_model, split_parts
+    from .model import profile_from_gguf
+
+    path = os.path.abspath(path.strip().strip('"'))
+    if not os.path.isfile(path):
+        raise LookupError(f"there is no file {path}")
+    if not path.lower().endswith(".gguf"):
+        raise ValueError(f"{os.path.basename(path)} is not a .gguf file (GPUEnsemble starts models in the GGUF format)")
+    try:
+        parts = split_parts(path)
+        first = parts[0]
+        prof = profile_from_gguf(read_model(first))
+    except Exception as e:  # noqa: BLE001 - not a GGUF file, a part missing, a header this version cannot read
+        raise ValueError(f"{os.path.basename(path)} cannot be read as a GGUF model ({e})") from e
+    if not looks_like_llm(prof):
+        raise ValueError(f"{os.path.basename(first)}: not a chat model llama.cpp runs ({prof.architecture})")
+    checked = checked_list(home)["models"]
+    others = [e for e in mine(home) if os.path.normcase(str(e.get("path", ""))) != os.path.normcase(first)]
+    same = [e for e in mine(home) if os.path.normcase(str(e.get("path", ""))) == os.path.normcase(first)]
+    stem = re.sub(r"-\d{5}-of-\d{5}$", "", os.path.basename(first)[: -len(".gguf")])
+    if same:
+        model_id = same[0]["id"]
+    else:
+        taken = {e["id"] for e in checked} | {e["id"] for e in others}
+        tries = [_slug(stem) or "local", _slug(f"{stem}-local")]
+        tries += [f"{tries[-1]}-{n}" for n in range(2, len(taken) + 3)]
+        model_id = next(t for t in tries if t not in taken)
+    entry = {
+        "id": model_id,
+        "name": name or f"{stem} (local file)",
+        "rank": MINE_RANK,
+        "file_gib": round(sum(os.path.getsize(p) for p in parts) / 1024**3, 2),
+        "path": first,
+        "profile": asdict(prof),
+        "added": _dt.date.today().isoformat(),
+    }
+    notes = []
+    if prof.architecture not in KNOWN_ARCHITECTURES:
+        notes.append(f"its model type ({prof.architecture}) has not been tried with GPUEnsemble; the "
+                     f"llama.cpp it installs may not run it, and the estimates may be off")
+    if re.search(r"[^\x21-\x7e]", first):
+        notes.append("its path has spaces or non-ASCII characters, which llama.cpp may fail to read; "
+                     "a plain path is safer")
     models = others + [entry]
     for i, e in enumerate(models):
         e["rank"] = MINE_RANK + i

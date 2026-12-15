@@ -26,7 +26,8 @@ from dataclasses import dataclass, replace
 
 from .devices import Device, Host
 from .gguf import GGUFFile, read_gguf
-from .plan import Plan
+from .model import ModelProfile
+from .plan import SEQUENCES, Plan
 
 # Tokens the head drafts before the model checks them: 3 was a little faster than 2 on every prompt kind
 # measured (see the module text); more rarely pays off since the head's guesses get worse further out.
@@ -36,6 +37,43 @@ DRAFT_TOKENS = 3
 DRAFT_BUFFER_BYTES = 384 * 1024**2
 # Draft experts kept off the cards (llama.cpp -otd), as a tensor-name pattern.
 EXPERTS_ON_CPU = "ffn_.*_exps=CPU"
+# Models whose recurrent layers llama.cpp can take back by a few tokens (llm_arch_supports_rs_rollback in
+# b12375). While drafting it keeps, for each sequence, one more copy of every recurrent layer's state for
+# each drafted token (n_rs_seq = --spec-draft-n-max), on the card that holds the layer, so that a guess
+# the model rejects can be undone. Qwen3.8-Flash-Next on the E5 + the RTX 4090 PC, 2026-12-14: a plan that
+# counted one state per sequence put 23 layers on the 2080 SUPER with the display (6.6 of 6.7 GiB), and
+# llama-server ran out of the card's memory allocating its cache (17 recurrent layers x 3.1 MiB x 4
+# sequences x 3 copies = 0.6 GiB it did not count).
+ROLLBACK_ARCHITECTURES = frozenset({
+    "kimi-k3", "kimi-k31", "qwen35", "qwen35moe", "clover_moe", "qwen4exp", "deepseek4", "deepseek41",
+    "glm5-next", "nemotron_h", "nemotron_h_moe", "lfm2", "lfm2moe", "lfm3", "bailingmoe3"})
+
+
+def keeps_draft_states(model: ModelProfile) -> bool:
+    """Whether drafting makes llama.cpp keep extra copies of this model's recurrent states."""
+    return model.architecture in ROLLBACK_ARCHITECTURES and any(lp.state_bytes for lp in model.layers)
+
+
+def with_draft_states(model: ModelProfile, draft_tokens: int = DRAFT_TOKENS) -> ModelProfile:
+    """``model`` for a plan made for drafting: each recurrent layer's state counted ``1 + draft_tokens`` times."""
+    if not keeps_draft_states(model):
+        return model
+    return replace(model, layers=[replace(lp, state_bytes=lp.state_bytes * (1 + draft_tokens)) for lp in model.layers])
+
+
+def draft_state_bytes(model: ModelProfile, first: int = 0, last: int | None = None,
+                      draft_tokens: int = DRAFT_TOKENS) -> int:
+    """Bytes the extra state copies of layers ``first``..``last`` (inclusive; all when None) take."""
+    if not keeps_draft_states(model):
+        return 0
+    layers = model.layers[first:(len(model.layers) if last is None else last + 1)]
+    return sum(lp.state_bytes for lp in layers) * SEQUENCES * draft_tokens
+
+
+def short_of_draft_states(plan: Plan, model: ModelProfile, draft_tokens: int = DRAFT_TOKENS) -> list[str]:
+    """The devices of a plan made without drafting that have no room for the state copies drafting adds."""
+    return [s.device for s in plan.stages if s.n_layers
+            and draft_state_bytes(model, s.first_layer, s.last_layer, draft_tokens) > s.capacity_bytes - s.used_bytes]
 
 
 @dataclass

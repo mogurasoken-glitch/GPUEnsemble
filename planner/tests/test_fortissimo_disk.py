@@ -83,6 +83,9 @@ class PlanTest(unittest.TestCase):
         cold = disk_expert_seconds(269 * GIB, 16 * GIB, 6 / 384, FAST)
         self.assertAlmostEqual(cold * 1.2e9 / (269 * GIB * 6 / 384), 0.80, delta=0.03)
         self.assertLessEqual(disk_expert_seconds(269 * GIB, 0, 6 / 384, FAST), 269 * GIB * 6 / 384 / 1.2e9)
+        # and with RAM for 14% about 0.2 (measured: 0.3 to 0.5 GiB a token of 2.1, 136 GiB and 18.8 GiB)
+        cool = disk_expert_seconds(136 * GIB, 18.8 * GIB, 6 / 384, FAST)
+        self.assertAlmostEqual(cool * 1.2e9 / (136 * GIB * 6 / 384), 0.20, delta=0.03)
         self.assertEqual(disk_expert_seconds(96 * GIB, 16 * GIB, 6 / 384, HOST), 0.0)  # (no rate: no such plan)
 
     def test_more_ram_reads_less(self) -> None:
@@ -112,6 +115,18 @@ class PlanTest(unittest.TestCase):
         # ... and without a card nothing is planned this way
         with self.assertRaisesRegex(PlanError, "does not fit"):
             make_plan(moe(), [], FAST, context=4096)
+
+    def test_a_drive_plan_whose_prompts_copy_the_cpus_weights(self) -> None:
+        # (larger prompt chunks: the plan with the fastest first link is looked for among the drive plans;
+        # with no other plan this ended in "max() iterable argument is empty", 2026-12-09)
+        from gpuensemble_planner import plan as planmod
+        with mock.patch.object(planmod, "streams_cpu_weights", return_value=True):
+            p = make_plan(moe(), card(), FAST, context=4096)
+        self.assertGreater(p.disk_bytes, 0)
+        two = card() + [Device("GPU1 RTX 2080 SUPER", int(8 * GIB), 372e9, llama_device="CUDA1")]
+        with mock.patch.object(planmod, "streams_cpu_weights", return_value=True):
+            p = make_plan(moe(), two, FAST, context=4096)
+        self.assertGreater(p.disk_bytes, 0)
 
     def test_only_for_llama_cpp(self) -> None:
         # experts streamed to the card over PCIe come from RAM: the own engine's path has no such plan
@@ -485,6 +500,22 @@ class UpTest(UpCase):
         self.assertIn("note: Fortissimo mode:", err)
         self.assertIn("stay in its file on this PC's drive", err)
         self.assertNotIn("other PCs' RAM", err.split("note: Fortissimo mode:")[1].splitlines()[0])
+
+    def test_no_mtp_head_when_experts_are_read_from_the_drive(self) -> None:
+        # (measured on one PC, 2026-12-09: the head halved the speed there; it is not even downloaded)
+        cli.hub.pull_mtp.reset_mock()
+        with mock.patch.object(cli, "_mtp_head") as head:
+            code, err = self.start()
+        self.assertEqual(code, 0, err)
+        head.assert_not_called()
+        self.assertNotIn("-md", cli.run.call_args.args[3])
+        self.assertIn("generating without the MTP head: experts are read from the model file on the drive", err)
+        # with the drive left out (other PCs' RAM holds the layers) the head is looked for as before
+        with mock.patch.object(cli, "_mtp_head", return_value=None) as head:
+            code, err = self.start("--remote", self.remote, "--disk-gbs", "0")
+        self.assertEqual(code, 0, err)
+        head.assert_called_once()
+        self.assertNotIn("experts are read from the model file", err)
 
     def test_not_in_the_usual_mode(self) -> None:
         with mock.patch.object(cli.diskprobe, "read_rate", return_value=4e9) as probe:

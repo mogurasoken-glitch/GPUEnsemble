@@ -118,6 +118,25 @@ class PlanTest(unittest.TestCase):
         self.assertLessEqual(plan.cpu_bytes, HOST.ram_bytes)
         self.assertTrue(any("kept in the RAM on 192.168.10.2" in n and "192.168.10.2:50055" in n for n in plan.notes))
         self.assertIn("kept in the RAM of another PC", lent_ram_note(plan, devices))
+        self.assertIn("every start sends", lent_ram_note(plan, devices))
+
+    def test_ram_whose_server_keeps_the_weights(self) -> None:
+        told = entries(cache=True, fetch=True)
+        told[0]["lend_ram"].update(cache=True, fetch=True)
+        [dev] = lent_ram(told)
+        self.assertEqual((dev.rpc_cache, dev.rpc_fetch, dev.rpc_fetch_at), (True, True, "192.168.10.2:50052"))
+        devices = here() + load_gpus(told) + [dev]
+        plan = make_plan(moe(), devices, HOST, context=4096)
+        note = lent_ram_note(plan, devices)
+        self.assertIn("the first start sends", note)
+        self.assertIn("later starts send only hashes", note)
+        self.assertTrue(any("kept in the RAM on 192.168.10.2" in n and "only their hashes" in n for n in plan.notes))
+        # an older worker tells no such thing: sent every time, as before
+        [old] = lent_ram(entries())
+        self.assertEqual((old.rpc_cache, old.rpc_fetch), (False, False))
+        # fetch without cache is nothing
+        told[0]["lend_ram"].pop("cache")
+        self.assertEqual(lent_ram(told)[0].rpc_fetch, False)
 
     def test_the_cpu_there_is_slower_than_a_card(self) -> None:
         # the same layers cost more in lent RAM than on a card: the plan fills the cards first
@@ -253,7 +272,7 @@ class WorkerTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def start(self, host="127.0.0.1", port=50052, **kw):
+    def start(self, host="127.0.0.1", port=50052, cache=False, **kw):
         out = io.StringIO()
 
         def run(argv, log):
@@ -266,7 +285,9 @@ class WorkerTest(unittest.TestCase):
 
         kw.setdefault("reachability", lambda host: [])
         kw.setdefault("beside", beside)
-        code = worker.start(host, port, None, False, detect=detected, install=lambda: FakeInstall(self.dir),
+        kw.setdefault("disk_free", lambda: 500 * GIB)
+        kw.setdefault("cached", lambda: 0)
+        code = worker.start(host, port, None, cache, detect=detected, install=lambda: FakeInstall(self.dir),
                             log=self.logs.append, out=out, run=run, **kw)
         return code, json.loads(out.getvalue())["gpus"]
 
@@ -285,6 +306,78 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual((dev.rpc, dev.vram_bytes, dev.pc_threads), ("192.168.10.3:50055", 47 * GIB, 6))
         self.assertNotIn("pc_ram_gib", told[0])  # (that is for --serve)
         self.assertTrue(any("RAM is lent too, on port 50055" in line for line in self.logs))
+
+    def test_with_cache_the_ram_server_keeps_the_weights_too(self) -> None:
+        code, told = self.start(host="192.168.10.3", allow_any=True, lend_ram=True, cache=True, fetch=True)
+        self.assertEqual(code, 0)
+        [cards] = self.ran
+        [ram] = self.beside
+        self.assertEqual((cards[-1], ram[-1]), ("-c", "-c"))
+        self.assertEqual(told[0]["lend_ram"],
+                         {"port": 50055, "ram_gib": 47.0, "threads": 6, "cache": True, "fetch": True})
+        [dev] = lent_ram(told)
+        self.assertEqual((dev.rpc, dev.rpc_cache, dev.rpc_fetch, dev.rpc_fetch_at),
+                         ("192.168.10.3:50055", True, True, "192.168.10.3:50052"))
+        self.assertTrue(any("kept on its disk too" in line for line in self.logs))
+
+    def test_a_disk_without_room_for_the_lent_ram_keeps_nothing_of_it(self) -> None:
+        # 64 GiB of RAM: up to 51.2 GiB lent, so 61.2 GiB of room are wanted
+        code, told = self.start(lend_ram=True, cache=True, disk_free=lambda: 60 * GIB)
+        self.assertEqual(code, 0)
+        [cards] = self.ran
+        [ram] = self.beside
+        self.assertEqual(cards[-1], "-c")  # the cards' share is kept as before
+        self.assertNotIn("-c", ram)
+        self.assertNotIn("cache", told[0]["lend_ram"])
+        self.assertTrue(any("every load sends them again" in line for line in self.logs))
+        code, _ = self.start(lend_ram=True, cache=True, disk_free=lambda: None)
+        self.assertNotIn("-c", self.beside[-1])
+
+    def test_weights_kept_before_count_as_room(self) -> None:
+        # the laptop after the first load: 32 GiB free, 40 GiB of the model in the cache
+        code, told = self.start(lend_ram=True, cache=True, disk_free=lambda: 32 * GIB, cached=lambda: 40 * GIB)
+        self.assertEqual(self.beside[-1][-1], "-c")
+        self.assertTrue(told[0]["lend_ram"]["cache"])
+        code, _ = self.start(lend_ram=True, cache=True, disk_free=lambda: 32 * GIB, cached=lambda: 20 * GIB)
+        self.assertNotIn("-c", self.beside[-1])
+        self.assertTrue(any("(and 20 GiB in the cache)" in line for line in self.logs))
+
+    def test_the_size_of_the_cache(self) -> None:
+        mock.patch.stopall()
+        folder = os.path.join(self.dir, "rpc")
+        os.makedirs(os.path.join(folder, "sub"))
+        for name, size in (("a", 100), ("b", 23), (os.path.join("sub", "c"), 1000)):
+            with open(os.path.join(folder, name), "wb") as f:
+                f.write(b"x" * size)
+        self.assertEqual(worker.cached_bytes(folder), 123)
+        self.assertEqual(worker.cached_bytes(os.path.join(self.dir, "none")), 0)
+
+    def test_without_cache_nothing_is_kept(self) -> None:
+        code, told = self.start(lend_ram=True)
+        [ram] = self.beside
+        self.assertNotIn("-c", ram)
+        self.assertNotIn("cache", told[0]["lend_ram"])
+
+    def test_the_disk_of_a_folder_not_made_yet(self) -> None:
+        mock.patch.stopall()
+        self.assertGreater(worker.cache_disk_free(os.path.join(self.dir, "a", "b", "rpc")), 0)
+
+    def test_the_ram_server_finds_its_cache_folder(self) -> None:
+        import sys
+        seen = {}
+
+        def spawn(argv, env):
+            seen["env"] = env
+            raise OSError("not started")
+
+        with mock.patch.object(worker, "spawn", spawn), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LLAMA_CACHE", None)
+            with self.assertRaises(OSError):
+                worker.Beside([sys.executable, "-p", "1", "-c"], self.logs.append)
+            self.assertEqual(os.path.join(seen["env"]["LLAMA_CACHE"], "rpc"), worker.rpc_cache_dir())
+            with self.assertRaises(OSError):
+                worker.Beside([sys.executable, "-p", "1"], self.logs.append)
+            self.assertNotIn("LLAMA_CACHE", seen["env"])
 
     def test_not_asked_for(self) -> None:
         code, told = self.start()

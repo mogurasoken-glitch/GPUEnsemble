@@ -8,7 +8,7 @@ from unittest import mock
 from gpuensemble_planner.cli import main
 from gpuensemble_planner.devices import GIB, Device, load_rig
 from gpuensemble_planner.catalogs import tags_of
-from gpuensemble_planner.recommend import evaluate, format_table, load_catalog, pick
+from gpuensemble_planner.recommend import evaluate, format_table, load_catalog, pick, pick_downloaded_first
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
 RIG = os.path.join(EXAMPLES, "rig-e5-turing.json")
@@ -87,6 +87,20 @@ class RecommendTest(unittest.TestCase):
         self.assertEqual(best.plan.cpu_layers, 0)
         # ...and above their speeds, a smaller model that reads few of its weights for a token.
         self.assertEqual(pick(candidates, min_speed=60).entry["id"], "gpt-oss-20b")
+
+    def test_fortissimo_starts_a_model_that_is_on_this_pc_first(self) -> None:
+        devices, host = e5()
+        candidates = evaluate(load_catalog(), devices, host, 8192)
+        ranked = pick(candidates, min_speed=1)
+        # nothing on this PC: the best-ranked one, as without the rule
+        self.assertIs(pick_downloaded_first(candidates, 1, lambda e: False), ranked)
+        # a lower-ranked model on this PC that is fast enough is started instead of a download
+        self.assertNotEqual(ranked.entry["id"], "gpt-oss-20b")
+        here = pick_downloaded_first(candidates, 1, lambda e: e["id"] == "gpt-oss-20b")
+        self.assertEqual(here.entry["id"], "gpt-oss-20b")
+        # ...but not one that is too slow or does not fit
+        slow = pick_downloaded_first(candidates, 1000, lambda e: e["id"] == "gpt-oss-20b")
+        self.assertIs(slow, pick(candidates, 1000))
 
     def test_unreachable_floor_falls_back_to_the_fastest(self) -> None:
         devices, host = e5()

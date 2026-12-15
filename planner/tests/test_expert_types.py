@@ -45,6 +45,16 @@ class ProfileTest(unittest.TestCase):
         p = profile_from_gguf(self.header())
         self.assertEqual(p.expert_types, {"IQ3_XXS": 500, "IQ4_NL": 500})  # attention is not counted
 
+    def test_the_largest_expert_tensor(self) -> None:
+        # what a prompt chunk copies to a card at a time (plan._Prefix)
+        p = profile_from_gguf(self.header())
+        self.assertEqual((p.expert_tensor_bytes, p.largest_expert_tensor), (500, 500))
+        self.assertEqual(ModelProfile.from_dict(json.loads(p.to_json())).largest_expert_tensor, 500)
+        # a profile written before this was recorded: a third of the largest layer's experts
+        old = json.loads(p.to_json())
+        del old["expert_tensor_bytes"]
+        self.assertEqual(ModelProfile.from_dict(old).largest_expert_tensor, 800 // 3)
+
     def test_types_survive_json(self) -> None:
         p = profile_from_gguf(self.header())
         self.assertEqual(ModelProfile.from_dict(json.loads(p.to_json())).expert_types, p.expert_types)

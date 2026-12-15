@@ -7,7 +7,7 @@ import unittest.mock
 from gpuensemble_planner.devices import load_rig
 from gpuensemble_planner.llamacpp import llama_command
 from gpuensemble_planner.model import ModelProfile
-from gpuensemble_planner.plan import make_plan
+from gpuensemble_planner.plan import _Prefix, make_plan
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
 
@@ -151,6 +151,40 @@ class ChunkTest(unittest.TestCase):
             model = ModelProfile.from_json_file(os.path.join(EXAMPLES, "gpt-oss-120b.json"))
             return make_plan(model, devs, host, context=12288, chunk=4096).cpu_bytes
         self.assertLess(ram(False), ram(True))  # more of the model fits on the cards
+
+    def test_a_chunk_sets_the_largest_expert_tensor_aside(self) -> None:
+        # Development rig, 2026-12-15: other programs held RAM, so gpt-oss-120b got chunks of 1024 and the
+        # card with the display was planned full. A chunk copies each expert tensor kept in RAM to the
+        # card in turn (538 MiB for this model): llama.cpp's buffer there was 730 MiB at 1024 tokens (865 at
+        # 2048, 1182 at 4096), the plan had set 205 MiB aside and the server could not allocate it.
+        mib = 2**20
+        model = ModelProfile.from_json_file(os.path.join(EXAMPLES, "gpt-oss-120b.json"))
+        self.assertAlmostEqual(model.largest_expert_tensor / mib, 539, delta=2)
+        for ubatch, measured in ((1024, 730), (2048, 865)):
+            pre = _Prefix(model, 8192, ubatch=ubatch)
+            self.assertGreaterEqual(pre.chunk / mib, measured)
+            self.assertGreaterEqual(pre.chunk_with_head, pre.chunk)
+        # the longest chunk was covered before, and plans with it are as they were
+        self.assertEqual(_Prefix(model, 8192, ubatch=4096).chunk, int((4096 - 512) * 0.4 * mib))
+        # 512 tokens are computed on the CPU: nothing is copied
+        self.assertEqual(_Prefix(model, 8192, ubatch=512).chunk, 0)
+        # a dense model copies no experts
+        dense = ModelProfile.from_json_file(os.path.join(EXAMPLES, "llama-70b-q4_k_m.json"))
+        self.assertEqual(_Prefix(dense, 8192, ubatch=1024).chunk, int(512 * 0.4 * mib))
+
+    def test_short_ram_does_not_fill_a_card_past_its_buffers(self) -> None:
+        # The same morning's plan: 47.5 GiB of RAM for weights instead of 52. Whatever chunk the plan takes,
+        # each card keeps room for the buffer llama.cpp allocates for it (the tensor plus 0.16 MiB a token).
+        devs, host = load_rig(os.path.join(EXAMPLES, "rig-e5-supers.json"))
+        model = ModelProfile.from_json_file(os.path.join(EXAMPLES, "gpt-oss-120b.json"))
+        for gib in (46.5, 47.5, 48.5, 49.5, 52.0):
+            plan = make_plan(model, devs, dataclasses.replace(host, ram_bytes=int(gib * 1024**3)))
+            if plan.ubatch == 512:
+                continue
+            buffer = model.largest_expert_tensor + plan.ubatch * 0.16 * 2**20
+            for stage, dev in zip(plan.stages, devs):
+                self.assertLessEqual(stage.used_bytes + buffer, dev.usable_bytes, (gib, plan.ubatch))
+        self.assertEqual(make_plan(model, devs, host).ubatch, 4096)
 
 
 if __name__ == "__main__":

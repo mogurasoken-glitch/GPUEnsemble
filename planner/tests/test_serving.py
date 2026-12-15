@@ -519,7 +519,11 @@ class WorkerStartTest(Timed):
 
         out, logs = io.StringIO(), []
         self.logs = logs
-        with mock.patch.dict(os.environ, {"GPUENSEMBLE_HOME": tmp.name}):
+        # The free RAM the entries tell is read again for every main PC that asks: a fixed reading, so that
+        # the entries printed at the start and the ones a main PC finds agree (on the 4090 PC, with ~4 GiB
+        # free, the two readings once differed by 0.01 GiB).
+        with mock.patch.dict(os.environ, {"GPUENSEMBLE_HOME": tmp.name}), \
+                mock.patch.object(worker, "available_ram_bytes", lambda: 8 * GIB):
             code = worker.start("127.0.0.1", self.port, ["CUDA0"], False, detect=lambda: list(self.cards),
                                 install=lambda: FakeInstall(tmp.name), log=logs.append, out=out,
                                 run=lambda argv, log: ask() or 0, serve=serve, launch=launch)

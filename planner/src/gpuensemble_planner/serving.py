@@ -60,7 +60,7 @@ from .devices import Device, available_ram_bytes, detect_host, ram_for_weights_n
 from .gate import Gate, keep_alive, parse_allowed, reached_itself
 from .gguf import read_model
 from .llamabin import installed, setup
-from .llamacpp import LineLog, llama_command, run
+from .llamacpp import LineLog, llama_command, reader_args, run
 from .model import profile_from_gguf
 from .plan import make_plan
 from .recommend import load_catalog
@@ -178,7 +178,8 @@ def launch(model_id: str, ctx: int, port: int, log: LineLog, stop: threading.Eve
     extra = ["--host", "127.0.0.1", "--port", str(port), "-a", model_id, "--metrics", "--jinja"]
     ready = on_ready
     if mmproj:
-        extra[:0] = ["--mmproj", mmproj]  # reads the pictures the main PC passes on
+        # reads the pictures the main PC passes on
+        extra[:0] = reader_args(mmproj, f"{model_id} {os.path.basename(str(mmproj))}")
 
         def ready(host, port):
             on_ready(host, port, see=True)

@@ -37,7 +37,7 @@ class StateTest(unittest.TestCase):
         ids = [m["id"] for m in s["models"]]
         self.assertIn("gpt-oss-120b", ids)
         for m in s["models"]:
-            self.assertEqual(set(m), {"id", "name", "rank", "new", "mine", "tags", "hf_repo", "file_gib", "downloaded", "path", "fits", "speed",
+            self.assertEqual(set(m), {"id", "name", "rank", "new", "mine", "tags", "hf_repo", "vision", "local_file", "file_gib", "downloaded", "path", "fits", "speed",
                                       "speed_empty", "there", "own_engine", "placement", "layout", "error", "cpu_layers", "stages"})
             self.assertFalse(m["downloaded"])
             if m["fits"]:
@@ -57,6 +57,7 @@ class StateTest(unittest.TestCase):
     def test_the_conductor_mode_team(self) -> None:
         code, s, _ = state("--rig", RIG)
         self.assertTrue(s["concerto"])
+        self.assertTrue(s["fortissimo"])  # (the app shows the Fortissimo button and "lend RAM too")
         team = s["team"]
         self.assertIsNone(team["error"])
         gpus = {g["name"] for g in s["gpus"]}
@@ -134,6 +135,23 @@ class StateTest(unittest.TestCase):
                 self.assertIsNone(t)
                 self.assertIn("other cards", err)
 
+    def test_the_model_fortissimo_mode_would_start(self) -> None:
+        code, s, _ = state("--rig", RIG)
+        self.assertIsNone(s["fortissimo_pick"])  # (only when the app asks: a second pass over the list)
+        code, s, _ = state("--rig", RIG, "--fortissimo")
+        self.assertEqual(code, 0)
+        pick = s["fortissimo_pick"]
+        self.assertEqual(set(pick), {"id", "name", "speed", "file_gib", "downloaded"})
+        self.assertFalse(pick["downloaded"])  # nothing is on this PC, so the best-ranked one that reaches 1 token/s
+        self.assertGreaterEqual(pick["speed"], 1)
+        self.assertIn(pick["id"], [m["id"] for m in s["models"] if m["fits"]])
+
+    @mock.patch.object(preview, "FORTISSIMO", False)
+    def test_the_release_without_fortissimo_mode(self) -> None:
+        code, s, _ = state("--rig", RIG)
+        self.assertEqual(code, 0)
+        self.assertFalse(s["fortissimo"])
+
     @mock.patch.object(preview, "CONCERTO", False)
     def test_the_release_without_concerto_mode(self) -> None:
         code, s, _ = state("--rig", RIG)
@@ -196,7 +214,9 @@ class StateTest(unittest.TestCase):
         self.assertEqual(code, 0)
         marked = {m["id"] for m in s["models"] if m["own_engine"]}
         self.assertTrue(marked)
-        self.assertTrue(all("gpt-oss" in i for i in marked), marked)
+        # (gpt-oss, and Qwen4-35B-A3B where the cards hold most of its experts and the rest stay in RAM)
+        self.assertTrue(all("gpt-oss" in i or i == "qwen4-35b-a3b" for i in marked), marked)
+        self.assertIn("qwen4-35b-a3b", marked)
         for m in s["models"]:
             if "gpt-oss" in m["id"]:
                 self.assertEqual(m["own_engine"], m["fits"] and not m["there"], m["id"])

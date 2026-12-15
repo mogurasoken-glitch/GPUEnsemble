@@ -35,7 +35,14 @@ freely, but do not rename or drop one without changing the app too:
      "gpus": [{"index", "name", "used_gib", "total_gib", "temp_c", "load", "clock_mhz", "max_clock_mhz",
                "power_w", "pstate", "layers": "0-17" | null, "clock_down": false, "hot": false,
                "here": true, "rpc": null | "100.64.0.2:50052", "pc": null | "PC2"}],
+     "ram": {"free_gib": 21.3, "total_gib": 63.9} | null,
+     "slow_reasons": [{"kind": "vram_full", "gpu", "used_gib", "total_gib"} | {"kind": "ram_short", "free_gib", "total_gib"}],
      "notes": ["..."]}
+
+``slow_reasons`` is filled only while the model generates below half of its estimate (``SLOW_SHARE``):
+a card that holds layers with less than ``VRAM_FULL_GIB`` left (on Windows the driver then moves part of
+the model into RAM without an error, and the card reads it over PCIe), or this PC's RAM nearly used up
+(``RAM_SHORT_GIB``: the weights kept in RAM are read back from the drive). Each also adds a note.
 
 ``speed`` and ``prompt_speed`` are tokens/s of the answers that finished
 since the last reading with any (llama-server adds an answer to its counters
@@ -66,8 +73,9 @@ With GPUEnsemble's own engine (``up --engine own``) the snapshot has
 ``"engine": "own"``. Its cards hold the layers in turn, so a stage has
 ``count`` (how many layers it holds between ``first`` and ``last``) and
 ``ram_experts`` (of how many of them the experts stay in RAM), and a card's
-``layers`` reads "0-34 in turn (18)". There is no estimate of its
-speed: ``estimate``, ``slowest`` and the stages' ``share`` are null and
+``layers`` reads "0-34 in turn (18)". ``estimate`` is the plan's speed for the
+same model with llama.cpp (``up`` picks the own engine only where it runs at
+about that speed or faster), so the slow-run checks work; ``slowest`` and the stages' ``share`` are null and
 their ``ms`` is 0. The engine generates with the card that computes the
 attention in P3 (engine/README.md), so only P5 and below count as clocked
 down there, and only for a card that computes the attention of generated
@@ -95,7 +103,7 @@ import urllib.request
 from typing import Callable
 
 from .childproc import pid_alive
-from .devices import GIB, Device
+from .devices import GIB, Device, available_ram_bytes, physical_ram_bytes
 from .plan import Plan
 
 VERSION = 1
@@ -113,6 +121,17 @@ CLOCK_DOWN_SHARE = 0.1
 HOT_C = 83
 # Load (%) above which a card counts as working on the model right now.
 BUSY_LOAD = 20
+# A model generating below this share of its estimate gets the monitor's guess at why (``slow_reasons``).
+# The estimate is 80-120% of the real speed on the PCs it was checked on, so half of it is no longer a
+# matter of fitting: something on that PC holds the model back.
+SLOW_SHARE = 0.5
+# A card that holds layers and has less than this much of its memory left is counted as full. On Windows
+# a CUDA program whose card runs out of memory does not fail: the driver moves part of it into the PC's
+# RAM (NVIDIA's "sysmem fallback"), and the card then reads it over PCIe. The development rig's cards run
+# Qwen4-35B-A3B with 0.6-0.7 GiB left of 8 GiB (2026-12-11).
+VRAM_FULL_GIB = 0.25
+# The RAM the PC has left below which the weights kept in RAM are pushed out to the drive and read back.
+RAM_SHORT_GIB = 1.5
 
 
 def run_file() -> str:
@@ -167,9 +186,12 @@ def run_info(plan: Plan, devices: list[Device], model: str, host: str, port: int
     }
 
 
-def run_info_own(placement, devices: list[Device], model: str, host: str, port: int) -> dict:
+def run_info_own(placement, devices: list[Device], model: str, host: str, port: int,
+                 estimate_seconds: float | None = None) -> dict:
     """The run file for GPUEnsemble's own engine (``ownengine.Placement``): the cards hold the layers in
-    turn, and nothing estimates the time they take."""
+    turn, and nothing estimates the time each takes. ``estimate_seconds`` is the plan's time per token for the
+    same model with llama.cpp (the speed the app showed before the start): the own engine runs at about that
+    speed or faster where ``up`` picks it, so it is the yardstick for "far below the estimate"."""
     by_name = {d.name: d for d in devices}
     in_ram = set(placement.host_expert_layers)
     stages = []
@@ -203,6 +225,7 @@ def run_info_own(placement, devices: list[Device], model: str, host: str, port: 
         "pid": os.getpid(),
         "started": time.time(),
         "seconds_per_token": None,
+        "estimate_seconds": estimate_seconds,
         "cpu_layers": 0,
         "stages": stages,
     }
@@ -391,11 +414,29 @@ def _layers(first, last, count=None) -> str | None:
     return str(first) if first == last else f"{first}-{last}"
 
 
+def slow_reasons(gpus_out: list[dict], ram: dict | None) -> list[dict]:
+    """What may hold back a model that generates far below its estimate, most likely first.
+
+    ``gpus_out`` are the snapshot's cards (with ``layers``), ``ram`` this PC's ``{"free_gib", "total_gib"}``.
+    Each reason is ``{"kind": "vram_full", "gpu": name}`` or ``{"kind": "ram_short", "free_gib": x}``."""
+    reasons = []
+    for g in gpus_out:
+        used, total = g.get("used_gib"), g.get("total_gib")
+        if g.get("layers") and used is not None and total and total - used < VRAM_FULL_GIB:
+            shown = g["name"] if g.get("here", True) else f"{g['name']} on {g.get('pc') or g.get('rpc')}"
+            reasons.append({"kind": "vram_full", "gpu": shown, "used_gib": used, "total_gib": total})
+    free = ram.get("free_gib") if ram else None
+    if free is not None and free < RAM_SHORT_GIB:
+        reasons.append({"kind": "ram_short", "free_gib": free, "total_gib": ram.get("total_gib")})
+    return reasons
+
+
 def snapshot(run: dict | None, gpus: list[dict], metrics: dict[str, float] | None, rates: Rates,
-             notes: list[str] | None = None, team: dict | None = None) -> dict:
+             notes: list[str] | None = None, team: dict | None = None, ram: dict | None = None) -> dict:
     """The monitor's reading as one JSON object (see the module's docstring).
 
-    ``team`` is what ``read_team`` gave in conductor mode."""
+    ``team`` is what ``read_team`` gave in conductor mode; ``ram`` is this PC's RAM now
+    (``{"free_gib", "total_gib"}``, from ``read_ram``)."""
     notes = list(notes or [])
     if run is not None and run.get("mode") == "conductor":
         return _conductor_snapshot(run, gpus, rates, notes, team or {})
@@ -411,6 +452,9 @@ def snapshot(run: dict | None, gpus: list[dict], metrics: dict[str, float] | Non
     if run is not None:
         total = float(run.get("seconds_per_token") or 0.0)
         estimate = _speed(1.0 / total) if total > 0 else None
+        if own and run.get("estimate_seconds"):
+            # the own engine: no split of the time between the cards, only the plan's speed for the model
+            estimate = _speed(1.0 / float(run["estimate_seconds"]))
         stage_sum = sum(float(s.get("seconds") or 0.0) for s in run.get("stages", []))
         cpu_seconds = max(0.0, total - stage_sum)
         # Scale the plan's split of the time to the time measured, when there is one.
@@ -480,6 +524,15 @@ def snapshot(run: dict | None, gpus: list[dict], metrics: dict[str, float] | Non
             notes.append(f"{shown} is at {temp:.0f} C")
     if run is not None and speed and estimate and speed < 0.8 * estimate:
         notes.append(f"generating at {speed:g} tokens/s, below the estimate of {estimate:g}")
+    reasons = slow_reasons(gpus_out, ram) if run is not None and speed and estimate and speed < SLOW_SHARE * estimate else []
+    for r in reasons:
+        if r["kind"] == "vram_full":
+            notes.append(f"{r['gpu']} has {r['used_gib']:g} of {r['total_gib']:g} GiB in use: on Windows a full card "
+                         "moves part of the model into the PC's RAM and reads it from there, which makes it several "
+                         "times slower (close other programs that use this card, or choose a shorter context)")
+        else:
+            notes.append(f"only {r['free_gib']:g} GiB of RAM is left: the weights kept in RAM are being read back "
+                         "from the drive (close other programs, or choose a smaller model)")
     api = f"http://{run['host']}:{run['port']}/v1" if run else None
     return {
         "version": VERSION,
@@ -498,8 +551,18 @@ def snapshot(run: dict | None, gpus: list[dict], metrics: dict[str, float] | Non
         "stages": stages_out,
         "cpu": cpu,
         "gpus": gpus_out,
+        "ram": ram,
+        "slow_reasons": reasons,
         "notes": notes,
     }
+
+
+def read_ram() -> dict | None:
+    """This PC's RAM left free and in all, in GiB, or None if it cannot be read."""
+    free, total = available_ram_bytes(), physical_ram_bytes()
+    if free is None:
+        return None
+    return {"free_gib": round(free / GIB, 1), "total_gib": round(total / GIB, 1) if total else None}
 
 
 def _conductor_snapshot(run: dict, gpus: list[dict], rates: Rates, notes: list[str], team: dict) -> dict:
@@ -611,7 +674,9 @@ def format_text(snap: dict) -> str:
         else:
             now = f"idle; the last answers ran at {snap['speed']:g} tokens/s"
         own = snap.get("engine") == "own"
-        about = "GPUEnsemble's own engine, no estimate" if own else f"estimate {_v(snap['estimate'], '{:g}')}"
+        about = (("GPUEnsemble's own engine, no estimate" if snap["estimate"] is None else
+                  f"GPUEnsemble's own engine, estimate {_v(snap['estimate'], '{:g}')}") if own
+                 else f"estimate {_v(snap['estimate'], '{:g}')}")
         lines.append(f"{snap['model']} at {snap['api']}: {now} ({about})")
         if snap["slowest"]:
             with_cpu = " (with the experts of its layers that the CPU computes)" if snap["slowest_cpu_experts"] else ""
@@ -698,11 +763,12 @@ class RemoteCards:
 
 
 def watch(every: float, count: int, emit: Callable[[dict], None], *, read_run_=None, read_gpus_=None,
-          read_metrics_=None, remote_=None, sleep=time.sleep, read_status_=None) -> None:
+          read_metrics_=None, remote_=None, sleep=time.sleep, read_status_=None, read_ram_=None) -> None:
     """Take ``count`` readings (0: until stopped), ``every`` seconds apart, and hand each to ``emit``."""
     read_run_ = read_run_ or read_run
     read_gpus_ = read_gpus_ or read_gpus
     read_metrics_ = read_metrics_ or read_metrics
+    read_ram_ = read_ram_ or read_ram
     remote = remote_ or RemoteCards()
     rates = Rates()
     team_rates = TeamRates()
@@ -732,7 +798,7 @@ def watch(every: float, count: int, emit: Callable[[dict], None], *, read_run_=N
             gpus = gpus + far[0]
             notes += far[1]
         rates.update(metrics, run)
-        emit(snapshot(run, gpus, metrics, rates, notes, team))
+        emit(snapshot(run, gpus, metrics, rates, notes, team, read_ram_() if run and not conducting else None))
         n += 1
         if count and n >= count:
             return

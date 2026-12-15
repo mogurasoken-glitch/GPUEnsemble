@@ -180,6 +180,100 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(len(self.hub.requests), 1)
 
 
+class SharedFolderTest(unittest.TestCase):
+    """Several PCs whose models folder is one shared folder download each file once (2026-12-08)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dest = os.path.join(self.tmp.name, "a", "m.gguf")
+        self.data = blob(2 * hub.CHUNK + 7)
+        self.sha = hashlib.sha256(self.data).hexdigest()
+        self.hub = FakeHub({"m.gguf": self.data})
+        self.url = f"{hub.HF}/r/resolve/main/m.gguf"
+        self.said: list[str] = []
+        self.now = 0.0
+        os.makedirs(os.path.dirname(self.dest))
+
+    def other_pc_holds_the_lock(self, pid: int = 4242) -> None:
+        with open(hub.lock_path(self.dest), "w", encoding="utf-8") as f:
+            json.dump({"pc": "OTHER-PC", "pid": pid, "since": 0}, f)
+
+    def get(self, sleep, **kw) -> str:
+        return download(self.url, self.dest, len(self.data), self.sha, opener=self.hub, sleep=sleep,
+                        say=self.said.append, clock=lambda: self.now, alive=lambda pid: True, **kw)
+
+    def test_lock_is_held_while_downloading_and_removed_after(self) -> None:
+        seen = []
+
+        def opener(req, timeout=None):
+            seen.append(os.path.exists(hub.lock_path(self.dest)))
+            return self.hub(req, timeout)
+        download(self.url, self.dest, len(self.data), self.sha, opener=opener, sleep=lambda s: None,
+                 say=self.said.append)
+        self.assertEqual(seen, [True])
+        self.assertFalse(os.path.exists(hub.lock_path(self.dest)))
+        self.assertEqual(hub.sha256_of(self.dest), self.sha)
+
+    def test_waits_for_the_other_pc_and_downloads_nothing(self) -> None:
+        self.other_pc_holds_the_lock()
+
+        def sleep(s: float) -> None:
+            self.now += s
+            if self.now >= 15:  # the other PC finishes
+                with open(self.dest, "wb") as f:
+                    f.write(self.data)
+                os.remove(hub.lock_path(self.dest))
+        self.assertEqual(self.get(sleep), self.dest)
+        self.assertEqual(self.hub.requests, [])
+        self.assertTrue(any("OTHER-PC is downloading it" in s for s in self.said))
+
+    def test_takes_over_a_lock_nobody_touches(self) -> None:
+        self.other_pc_holds_the_lock()
+
+        def sleep(s: float) -> None:
+            self.now += s
+        self.assertEqual(self.get(sleep, stale=60), self.dest)
+        self.assertGreaterEqual(self.now, 60)
+        self.assertEqual(len(self.hub.requests), 1)
+        self.assertTrue(any("this PC takes over" in s for s in self.said))
+        self.assertFalse(os.path.exists(hub.lock_path(self.dest)))
+
+    def test_a_lock_that_is_touched_is_not_taken_over(self) -> None:
+        self.other_pc_holds_the_lock()
+        lock = hub.lock_path(self.dest)
+
+        def sleep(s: float) -> None:
+            self.now += s
+            os.utime(lock, (self.now + 1000, self.now + 1000))  # the other PC's beat
+            if self.now >= 300:
+                raise KeyboardInterrupt  # long past `stale`: it still waits
+        with self.assertRaises(KeyboardInterrupt):
+            self.get(sleep, stale=60)
+        self.assertEqual(self.hub.requests, [])
+
+    def test_lock_left_by_an_ended_process_of_this_pc_is_taken_at_once(self) -> None:
+        with open(hub.lock_path(self.dest), "w", encoding="utf-8") as f:
+            json.dump({"pc": hub._pc_name(), "pid": 999999, "since": 0}, f)
+        result = download(self.url, self.dest, len(self.data), self.sha, opener=self.hub,
+                          sleep=lambda s: self.fail("waited"), say=self.said.append, alive=lambda pid: False)
+        self.assertEqual(result, self.dest)
+        self.assertTrue(any("stopped half way" in s for s in self.said))
+
+    def test_a_say_that_raises_ends_the_wait(self) -> None:
+        self.other_pc_holds_the_lock()
+
+        class Stopped(Exception):
+            pass
+
+        def say(text: str) -> None:
+            raise Stopped()
+        with self.assertRaises(Stopped):
+            download(self.url, self.dest, len(self.data), self.sha, opener=self.hub, sleep=lambda s: None,
+                     say=say, alive=lambda pid: True)
+        self.assertTrue(os.path.exists(hub.lock_path(self.dest)))  # the other PC's lock stays
+
+
 class PullTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -251,7 +345,10 @@ class CatalogSourceTest(unittest.TestCase):
             self.assertIn("Qwen/Qwen3-32B-GGUF Q4_K_M", out.getvalue())
             with contextlib.redirect_stderr(err):
                 self.assertEqual(main(["pull", "no-such-model", "--dir", tmp]), 1)
-            self.assertIn("qwen3-32b", err.getvalue())
+                self.assertEqual(main(["pull", "qwen3-32", "--dir", tmp]), 1)
+            # the closest ids, not the whole list
+            self.assertIn("no-such-model is not in the catalog; `gpuensemble-plan models` lists every id", err.getvalue())
+            self.assertIn("did you mean: qwen3-32b", err.getvalue())
 
 
 if __name__ == "__main__":

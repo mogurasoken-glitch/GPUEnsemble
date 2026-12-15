@@ -17,6 +17,8 @@ one without changing the app too.
                  "stages": [{"gpu", "first", "last", "used_gib", "capacity_gib"}]}],
      "best": "gpt-oss-120b" | null,
      "concerto": true,
+     "fortissimo": true,
+     "fortissimo_pick": {"id", "name", "speed", "file_gib", "downloaded"} | null,
      "team": {"members": [{"name", "role", "label", "conductor", "model", "model_name", "gpus", "here", "pc",
                            "speed", "think", "file_gib", "download_gib"}], "delegate": "prefer", "error": null,
               "better": [{"name", "conductor", "gpu", "gpus", "model", "model_name", "speed", "file_gib",
@@ -48,6 +50,7 @@ shows as text (``placement``, ``notes``) are English, as the rest of the engine'
 
 from __future__ import annotations
 
+import os
 from typing import Callable
 
 from . import ownengine, preview
@@ -55,6 +58,22 @@ from .devices import GIB, Device, Host
 from .plan import faster_on_other_pc
 from .catalogs import tags_of
 from .recommend import Candidate, _placement
+
+
+def reader_beside(path: str | None) -> bool:
+    """Whether a model file of this PC has a picture reader (an mmproj .gguf) in its folder, which
+    ``up --see`` then loads with it."""
+    from .hub import is_projector
+
+    try:
+        return bool(path) and any(is_projector(n) for n in os.listdir(os.path.dirname(os.path.abspath(path))))
+    except OSError:
+        return False
+
+
+def can_see(entry: dict) -> bool:
+    from .conductor import can_see as sees  # (conductor imports much; only needed here)
+    return sees(entry)
 
 VERSION = 1
 
@@ -81,6 +100,7 @@ def worker_entry(w, this_pc: bool) -> dict:
         "endpoint": w.endpoint,
         "allowed": bool(w.allowed),
         "this_pc": this_pc,
+        "version": getattr(w, "app", "") or "",  # "" from a version before 0.1.6
         "gpus": [{"name": g.get("name", "?"), "vram_gib": g.get("vram_gib")} for g in w.gpus],
     }
 
@@ -126,6 +146,10 @@ def model_entry(c: Candidate, path: str | None, own_engine: bool = False) -> dic
         "mine": bool(c.entry.get("mine")),
         "tags": tags_of(c.entry),
         "hf_repo": c.entry.get("hf_repo"),
+        # reads pictures when started with its projector (`up --see`, the app's 「画像を読む」)
+        # (a file the user added from this PC: when its projector, an mmproj .gguf, lies next to it)
+        "vision": can_see(c.entry) if c.entry.get("hf_repo") else reader_beside(c.entry.get("path")),
+        "local_file": c.entry.get("path"),  # a .gguf of this PC the user added where it is (no hf_repo then)
         "file_gib": c.entry.get("file_gib"),
         "downloaded": path is not None,
         "path": path,
@@ -147,7 +171,7 @@ def build(devices: list[Device], host: Host, candidates: list[Candidate], best: 
           local_paths: dict[str, str | None], workers: list[tuple[object, bool]], context: int,
           home: str, models_dir: str, llama_cpp: bool, notes: list[str] | None = None,
           team: Callable[[dict[str, str]], dict] | None = None, own_engine: bool = False,
-          skipped: list[Device] | None = None) -> dict:
+          skipped: list[Device] | None = None, fortissimo_pick: Candidate | None = None) -> dict:
     """The state as the app reads it.
 
     ``own_engine``: this PC has a gpue-server (``ownengine.find_engine``).
@@ -173,12 +197,19 @@ def build(devices: list[Device], host: Host, candidates: list[Candidate], best: 
         "gpus": [gpu_entry(d, pcs, used=d.name not in out) for d in devices],
         "workers": [worker_entry(w, this_pc) for w, this_pc in workers],
         "models": [model_entry(c, local_paths.get(c.entry["id"]),
-                               own_engine and c.plan is not None and not c.there and ownengine.runs(c.model.architecture)
-                               and ownengine.fits(c.model, used, context, host.ram_bytes or None))
+                               own_engine and c.plan is not None and not c.there
+                               and ownengine.takes(c.model, used, context, host.ram_bytes or None))
                    for c in candidates],
         "best": best.entry["id"] if best is not None else None,
         # whether this version offers concerto mode (preview.py); the app shows its switch only then
         "concerto": preview.CONCERTO,
+        # and whether it offers Fortissimo mode (the app's third mode button, and "lend RAM too")
+        "fortissimo": preview.FORTISSIMO,
+        # the model Fortissimo mode would start by itself (`state --fortissimo`; None when not asked or none fits)
+        "fortissimo_pick": None if fortissimo_pick is None else {
+            "id": fortissimo_pick.entry["id"], "name": fortissimo_pick.entry.get("name", fortissimo_pick.entry["id"]),
+            "speed": _rate(fortissimo_pick.seconds()), "file_gib": fortissimo_pick.entry.get("file_gib", 0),
+            "downloaded": local_paths.get(fortissimo_pick.entry["id"]) is not None},
         "team": team(pcs) if team is not None else {"members": [], "error": "not asked"},
         "notes": list(notes or []),
     }

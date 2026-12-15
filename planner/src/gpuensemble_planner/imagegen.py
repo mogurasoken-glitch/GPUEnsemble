@@ -438,12 +438,16 @@ def list_devices(server: str, run: Callable = subprocess.run) -> tuple[int, list
 
 
 def installed(root: str | None = None) -> Install | None:
+    from .llamabin import moved_with
+
+    root = root or sd_root()
     try:
-        with open(os.path.join(root or sd_root(), "installed.json"), encoding="utf-8") as f:
+        with open(os.path.join(root, "installed.json"), encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return None
-    inst = Install(data["tag"], data["backend"], data["folder"], data.get("devices", []))
+    # (a GPUEnsemble folder that was moved or copied: its own sd-server, not the old place's)
+    inst = Install(data["tag"], data["backend"], moved_with(data["folder"], root, "sd-server"), data.get("devices", []))
     return inst if os.path.exists(inst.server) else None
 
 

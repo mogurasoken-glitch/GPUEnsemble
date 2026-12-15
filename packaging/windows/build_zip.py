@@ -121,6 +121,8 @@ worker にはパスワードがなく、許可した PC の IP アドレスだ�
 
 モデルを別の場所に置くときは、環境変数 GPUENSEMBLE_MODELS にフォルダを指定します
 （アプリではモデル画面の「モデルの保存先」で選べます。GPUENSEMBLE_HOME は data フォルダごと移します）。
+複数の PC で同じ共有フォルダ（\\\\サーバー\\共有 など）を選ぶと、モデルのダウンロードは 1 回で済みます。
+読み込みはネットワークの速さになります。
 ダウンロードしたファイルを開くと Windows の警告が出ることがあります。そのときは
 「詳細情報」から「実行」を選ぶか、展開する前に zip のプロパティで「許可する」に
 チェックを入れてください。
@@ -158,7 +160,8 @@ them (if it cannot, this PC sends them).
 
 From a terminal in this folder, use gpuensemble.cmd (recommend, up --model ..., --help).
 Set GPUENSEMBLE_MODELS (or, in the app, the Models page) to keep the models somewhere else;
-GPUENSEMBLE_HOME moves the whole data folder.
+GPUENSEMBLE_HOME moves the whole data folder. Point several PCs at one shared folder
+(\\\\server\\share) and each model is downloaded once; it then loads at the network's speed.
 
 Included: Python {python} (embeddable package, python.org, PSF license in python\\LICENSE.txt).
 GPUEnsemble is MIT licensed (LICENSE); what it bundles or downloads is listed in

@@ -135,11 +135,18 @@ namespace GPUEnsembleApp
                 if (imageAsked) { yield return "--image"; yield return "auto"; }
                 yield break;
             }
+            // Fortissimo: without a model chosen, the engine picks the largest one the PCs hold together
+            if (Fortissimo) { yield return "--mode"; yield return "fortissimo"; }
             if (!string.IsNullOrEmpty(ModelId)) { yield return "--model"; yield return ModelId!; }
             if (boostAsked) yield return "--boost";
             if (contextAsked != null) { yield return "--ctx"; yield return contextAsked.Value.ToString(); }
-            if (ownEngineAsked) { yield return "--engine"; yield return "auto"; }
+            if (seeAsked) yield return "--see";
+            else if (ownEngineAsked) { yield return "--engine"; yield return "auto"; }
         }
+
+        /// <summary>The model to start reads pictures (the state's <c>vision</c>); set before each start.</summary>
+        public bool Sees { get; set; }
+        bool seeAsked;
 
         bool ownEngineAsked;
         bool videoAsked;
@@ -148,6 +155,14 @@ namespace GPUEnsembleApp
         string? teamAsked;
         /// <summary>GPUEnsemble's own engine runs this model (the engine's "note: beta: GPUEnsemble's own engine runs ..." line).</summary>
         public bool OwnEngine { get; private set; }
+        /// <summary>The own engine was asked for but did not start, so llama.cpp runs the model: why (<see cref="Lines.FailureCause"/>), "" when the log does not say, null when it did not happen.</summary>
+        public string? OwnEngineFellBack { get; private set; }
+        /// <summary>
+        /// Whether this run reads pictures (<c>up --see</c>, from its "note: pictures: ..." lines): "gpu" (the picture
+        /// reader is on a card), "cpu" (it runs on the CPU so that the model keeps the card), "none" (asked for, but
+        /// the model started without its reader: "note: --see: ..."), null when it was not asked for.
+        /// </summary>
+        public string? Pictures { get; private set; }
         List<string> skipAsked = new List<string>();
 
         int? contextAsked;
@@ -157,6 +172,8 @@ namespace GPUEnsembleApp
         bool boostAsked;
         /// <summary>This run is conductor mode (<see cref="Settings.Conductor"/> when it started).</summary>
         public bool Conductor { get; private set; }
+        /// <summary>This run is Fortissimo mode (<see cref="Settings.Fortissimo"/> when it started).</summary>
+        public bool Fortissimo { get; private set; }
         /// <summary>Conductor mode with the best-ranked models (<c>--best</c>) instead of the downloaded ones first; set before each start.</summary>
         public bool BestTeam { get; set; }
         /// <summary>The engine said the clocks are locked for this run (<c>boost: on</c>).</summary>
@@ -164,17 +181,31 @@ namespace GPUEnsembleApp
         /// <summary>Why boost mode was asked for but is not on this run (the engine's note), else "".</summary>
         public string BoostNote { get; private set; } = "";
 
+        /// <summary>When this run started: Home shows how long the start has taken.</summary>
+        public DateTime StartedAt { get; private set; }
+        /// <summary>What the start is doing now (<see cref="Lines.Phase"/>), "" before its first such line.</summary>
+        public string Phase { get; private set; } = "";
+        /// <summary>The model this run started (its "starting ... with NAME" line), null before that line.</summary>
+        public string? ThisRunModel { get; private set; }
+
         protected override void OnStart()
         {
+            StartedAt = DateTime.Now;
+            Phase = "";
+            ThisRunModel = null;
             Conductor = Settings.Conductor;
-            boostAsked = Settings.Boost && !Conductor;
+            Fortissimo = Settings.Fortissimo;
+            seeAsked = Settings.See && Sees && !Conductor && !Fortissimo;
+            boostAsked = Settings.Boost && !Conductor && !Fortissimo;  // (its Home card has no boost choice)
             contextAsked = Conductor ? null : Settings.Context;
-            ownEngineAsked = Settings.OwnEngine && !Conductor;
+            ownEngineAsked = Settings.OwnEngine && !Conductor && !Fortissimo;  // (Fortissimo runs on llama.cpp)
             videoAsked = Conductor && Settings.Video;
             imageAsked = Conductor && Settings.Image;
             videoSecondsAsked = Conductor ? Settings.VideoSeconds : null;
             teamAsked = Conductor && Settings.HandTeam ? TeamChoice.TeamPath : null;
             OwnEngine = false;
+            OwnEngineFellBack = null;
+            Pictures = null;
             skipAsked = Settings.SkipArgs().ToList();
             Context = null;
             Boosted = false;
@@ -183,15 +214,27 @@ namespace GPUEnsembleApp
 
         protected override void OnLine(string line)
         {
+            var phase = Lines.Phase(line);
+            if (phase != null) Phase = phase;  // (Home reads it each second while the model starts: no redraw here)
             if (line.StartsWith("boost: on", StringComparison.Ordinal)) { Boosted = true; Raise(); return; }
             if (line.StartsWith("note: --boost: ", StringComparison.Ordinal)) { BoostNote = line.Substring(15); Raise(); return; }
             if (line.StartsWith("note: beta: GPUEnsemble's own engine runs", StringComparison.Ordinal)) { OwnEngine = true; Raise(); return; }
             // (the engine did not start, and llama.cpp takes over: cli._up)
-            if (line.StartsWith("note: GPUEnsemble's own engine did not start", StringComparison.Ordinal)) { OwnEngine = false; Raise(); return; }
+            if (line.StartsWith("note: GPUEnsemble's own engine did not start", StringComparison.Ordinal))
+            {
+                OwnEngine = false;
+                OwnEngineFellBack = Lines.FailureCause(Log) ?? "";
+                Raise();
+                return;
+            }
+            // (cli._up: the reader goes beside the model on its card, or on the CPU where the card has no room to spare)
+            if (line.StartsWith("note: pictures: the picture reader runs on the CPU", StringComparison.Ordinal)) { Pictures = "cpu"; Raise(); return; }
+            if (line.StartsWith("note: pictures: ", StringComparison.Ordinal)) { if (Pictures == null) Pictures = "gpu"; Raise(); return; }
+            if (line.StartsWith("note: --see: ", StringComparison.Ordinal)) { Pictures = "none"; Raise(); return; }
             var ctx = Lines.Context(line);
             if (ctx != null) { Context = ctx; Raise(); }
             var name = Lines.Starting(line);
-            if (name != null) { RunningModel = name; State = RunState.Starting; Raise(); return; }
+            if (name != null) { RunningModel = ThisRunModel = name; State = RunState.Starting; Raise(); return; }
             var url = Lines.Ready(line);
             if (url != null) { ChatUrl = url; State = RunState.Ready; Raise(); }
         }
@@ -254,10 +297,20 @@ namespace GPUEnsembleApp
             yield return "--cache";
             yield return "--serve";
             if (Settings.TrustLan) yield return "--trust-lan";
+            if (Settings.LendRam) yield return "--lend-ram";  // for a main PC in Fortissimo mode
         }
+
+        string startedWith = "";
+
+        /// <summary>
+        /// Whether the running worker was started with other settings than the app holds now (say "lend RAM too"
+        /// turned on while lending): it reads them only as it starts, so it has to start again for them to apply.
+        /// </summary>
+        public bool Stale => Running && startedWith != string.Join(" ", Args());
 
         protected override void OnStart()
         {
+            startedWith = string.Join(" ", Args());
             lock (asking) asking.Clear();
             lock (linked) linked.Clear();
             lock (users) users.Clear();

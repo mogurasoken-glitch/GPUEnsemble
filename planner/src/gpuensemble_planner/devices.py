@@ -37,6 +37,9 @@ class Device:
     rpc_cache: bool = False
     # That PC can download its share of the weights itself when asked (see ``fetch``).
     rpc_fetch: bool = False
+    # Where to ask that PC to download (``fetch``), when not at ``rpc``: the lent RAM's server listens on
+    # a port of its own, but the worker answers such requests beside its cards' server (Fortissimo mode).
+    rpc_fetch_at: str | None = None
     # That PC runs a whole model itself when asked, if the model fits on its cards alone (see ``serving``).
     rpc_serve: bool = False
     # Seconds for a question and its answer to that PC, when measured.
@@ -268,7 +271,8 @@ def lent_ram(entries: list[dict]) -> list[Device]:
     """The RAM that other PCs lend, as devices, from the rig entries of their cards (Fortissimo mode).
 
     A worker started with ``--lend-ram`` tells it in the entry of its first card:
-    ``"lend_ram": {"port": N, "ram_gib": G, "threads": T}``. That keeps it out of the
+    ``"lend_ram": {"port": N, "ram_gib": G, "threads": T}`` (and ``"cache": true``, ``"fetch": true`` when
+    that server keeps what it is sent, like the cards' with ``--cache``). That keeps it out of the
     list of cards, so a main PC that does not pool RAM (or runs an older version)
     never plans with it. The RAM is served by an RPC server of its own on that PC,
     whose only device is the CPU.
@@ -304,6 +308,11 @@ def lent_ram(entries: list[dict]) -> list[Device]:
             rpc_slot=0,
             rpc_cards=1,
             ram=True,
+            # A worker whose RAM server keeps what it is sent tells so (``"cache": true``); the next load of
+            # the same model then sends only hashes, and it may download that share itself the first time.
+            rpc_cache=bool(lend.get("cache")),
+            rpc_fetch=bool(lend.get("cache") and lend.get("fetch")),
+            rpc_fetch_at=check_endpoint(str(d["rpc"])),
         ))
     return devices
 

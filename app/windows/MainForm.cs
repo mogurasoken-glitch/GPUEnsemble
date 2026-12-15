@@ -45,6 +45,8 @@ namespace GPUEnsembleApp
         bool Lends => role == "auto" || role == "lend";
         /// <summary>A model to start once the lending has stopped (auto role): its id, or "" for the recommended one.</summary>
         string? afterLending;
+        /// <summary>The lending was stopped to start again with new settings (<see cref="RestartLending"/>).</summary>
+        bool restartLending;
         /// <summary>The Start button was pressed while another PC used this PC's GPUs.</summary>
         bool heldBack;
         readonly Timer later = new Timer { Interval = 1500 };
@@ -81,6 +83,8 @@ namespace GPUEnsembleApp
         DateTime startedAt, readyAt;
         bool asked;
         readonly Timer captureTimer = new Timer { Interval = 2000 };
+        /// <summary>Each second while a model starts: the elapsed time and step on Home (no redraw of the page).</summary>
+        readonly Timer startTimer = new Timer { Interval = 1000 };
 
         public MainForm()
         {
@@ -155,7 +159,7 @@ namespace GPUEnsembleApp
             DarkScrollBars(content);
 
             trayChat = new ToolStripMenuItem("", null, (s, e) => OpenChat());
-            trayStartStop = new ToolStripMenuItem("", null, (s, e) => { if (server.Running) server.Stop(); else StartServer(null); });
+            trayStartStop = new ToolStripMenuItem("", null, (s, e) => { if (server.Running) server.Stop(); else StartHome(); });
             trayOpen = new ToolStripMenuItem("", null, (s, e) => ShowWindow());
             trayExit = new ToolStripMenuItem("", null, (s, e) => ExitApp());
             trayMenu = new ContextMenuStrip();
@@ -193,6 +197,11 @@ namespace GPUEnsembleApp
             // A reading changes only the parts that show it, as a download's progress does.
             monitor.Updated += () => OnUi(() => { if (page != Page.Log) foreach (var update in live.ToArray()) update(); });
             captureTimer.Tick += (s, e) => CaptureWhenRunning();
+            startTimer.Tick += (s, e) =>
+            {
+                if (server.State == RunState.Starting && page != Page.Log) foreach (var update in live.ToArray()) update();
+            };
+            startTimer.Start();
 
             worker.Changed += () => OnUi(() =>
             {
@@ -203,6 +212,16 @@ namespace GPUEnsembleApp
                     afterLending = null;
                     Later(() => { if (!server.Running && !worker.Running && !exiting) StartServer(id); });
                 }
+                // The lending stopped to start again with new settings (RestartLending): start it once it has ended,
+                // a moment later so that its ports are free again.
+                else if (!worker.Running && restartLending)
+                {
+                    restartLending = false;
+                    Later(() => { if (!server.Running && !worker.Running && Lends && !exiting) worker.Start(); });
+                }
+                // A setting changed while another PC used the GPUs (say "lend RAM too"): it applies once that PC is done.
+                else if (worker.Stale && !worker.InUse && afterLending == null)
+                    RestartLending();
             });
             server.Changed += () => OnUi(() =>
             {
@@ -415,9 +434,20 @@ namespace GPUEnsembleApp
                                       Px(520), Small, Muted));
                 var box = new TextBox { Width = Px(520), Font = Body, Margin = new Padding(0, Px(8), 0, Px(10)), BackColor = Ui.Theme.Ground, ForeColor = Ink };
                 col.Controls.Add(box);
+                // A .gguf that is on this PC already (downloaded with another program): it is used where it is
+                col.Controls.Add(Wrap(T("この PC にある .gguf ファイル（LM Studio などでダウンロードしたもの）も追加できます。ファイルは今の場所のまま使い、コピーもダウンロードもしません。",
+                                        "A .gguf file that is on this PC already (downloaded with LM Studio and the like) can be added too. It is used where it is: nothing is copied or downloaded."),
+                                      Px(520), Small, Muted));
+                var pick = DialogButton(T("ファイルを選ぶ…", "Choose a file…"), DialogResult.None);
+                pick.Click += (s2, e2) =>
+                {
+                    using (var open = new OpenFileDialog { Filter = "GGUF (*.gguf)|*.gguf", CheckFileExists = true,
+                                                           Title = T("モデルのファイルを選ぶ", "Choose the model file") })
+                        if (open.ShowDialog(f) == DialogResult.OK) box.Text = open.FileName;
+                };
                 var ok = DialogButton(T("追加", "Add"), DialogResult.OK);
                 var cancel = DialogButton(T("やめる", "Cancel"), DialogResult.Cancel);
-                col.Controls.Add(Row(ok, cancel));
+                col.Controls.Add(Row(ok, pick, cancel));
                 f.Controls.Add(col);
                 f.AcceptButton = ok;
                 f.CancelButton = cancel;
@@ -435,8 +465,12 @@ namespace GPUEnsembleApp
                 if (line.Trim().Length > 0) AppendLog("[catalog] " + line.TrimEnd());
             if (r.Ok) ReadState();
             else if (page == Page.Models) Render();
-            MessageBox.Show(this, (r.Ok ? T("一覧に追加しました。", "Added to the list.") : T("追加できませんでした。", "Could not add it.")) +
-                                  "\n\n" + r.Output.Trim(),
+            var again = r.Ok && r.Output.TrimStart().StartsWith("already ", StringComparison.Ordinal);
+            MessageBox.Show(this, (again ? T("すでに一覧にあります。読み直しました。", "It was on the list already. It was read again.")
+                                   : r.Ok ? T("一覧に追加しました。", "Added to the list.") : T("追加できませんでした。", "Could not add it.")) +
+                                  // (what the command line said only when it failed: its lines are English, and when it
+                                  // worked they end with a command to type, which the app's 起動 button stands for)
+                                  (r.Ok ? "" : "\n\n" + r.Output.Trim()),
                 "GPUEnsemble", MessageBoxButtons.OK, r.Ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
 
@@ -459,8 +493,45 @@ namespace GPUEnsembleApp
             var r = await Engine.Catalog("--remove", id);
             foreach (var line in r.Output.Split('\n'))
                 if (line.Trim().Length > 0) AppendLog("[catalog] " + line.TrimEnd());
+            // The row goes at once: reading the state again takes 5-15 s, and the link could be pressed again meanwhile.
+            if (r.Ok) { removedIds.Add(id); if (page == Page.Models) Render(); }
             ReadState();
         }
+        /// <summary>Models taken off the list since the state was read (<see cref="RemoveModel"/>): not shown any more.</summary>
+        readonly HashSet<string> removedIds = new HashSet<string>();
+        bool deletingModel;
+
+        /// <summary>Deletes a downloaded model's files (<c>models --delete</c>) after asking; not while a model runs.</summary>
+        async void DeleteModel(string id, string name, double gib)
+        {
+            var shared = state != null && OnNetwork(state.ModelsDir);
+            var go = MessageBox.Show(this, T($"{name} のファイル（約 {gib:0.#} GB）をこの PC から削除しますか？もう一度使うときはダウンロードし直します。"
+                                             + (shared ? "\n\n保存先はほかの PC と共有しているフォルダです。ほかの PC からも使えなくなります。" : ""),
+                                             $"Delete the files of {name} (about {gib:0.#} GB) from this PC? Using it again downloads it again."
+                                             + (shared ? "\n\nThe models folder is shared with other PCs: they lose it too." : "")),
+                "GPUEnsemble", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (go != DialogResult.Yes) return;
+            deletingModel = true;
+            if (page == Page.Models) Render();
+            AppendLog("[models] delete " + id);
+            var r = await Engine.DeleteModel(id);
+            deletingModel = false;
+            foreach (var line in r.Output.Split('\n'))
+                if (line.Trim().Length > 0) AppendLog("[models] " + line.TrimEnd());
+            if (!r.Ok)
+                MessageBox.Show(this, T("削除できませんでした。モデルを動かしている（または別の PC に貸している）間は消せません。", "Could not delete it. A model that runs (here or for another PC) cannot be deleted.")
+                                      + "\n\n" + r.Output.Trim(), "GPUEnsemble", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            else if (state != null)
+            {
+                // The row shows 「ダウンロード」 at once: until the state is read again (5-15 s) it still said
+                // 「ダウンロード済み」 with the delete link, as if nothing had happened (the laptop, 2026-12-15).
+                foreach (var m in state.Models)
+                    if (State.Str(m, "id") == id) m["downloaded"] = false;
+                if (page == Page.Models || page == Page.Home) Render();
+            }
+            ReadState();
+        }
+
         int catalogRead, catalogTotal;
         Label? catalogNote;
 
@@ -509,11 +580,18 @@ namespace GPUEnsembleApp
                 // what was read is already out of date: show it only if there is nothing yet, and read again
                 readAgain = false;
                 // (only the team changed meanwhile: the rest of it is new, and the team is checked again on it)
-                if (r.State != null && (state == null || teamOnlyAgain)) { state = r.State; Settings.ConcertoOffered = state.Concerto; }
+                if (r.State != null && (state == null || teamOnlyAgain)) { state = r.State; Settings.ConcertoOffered = state.Concerto; Settings.FortissimoOffered = state.Fortissimo; }
                 ReadState(teamOnly: teamOnlyAgain);
                 return;
             }
-            if (r.State != null) { state = r.State; readError = ""; Settings.ConcertoOffered = state.Concerto; AfterStateForTeam(); }
+            if (r.State != null)
+            {
+                state = r.State; readError = ""; Settings.ConcertoOffered = state.Concerto; Settings.FortissimoOffered = state.Fortissimo; AfterStateForTeam();
+                removedIds.Clear();  // (this state was read after the last change: it no longer lists them)
+                // The lending may have started before this version's offer was known (the first run, or another
+                // version than last time): it starts again with "lend RAM too" as it now applies.
+                if (worker.Stale && !worker.InUse && afterLending == null) RestartLending();
+            }
             else readError = r.Log.Trim();
             foreach (var line in r.Log.Split('\n'))
                 if (line.Trim().Length > 0) AppendLog("[state] " + line.TrimEnd());
@@ -598,6 +676,22 @@ namespace GPUEnsembleApp
                 }
                 using (bmp)
                     bmp.Save(System.IO.Path.Combine(folder, $"{(int)p + 1}-{p.ToString().ToLowerInvariant()}.png"), System.Drawing.Imaging.ImageFormat.Png);
+                // The whole page too, drawn by its own controls: a page longer than the screen (Home with its notes
+                // and cards, a long list of models) is cut off in the picture from the screen.
+                if (p != Page.Log && content.Controls.Count == 1 && content.Controls[0].Width > 0 && content.Controls[0].Height > 0)
+                {
+                    var whole = content.Controls[0];
+                    try
+                    {
+                        using (var full = new Bitmap(whole.Width, whole.Height))
+                        {
+                            using (var g = Graphics.FromImage(full)) g.Clear(content.BackColor);
+                            whole.DrawToBitmap(full, new Rectangle(0, 0, whole.Width, whole.Height));
+                            full.Save(System.IO.Path.Combine(folder, $"{(int)p + 1}-{p.ToString().ToLowerInvariant()}-whole.png"), System.Drawing.Imaging.ImageFormat.Png);
+                        }
+                    }
+                    catch (Exception) { }  // (a page too large for one bitmap: the picture from the screen is there)
+                }
             }
             if (OpenPicker > 0) await CapturePicker(folder);
             ExitApp();
@@ -675,6 +769,9 @@ namespace GPUEnsembleApp
             }
             heldBack = false;
             server.ModelId = modelId;
+            // (only for a model that reads pictures: --see makes llama.cpp run the model on this PC)
+            var started = modelId != null ? state?.Model(modelId) : null;
+            server.Sees = started != null && State.Flag(started, "vision");
             server.Start();
             Show(Page.Home);
         }
@@ -733,19 +830,51 @@ namespace GPUEnsembleApp
             var tip = "GPUEnsemble: " + status;
             tray.Text = tip.Length > 63 ? "GPUEnsemble" : tip;
             trayChat.Enabled = server.State == RunState.Ready;
-            trayStartStop.Text = server.Running ? T("モデルを止める", "Stop the model") : T("おすすめのモデルを起動", "Start the recommended model");
+            trayStartStop.Text = server.Running ? T("モデルを止める", "Stop the model")
+                : HomeChosen && !Settings.Conductor && !Settings.Fortissimo ? T($"{CurrentName()} を起動", $"Start {CurrentName()}")
+                : T("おすすめのモデルを起動", "Start the recommended model");
             trayStartStop.Enabled = server.Running || !Held;
         }
 
-        /// <summary>The catalog id of the model running or starting, else the recommended one.</summary>
-        string? CurrentId() => server.Running || server.State == RunState.Ready ? server.RunningModel ?? server.ModelId ?? state?.Best : state?.Best;
+        /// <summary>The catalog id of the model running or starting, else the one Home's Start runs.</summary>
+        string? CurrentId() => server.Running || server.State == RunState.Ready ? server.RunningModel ?? server.ModelId ?? HomeId() : HomeId();
+
+        /// <summary>
+        /// The model Home's Start runs: the one the user last started from the Models page (<see cref="Settings.HomeModel"/>)
+        /// while it is in the list and fits here, else the recommended one.
+        /// </summary>
+        string? HomeId()
+        {
+            var chosen = Settings.HomeModel;
+            var m = chosen != null ? state?.Model(chosen) : null;
+            return m != null && State.Flag(m, "fits") ? chosen : state?.Best;
+        }
+
+        /// <summary>Home's Start runs a model the user chose, not the recommended one.</summary>
+        bool HomeChosen => state != null && HomeId() is string h && h != state.Best;
+
+        /// <summary>Home's (and the tray's) Start: the chosen model in the plain mode, else what the mode picks.</summary>
+        void StartHome() => StartServer(HomeChosen && !Settings.Conductor && !Settings.Fortissimo ? HomeId() : null);
+
+        /// <summary>A model started from the Models page: Home offers it from then on (the recommended one: back to that).</summary>
+        void StartChosen(string id)
+        {
+            try { Settings.HomeModel = id == state?.Best ? null : id; }
+            catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            StartServer(id);
+        }
 
         /// <summary>Conductor mode: the running server's mode, else the one the start button uses.</summary>
         bool ConductorMode => server.Running || server.State == RunState.Ready ? server.Conductor : Settings.Conductor;
 
+        /// <summary>Fortissimo mode: the running server's mode, else the one the start button uses.</summary>
+        bool FortissimoMode => server.Running || server.State == RunState.Ready ? server.Fortissimo : Settings.Fortissimo;
+
         string CurrentName()
         {
             if (ConductorMode) return T("コンチェルトモード", "Concerto mode");
+            // (Fortissimo picks its model at the start: until the engine names it, the mode is the name)
+            if (FortissimoMode && server.RunningModel == null && server.ModelId == null) return T("フォルティッシモモード", "Fortissimo mode");
             var id = CurrentId();
             var m = id != null ? state?.Model(id) : null;
             return m != null ? State.Str(m, "name") : id ?? "";
@@ -926,6 +1055,7 @@ namespace GPUEnsembleApp
             Heading(col, T("ホーム", "Home"));
             var w = Width0;
             if (role.Length == 0 && Engine.StateFile == null) RoleQuestion(col, w);
+            if (state?.Latest != null) NewVersion(col, w, state.Latest);
             var card = Card();
             card.MinimumSize = new Size(w, 0);
             card.MaximumSize = new Size(w, 0);
@@ -949,6 +1079,24 @@ namespace GPUEnsembleApp
                         card.Controls.Add(Label(T($"コンテキスト: {server.Context:N0} トークン", $"Context: {server.Context:N0} tokens"), Small, Muted));
                     if (server.OwnEngine)
                         card.Controls.Add(Label(T("エンジン: GPUEnsemble の独自エンジン（ベータ）", "Engine: GPUEnsemble's own (beta)"), Small, Muted));
+                    else if (server.OwnEngineFellBack != null)
+                    {
+                        // (the switch to llama.cpp was said in the log only)
+                        var why = CauseText(server.OwnEngineFellBack);
+                        card.Controls.Add(Wrap(T("エンジン: llama.cpp（独自エンジンは起動できなかったので切り替えました）", "Engine: llama.cpp (the own engine did not start, so llama.cpp took over)")
+                                               + (why != null ? " " + why : ""), inner, Small, Muted));
+                    }
+                    // (whether the model reads pictures, and where its reader runs, was said in the log only)
+                    if (server.Pictures == "gpu")
+                        card.Controls.Add(Label(T("画像: 読めます（チャット画面で添付します）", "Pictures: on (attach them in the chat page)"), Small, Muted));
+                    else if (server.Pictures == "cpu")
+                        card.Controls.Add(Wrap(T("画像: 読めます（チャット画面で添付します）。GPU のメモリをモデルに使うため、画像を読む部品は CPU で動かしています。答える速さはそのままで、画像を 1 枚読むのに十数秒ほどかかります（CPU の速さによります）。",
+                                                 "Pictures: on (attach them in the chat page). The picture reader runs on the CPU so that the model keeps the GPU's memory: answers keep their speed, and each picture takes some 15 s to read (it depends on the CPU)."),
+                                               inner, Small, Muted));
+                    else if (server.Pictures == "none")
+                        card.Controls.Add(Wrap(T("画像: 読めません。画像を読む部品を用意できなかったので、画像なしで起動しました（理由はログにあります）。",
+                                                 "Pictures: off. The picture reader could not be had, so the model started without it (the log says why)."),
+                                               inner, Small, Muted));
                     var chatAt = server.ChatUrl + "chat";
                     card.Controls.Add(Label(T($"チャット: {chatAt}　API: {server.ChatUrl}v1", $"Chat: {chatAt}   API: {server.ChatUrl}v1"), Small, Muted));
                     card.Controls.Add(Row(
@@ -965,7 +1113,7 @@ namespace GPUEnsembleApp
                             () => T($"{server.Done:0.0} / {server.Total:0.0} GB　{TimeLeft(server.MinutesLeft)}", $"{server.Done:0.0} / {server.Total:0.0} GB, {TimeLeft(server.MinutesLeft)}"), inner, 10);
                     }
                     else
-                        card.Controls.Add(Wrap(T("初回は GPU の準備に数分かかることがあります。経過はログに出ます。", "The first start can take a few minutes to prepare the GPUs. The log shows how far it is."), inner, Small, Muted));
+                        StartingSteps(card, inner);
                     card.Controls.Add(Row(
                         Button(T("中止", "Cancel"), false, (s, e) => server.Stop()),
                         Button(T("ログを見る", "Show log"), false, (s, e) => Show(Page.Log))));
@@ -974,7 +1122,15 @@ namespace GPUEnsembleApp
                     if (server.State == RunState.Failed)
                     {
                         card.Controls.Add(Status(T("エラーで止まりました", "Stopped with an error"), Bad));
-                        if (server.LastError.Length > 0) card.Controls.Add(Wrap(server.LastError, inner, Body, Muted));
+                        // (the card below then offers the recommended model: say which one stopped)
+                        if (!string.IsNullOrEmpty(server.ThisRunModel))
+                            card.Controls.Add(Label(T($"止まったモデル: {server.ThisRunModel}", $"Model that stopped: {server.ThisRunModel}"), Small, Muted));
+                        var cause = CauseText(Lines.FailureCause(server.Log));
+                        if (cause != null) card.Controls.Add(Wrap(cause, inner, Body));
+                        if (server.LastError.Length > 0) card.Controls.Add(Wrap(server.LastError, inner, cause != null ? Small : Body, Muted));
+                        else if (cause == null)
+                            card.Controls.Add(Wrap(T("理由はログに出ています。", "The log shows why."), inner, Body, Muted));
+                        card.Controls.Add(Row(Button(T("ログを見る", "Show log"), false, (s, e) => Show(Page.Log))));
                     }
                     else
                         card.Controls.Add(Status(T("止まっています", "Stopped"), Idle));
@@ -1000,16 +1156,47 @@ namespace GPUEnsembleApp
                             ? new List<(Action<Control, int>, int)> { (ModeChoice, 2) }  // pictures and video are roles of the cards then
                             : new List<(Action<Control, int>, int)> { (ModeChoice, 2), (ImageChoice, 2), (VideoChoice, 2) });
                     }
+                    else if (FortissimoMode && state != null)
+                    {
+                        card.Controls.Add(Label(T("フォルティッシモモード", "Fortissimo mode"), Small, Muted));
+                        card.Controls.Add(Label(T("載るいちばん大きいモデル", "The largest model that fits"), Big));
+                        card.Controls.Add(Wrap(T("この PC の GPU と RAM、つないだ PC の GPU と貸された RAM、この PC のドライブを合わせて、載るいちばん大きいモデルを起動時に選びます。カードにも RAM にも載らない分はドライブから読むので、速いドライブ（NVMe SSD）向きです。速さは 1 秒に 1〜6 トークンほどです（試験段階）。",
+                                                 "At the start the largest model is chosen that fits this PC's GPUs and RAM, the linked PCs' GPUs and the RAM they lend, and this PC's drive. What fits neither on the cards nor in RAM is read from the drive, so a fast drive (NVMe SSD) is needed. About 1 to 6 tokens a second (experimental)."), inner, Body, Muted));
+                        // What a start without a chosen model would run, and what it would download first.
+                        var pick = state.FortissimoPick;
+                        if (pick != null)
+                        {
+                            card.Controls.Add(Wrap(T($"いま起動すると: {State.Str(pick, "name")}（見積もり {State.Num(pick, "speed"):0.0} トークン/秒）",
+                                                     $"A start now runs: {State.Str(pick, "name")} (about {State.Num(pick, "speed"):0.0} tokens/s)"), inner, Body));
+                            card.Controls.Add(Wrap(State.Flag(pick, "downloaded")
+                                ? T("この PC にあるモデルです。モデルのダウンロードはありません。ほかの PC が RAM を貸していると、もっと大きいモデルになることがあります。",
+                                    "This model is on this PC: no model is downloaded. With RAM lent by other PCs, a larger model may be chosen.")
+                                : T($"この PC に動かせるモデルがないので、最初に {Gib(State.Num(pick, "file_gib"))} をダウンロードします。",
+                                    $"No model on this PC runs in this mode, so {Gib(State.Num(pick, "file_gib"))} is downloaded first."), inner, Small, Muted));
+                        }
+                        card.Controls.Add(Row(
+                            Button(T("起動", "Start"), true, (s, e) => StartServer(null)),
+                            Button(T("モデルを選んで起動", "Choose the model"), false, (s, e) => Show(Page.Models))));
+                        // (one under the other: half the card is too narrow for the three mode buttons)
+                        ContextChoice(card, inner);
+                        ModeChoice(card, inner);
+                        // The model is chosen at the start: the recommended model's split below would be another model's.
+                        model = null;
+                    }
                     else if (model != null)
                     {
-                        card.Controls.Add(Label(T("おすすめのモデル", "Recommended model"), Small, Muted));
+                        var chosen = HomeChosen;
+                        card.Controls.Add(Label(chosen ? T("前回選んだモデル", "The model you chose last") : T("おすすめのモデル", "Recommended model"), Small, Muted));
                         card.Controls.Add(Label(State.Str(model, "name"), Big));
                         card.Controls.Add(Speed(State.Num(model, "speed"), Stages(model).Count(s => s.TryGetValue("first", out var f) && f != null), estimate: true));
                         if (!State.Flag(model, "downloaded"))
                             card.Controls.Add(Label(T($"初回は {Gib(State.Num(model, "file_gib"))} をダウンロードします", $"Downloads {Gib(State.Num(model, "file_gib"))} the first time"), Small, Muted));
                         card.Controls.Add(Row(
-                            Button(T("起動", "Start"), true, (s, e) => StartServer(null)),
+                            Button(T("起動", "Start"), true, (s, e) => StartHome()),
                             Button(T("ほかのモデルを選ぶ", "Choose another model"), false, (s, e) => Show(Page.Models))));
+                        // A model started from the Models page stays here; one click goes back to the recommended one.
+                        var best = chosen && state?.Best != null ? state.Model(state.Best) : null;
+                        if (best != null) card.Controls.Add(BackToRecommended(State.Str(best, "name")));
                         if (worker.Running)
                             card.Controls.Add(Wrap(T("使っていない間は、この PC の GPU をほかの PC に貸しています。起動を押すと、貸すのをやめてここで動かします。",
                                                      "While no model runs here, this PC lends its GPUs to other PCs. Start stops the lending and runs the model here."), inner, Small, Muted));
@@ -1017,7 +1204,8 @@ namespace GPUEnsembleApp
                         var choices = new List<(Action<Control, int>, int)> { (BoostChoice, 2) };
                         if (!ConductorMode) choices.Add((ContextChoice, 3));
                         if (!ConductorMode && State.Flag(model, "own_engine")) choices.Add((EngineChoice, 2));
-                        if (Settings.ConcertoOffered) choices.Add((ModeChoice, 2));
+                        if (!ConductorMode && State.Flag(model, "vision")) choices.Add((SeeChoice, 2));
+                        if (Settings.ConcertoOffered || Settings.FortissimoOffered) choices.Add((ModeChoice, Settings.ConcertoOffered && Settings.FortissimoOffered ? 3 : 2));
                         Choices(card, inner, choices);
                     }
                     else if (state != null)
@@ -1025,6 +1213,8 @@ namespace GPUEnsembleApp
                     break;
             }
 
+            // (Fortissimo: while it starts, the model is not known yet, and `state` holds the ensemble's plan)
+            if (FortissimoMode && server.State != RunState.Ready) model = null;
             // How the model is split over the GPUs, in their colors.
             var stages = Stages(model).ToList();
             var map = new GpuMap(state, stages);
@@ -1053,7 +1243,7 @@ namespace GPUEnsembleApp
                 {
                     var s = stages[k];
                     var item = Row(new Dot(map.Color(map.Stage[k])) { Margin = new Padding(0, Px(5), Px(6), 0) },
-                        Label($"{ShortGpu(State.Str(s, "gpu"))}  {State.Num(s, "used_gib"):0.#} GB ・ {T("層", "layers")} {State.Num(s, "first"):0}-{State.Num(s, "last"):0}", Small, Muted));
+                        Label($"{ShortGpu(State.Str(s, "gpu"), GpuNames())}  {State.Num(s, "used_gib"):0.#} GB ・ {T("層", "layers")} {State.Num(s, "first"):0}-{State.Num(s, "last"):0}", Small, Muted));
                     item.WrapContents = false;
                     item.Margin = new Padding(0, 0, Px(18), 0);
                     legend.Controls.Add(item);
@@ -1076,7 +1266,7 @@ namespace GPUEnsembleApp
                 var ramMany = conducting ? null : RamCard(model, Px(250));
                 if (ramMany != null) col.Controls.Add(ramMany);
                 foreach (var note in state.Notes)
-                    col.Controls.Add(Wrap(note, w, Small, Muted));
+                    col.Controls.Add(Wrap(NoteText(note), w, Small, Muted));
                 col.Controls.Add(Row(Button(T("もう一度調べる", "Look again"), false, (s, e) => ReadState())));
                 return;
             }
@@ -1094,8 +1284,59 @@ namespace GPUEnsembleApp
                     "No GPU was found. Models use the GPUs of other PCs, or run on the CPU alone."), Body, Muted));
             col.Controls.Add(gpus);
             foreach (var note in state.Notes)
-                col.Controls.Add(Wrap(note, w, Small, Muted));
+                col.Controls.Add(Wrap(NoteText(note), w, Small, Muted));
             col.Controls.Add(Row(Button(T("もう一度調べる", "Look again"), false, (s, e) => ReadState())));
+        }
+
+        /// <summary>The engine's notes on the GPUs, in Japanese where the app knows them (the E5, 2026-12-14: 「left out by choice: GPU0 …」 on the Japanese page).</summary>
+        static string NoteText(string note)
+        {
+            const string leftOut = "left out by choice: ";
+            if (note.StartsWith(leftOut, StringComparison.Ordinal))
+                return T("使わないことにした GPU: ", "Left out by choice: ") + note.Substring(leftOut.Length);
+            return Ui.Japanese ? NoteJa(note) ?? note : note;
+        }
+
+        // The engine's notes (devices.py, cli.py), which are English, as the Japanese page says them. A browser with a
+        // few tabs open is enough for the RAM note, so it was the English line most people saw on Home (2026-12-14).
+        static readonly (System.Text.RegularExpressions.Regex Line, string Ja)[] noteJa =
+        {
+            (new System.Text.RegularExpressions.Regex(@"^other programs hold more RAM than usual \((?<free>[\d.]+) GiB free now\): plans keep (?<keep>[\d.]+) GiB of weights in RAM instead of (?<share>[\d.]+)"),
+             "ほかのプログラムがいつもより多く RAM を使っています（いま空き {free} GiB）。RAM に置く重みを {share} GiB から {keep} GiB に減らして見積もっています。プログラムを閉じると、もっと大きなモデルが入ります。"),
+            (new System.Text.RegularExpressions.Regex(@"^--skip-gpu (?<name>.+?): no GPU of that name now"),
+             "使わないことにした GPU「{name}」がいまは見つかりません。それを除いて続けます。"),
+            (new System.Text.RegularExpressions.Regex(@"^(?<dev>\S+) \((?<name>.+)\) is built into the processor and shares the RAM; it is not used"),
+             "{name} は CPU に内蔵された GPU で、RAM を共有するため使いません。"),
+            (new System.Text.RegularExpressions.Regex(@"^llama\.cpp's Vulkan build did not list the cards \(exit code (?<code>-?\d+)\)"),
+             "llama.cpp（Vulkan 版）がカードを一覧にできませんでした（終了コード {code}）。nvidia-smi で調べ直しています。"),
+            (new System.Text.RegularExpressions.Regex(@"^(?<names>.+): run through llama\.cpp's Vulkan build, which `up` installs"),
+             "{names} は llama.cpp の Vulkan 版で動かします。最初にモデルを起動するときに入れるので、それまでは見積もりに入りません。"),
+            (new System.Text.RegularExpressions.Regex(@"^no GPU found on this PC"),
+             "この PC に GPU は見つかりませんでした。この PC が受け持つ層は CPU で動かし、残りはほかの PC のカードが受け持ちます。"),
+            (new System.Text.RegularExpressions.Regex(@"^drive: the model file's drive reads at (?<rate>[\d.]+) GB/s; experts left in the file would come in at about (?<eff>[\d.]+) GB/s"),
+             "モデルのファイルがあるドライブの読み込み: 毎秒 {rate} GB（ファイルに残すエキスパートは毎秒約 {eff} GB で読みます）。"),
+            (new System.Text.RegularExpressions.Regex(@"^conductor mode needs at least two cards"),
+             "コンチェルトモードには GPU が 2 枚以上（または自分でモデルを動かすほかの PC）が要ります。"),
+            (new System.Text.RegularExpressions.Regex(@"^no model in the list can conduct on (?<gpu>.+?) at (?<speed>[\d.]+) tokens/s"),
+             "{gpu} で毎秒 {speed} トークン以上で指揮できるモデルが一覧にありません。"),
+            (new System.Text.RegularExpressions.Regex(@"^no model fits the other cards fast enough to be an agent"),
+             "ほかのカードに、担当として十分な速さで入るモデルがありません。"),
+            (new System.Text.RegularExpressions.Regex(@"^(?:note: )?the drive with the model file could not be measured"),
+             "モデルのファイルがあるドライブの速さを測れなかったので、エキスパートはすべて GPU か RAM に置く前提で見積もっています。"),
+        };
+
+        static string? NoteJa(string note)
+        {
+            foreach (var (line, ja) in noteJa)
+            {
+                var m = line.Match(note);
+                if (!m.Success) continue;
+                var text = ja;
+                foreach (var name in line.GetGroupNames())
+                    text = text.Replace("{" + name + "}", m.Groups[name].Value);
+                return text;
+            }
+            return null;
         }
 
         /// <summary>A text that follows the monitor's readings (and turns red when <paramref name="text"/> says so).</summary>
@@ -1130,13 +1371,79 @@ namespace GPUEnsembleApp
             {
                 if (row.IsDisposed) return;
                 var real = MeasuredSpeed();
-                var n = real.HasValue ? SpeedText(real.Value) : $"{estimate:0.0}";
+                // (Fortissimo: the state's plan of this model is the ensemble's, which may not fit it at all;
+                // the estimate of the plan that runs comes from the monitor)
+                var planned = estimate > 0 ? estimate : monitor.Last != null && State.Flag(monitor.Last, "running") ? State.Num(monitor.Last, "estimate") : 0;
+                var n = real.HasValue ? SpeedText(real.Value) : planned > 0 ? $"{planned:0.0}" : "…";
                 var u = SpeedUnit(gpus, real.HasValue ? T("実測", "measured") : T("見込み", "estimate"));
                 if (number.Text != n) number.Text = n;
                 if (unit.Text != u) unit.Text = u;
             };
             update();
             live.Add(update);
+        }
+
+        /// <summary>
+        /// What a start is doing and how long it has taken, brought up to date each second: a start of a large model
+        /// takes minutes (a viewer: 220 s to load, 163 s to warm up), and Home said only that it can take a few minutes.
+        /// </summary>
+        void StartingSteps(Control parent, int width)
+        {
+            Func<string> text = () =>
+            {
+                var gone = DateTime.Now - server.StartedAt;
+                var took = gone.TotalMinutes >= 1
+                    ? T($"{(int)gone.TotalMinutes} 分 {gone.Seconds} 秒", $"{(int)gone.TotalMinutes} min {gone.Seconds} s")
+                    : T($"{gone.Seconds} 秒", $"{gone.Seconds} s");
+                return T($"経過 {took} ・ {PhaseText(server.Phase)}", $"{took} so far · {PhaseText(server.Phase)}");
+            };
+            var label = Wrap(text(), width, Body);
+            parent.Controls.Add(label);
+            parent.Controls.Add(Wrap(T("大きいモデルや HDD に置いたモデルは、読み込みに数分かかります。初めての PC では、そのあとのウォームアップも数分かかります。経過はログにも出ます。",
+                                       "A large model, or one on a hard disk, takes minutes to load; on a PC's first start the warm-up takes minutes too. The log shows how far it is."),
+                                     width, Small, Muted));
+            live.Add(() =>
+            {
+                if (label.IsDisposed) return;
+                var t = text();
+                if (label.Text != t) label.Text = t;
+            });
+        }
+
+        /// <summary>The step of a start (<see cref="Lines.Phase"/>) in words.</summary>
+        static string PhaseText(string phase)
+        {
+            switch (phase)
+            {
+                case "remote": return T("ほかの PC と重みの受け渡しをしています", "Passing weights to and from the other PCs");
+                case "load": return T("モデルを GPU と RAM に読み込んでいます", "Loading the model into the GPUs and RAM");
+                case "context": return T("会話用のメモリを用意しています", "Preparing memory for the conversation");
+                case "warmup": return T("ウォームアップ中です（GPU 用の処理を準備しています）", "Warming up (preparing the GPU code)");
+                default: return T("モデルを起動しています", "Starting the model");
+            }
+        }
+
+        /// <summary>Why a model stopped (<see cref="Lines.FailureCause"/>) and what to do, else null.</summary>
+        static string? CauseText(string? cause)
+        {
+            switch (cause)
+            {
+                case "vram": return T("GPU のメモリが足りませんでした。コンテキストを短くするか、小さいモデルを選んでください。ほかのアプリが GPU を使っていないかも確かめてください。",
+                                      "A GPU ran out of memory. Choose a shorter context or a smaller model, and check that no other app is using the GPU.");
+                case "ram": return T("この PC の RAM が足りませんでした。ほかのアプリを閉じるか、小さいモデルを選んでください。",
+                                     "This PC ran out of RAM. Close other apps or choose a smaller model.");
+                case "port": return T("使うポートがほかのプログラムに使われていました。そのプログラムを閉じてから、もう一度起動してください。",
+                                      "Another program is using the port. Close it and start again.");
+                case "file": return T("モデルのファイルを読めませんでした。ダウンロードが途中で切れたか、ファイルが壊れているかもしれません。どのファイルかはログに出ています。",
+                                      "The model file cannot be read: its download may have been cut off, or the file is damaged. The log names the file.");
+                case "remote": return T("ほかの PC の GPU につながりませんでした。その PC で GPUEnsemble が動いているか、「つながる PC」で確かめてください。",
+                                        "The other PC's GPUs could not be reached. Check on the Other PCs page that GPUEnsemble runs there.");
+                case "disk": return T("保存先のドライブの空きが足りません。「モデル」の画面で、いらないモデルを削除するか、保存先を空きの多いドライブに変えてください。",
+                                      "The drive the models are saved on is full. On the Models page, delete models you do not need or choose a folder on a roomier drive.");
+                case "network": return T("Hugging Face からダウンロードできませんでした。インターネットにつながっているか確かめて、もう一度始めてください（続きからダウンロードします）。",
+                                         "The download from Hugging Face failed. Check the internet connection and start again (it goes on from where it stopped).");
+                default: return null;
+            }
         }
 
         /// <summary>The speed the monitor measured on the running model's answers, if it has one.</summary>
@@ -1156,7 +1463,9 @@ namespace GPUEnsembleApp
             string text;
             var now = State.Flag(m, "busy") ? T("回答中", "answering") : T("待機中", "idle");
             if (MeasuredSpeed().HasValue)
-                text = T($"いま {now} ・ 見込みは {State.Num(m, "estimate"):0.0} トークン/秒", $"Now {now} · the estimate was {State.Num(m, "estimate"):0.0} tokens/s");
+                text = State.Num(m, "estimate") > 0
+                    ? T($"いま {now} ・ 見込みは {State.Num(m, "estimate"):0.0} トークン/秒", $"Now {now} · the estimate was {State.Num(m, "estimate"):0.0} tokens/s")
+                    : T($"いま {now}", $"Now {now}");  // (no estimate: an older engine; it said "estimate 0.0")
             else if (m.ContainsKey("ready") && !State.Flag(m, "ready"))
                 text = T("ウォームアップ中です", "Warming up");
             else if (State.Flag(m, "busy"))
@@ -1171,8 +1480,30 @@ namespace GPUEnsembleApp
                 if (State.Flag(m, "slowest_cpu_experts"))
                     text += T("（その層のエキスパートを CPU が計算する時間を含む）", " (with the time the CPU takes for its layers' experts)");
             }
+            text += SlowReasonText(m);
             var slow = State.Num(m, "speed") > 0 && State.Num(m, "estimate") > 0 && State.Num(m, "speed") < 0.8 * State.Num(m, "estimate");
             return (text, slow);
+        }
+
+        /// <summary>The monitor's guess at why the model runs far below its estimate (a full card, RAM used up), or "".</summary>
+        string SlowReasonText(Dictionary<string, object> m)
+        {
+            if (!m.TryGetValue("slow_reasons", out var v) || !(v is object[] reasons)) return "";
+            var text = "";
+            foreach (var o in reasons)
+            {
+                if (!(o is Dictionary<string, object> r)) continue;
+                var kind = State.Str(r, "kind");
+                if (kind == "vram_full")
+                    text += T($"\n見込みよりかなり遅い原因の候補: {ShortGpu(State.Str(r, "gpu"))} のメモリが満杯です（{State.Num(r, "used_gib"):0.0} / {State.Num(r, "total_gib"):0.0} GiB）。"
+                              + "Windows はあふれた分を PC の RAM に移すため、数倍遅くなります。このカードを使うほかのソフトを閉じるか、文脈を短くしてください",
+                              $"\nLikely why it is far below the estimate: {ShortGpu(State.Str(r, "gpu"))} is full ({State.Num(r, "used_gib"):0.0} / {State.Num(r, "total_gib"):0.0} GiB). "
+                              + "Windows moves what does not fit into the PC's RAM, which is several times slower. Close other programs that use this card, or choose a shorter context");
+                else if (kind == "ram_short")
+                    text += T($"\n見込みよりかなり遅い原因の候補: PC の RAM の空きが {State.Num(r, "free_gib"):0.0} GiB しかなく、RAM に置いた重みをディスクから読み直しています。ほかのソフトを閉じるか、小さいモデルを選んでください",
+                              $"\nLikely why it is far below the estimate: only {State.Num(r, "free_gib"):0.0} GiB of RAM is free, so the weights kept in RAM are read back from the drive. Close other programs, or choose a smaller model");
+            }
+            return text;
         }
 
         /// <summary>A measured speed: slow models (a few tokens/s) need the second decimal to tell runs apart.</summary>
@@ -1227,6 +1558,8 @@ namespace GPUEnsembleApp
             {
                 if (model == null) return null;
                 var mine = Enumerable.Range(0, stages.Count).Where(k => map.Stage[k] == gi).Select(k => stages[k]).ToList();
+                // (Fortissimo places the model with its own plan, which `state` does not hold: say nothing rather than "not used")
+                if (mine.Count == 0 && FortissimoMode) return null;
                 if (mine.Count == 0) return () => (T("担当なし", "Not used"), true);
                 var layered = mine.Where(HasLayers).ToList();
                 var part = layered.Count > 0
@@ -1374,7 +1707,7 @@ namespace GPUEnsembleApp
             if (showPc)
                 c.Controls.Add(Label(State.Flag(g, "here") ? T("この PC", "This PC") : T($"別の PC（{State.Str(g, "pc")}）", $"Other PC ({State.Str(g, "pc")})"), Small, Muted));
             var on = GpuUsed(g);
-            c.Controls.Add(Label(ShortGpu(State.Str(g, "name")), H2, on ? Ink : Muted));
+            c.Controls.Add(Label(ShortGpu(State.Str(g, "name"), GpuNames()), H2, on ? Ink : Muted));
             var editing = EditingTeam && on;
             if (duty != null && !Held && !editing) LiveDuty(c, duty, cardW - Px(46));
             var vram = State.Num(g, "vram_gib");
@@ -1400,6 +1733,9 @@ namespace GPUEnsembleApp
             if (editing) TeamPickers(c, g, cardW - Px(46));
             return c;
         }
+
+        /// <summary>The names of the cards in <c>state</c>, to number two cards of one model (<see cref="ShortGpu(string, IEnumerable{string})"/>).</summary>
+        List<string> GpuNames() => state == null ? new List<string>() : state.Gpus.Select(x => State.Str(x, "name")).ToList();
 
         /// <summary>A card the user did not leave out (<c>state</c>'s <c>used</c>; an older engine says nothing: used).</summary>
         static bool GpuUsed(Dictionary<string, object> g) => !g.TryGetValue("used", out var v) || !(v is bool b) || b;
@@ -1606,16 +1942,38 @@ namespace GPUEnsembleApp
             card.Controls.Add(row);
             card.Controls.Add(Wrap(busy ? T("モデルの起動中やダウンロード中は変えられません。", "It cannot change while a model runs or downloads.")
                 : T("変えても、ダウンロード済みのモデルは移動しません（前の保存先に残ります）。", "Models already downloaded are not moved; they stay in the old folder."), w - Px(48), Small, Muted));
+            if (OnNetwork(folder))
+                card.Controls.Add(Wrap(T("共有フォルダです。ほかの PC でも同じフォルダを選ぶと、モデルのダウンロードは 1 回で済みます（同じモデルを同時に落とすときは、片方が終わるのを待ちます）。読み込みはネットワークの速さになるので、この PC の SSD より遅くなります。",
+                                         "This is a shared folder. Choose the same folder on the other PCs and each model is downloaded once (a PC waits while another downloads the same model). Models load at the network's speed, slower than from this PC's SSD."),
+                                       w - Px(48), Small, Muted));
             col.Controls.Add(card);
         }
+
+        /// <summary>Whether a folder is on another computer: a \\server\share path or a mapped network drive.</summary>
+        static bool OnNetwork(string folder)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(folder)) return false;
+                if (folder.StartsWith(@"\\")) return !folder.StartsWith(@"\\?\") || folder.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase);
+                var root = System.IO.Path.GetPathRoot(System.IO.Path.GetFullPath(folder));
+                return new System.IO.DriveInfo(root).DriveType == System.IO.DriveType.Network;
+            }
+            catch (Exception) { return false; }
+        }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        static extern bool GetDiskFreeSpaceEx(string directory, out ulong freeToCaller, out ulong total, out ulong totalFree);
 
         static double? FreeSpace(string folder)
         {
             try
             {
                 if (!System.IO.Directory.Exists(folder)) return null;
-                var root = System.IO.Path.GetPathRoot(System.IO.Path.GetFullPath(folder));
-                return new System.IO.DriveInfo(root).AvailableFreeSpace / (1024.0 * 1024 * 1024);
+                // GetDiskFreeSpaceEx takes a shared folder (\\server\share) too, which DriveInfo does not.
+                if (!GetDiskFreeSpaceEx(System.IO.Path.GetFullPath(folder), out var free, out _, out _)) return null;
+                return free / (1024.0 * 1024 * 1024);
             }
             catch (Exception) { return null; }
         }
@@ -1668,21 +2026,23 @@ namespace GPUEnsembleApp
                 update.Controls.Add(Button(showUncensored ? T("Uncensored を隠す", "Hide uncensored")
                                                           : T($"Uncensored も表示（{hiddenCount}）", $"Show uncensored ({hiddenCount})"),
                                            false, (s, e) => SetShowUncensored(!showUncensored)));
+            col.Controls.Add(update);
+            // What the list is doing, on a line of its own below the buttons: beside them it ran past the right
+            // edge of a narrow window and was cut off (the laptop, 2026-12-14).
             if (updatingCatalog)
             {
                 update.Controls[0].Enabled = false;
-                var busyNote = Label(CatalogNoteText(), Small, Muted);
+                var busyNote = Wrap(CatalogNoteText(), w, Small, Muted);
                 catalogNote = busyNote;
-                busyNote.Margin = new Padding(Px(10), Px(13), 0, 0);
-                update.Controls.Add(busyNote);
+                busyNote.Margin = new Padding(0, Px(6), 0, 0);
+                col.Controls.Add(busyNote);
             }
             if (addingModel)
             {
-                var addNote = Label(T("追加するモデルのファイルを読んでいます…", "Reading the file of the model to add..."), Small, Muted);
-                addNote.Margin = new Padding(Px(10), Px(13), 0, 0);
-                update.Controls.Add(addNote);
+                var addNote = Wrap(T("追加するモデルのファイルを読んでいます…", "Reading the file of the model to add..."), w, Small, Muted);
+                addNote.Margin = new Padding(0, Px(6), 0, 0);
+                col.Controls.Add(addNote);
             }
-            col.Controls.Add(update);
             var list = Card();
             list.MinimumSize = new Size(w, 0);
             list.MaximumSize = new Size(w, 0);
@@ -1709,7 +2069,7 @@ namespace GPUEnsembleApp
             Head(T("モデル", "Model")); Head(T("速さ（見込み）", "Speed (est.)")); Head(T("大きさ", "Size")); Head("");
             var busy = server.Running || Held || afterLending != null;
             // "The higher, the better": the models that run here first, each part in the list's order.
-            foreach (var m in state.Models.Where(x => !Hidden(x)).OrderBy(x => State.Flag(x, "fits") ? 0 : 1))
+            foreach (var m in state.Models.Where(x => !Hidden(x) && !removedIds.Contains(State.Str(x, "id"))).OrderBy(x => State.Flag(x, "fits") ? 0 : 1))
             {
                 var id = State.Str(m, "id");
                 var fits = State.Flag(m, "fits");
@@ -1717,6 +2077,7 @@ namespace GPUEnsembleApp
                 name.Margin = new Padding(0, Px(12), 0, Px(12));
                 name.Controls.Add(Label(State.Str(m, "name"), Bold, fits ? Ink : Muted));
                 if (id == state.Best) name.Controls.Add(Label(T("おすすめ", "Recommended"), Small, Purple));
+                if (id == HomeId() && HomeChosen) name.Controls.Add(Label(T("ホームの起動で動くモデル（前回選んだもの）", "Home's Start runs it (you chose it last)"), Small, Good));
                 if (State.Flag(m, "new"))
                     name.Controls.Add(Label(T("新着・未検証（Hugging Face で人気の新しいモデル）", "New, not checked (popular on Hugging Face)"), Small, Gold));
                 if (State.Tags(m).Contains("uncensored"))
@@ -1726,7 +2087,11 @@ namespace GPUEnsembleApp
                 {
                     var repo = State.Str(m, "hf_repo");
                     name.Controls.Add(Label(T("自分で追加・未検証", "Added by you, not checked"), Small, DeepBlue));
-                    name.Controls.Add(Label(repo, Small, Muted));
+                    // (a file of this PC, added where it is: its path instead of a repository)
+                    name.Controls.Add(Wrap(repo.Length > 0 ? repo : State.Str(m, "local_file"), w - Px(560), Small, Muted));
+                    if (repo.Length == 0 && !State.Flag(m, "downloaded"))
+                        name.Controls.Add(Wrap(T("このファイルが見つかりません。動かしたときは、一覧から外して追加し直してください。",
+                                                 "This file is no longer there. If it moved, take it off the list and add it again."), w - Px(560), Small, Bad));
                     var off = new LinkLabel
                     {
                         Text = T("一覧から外す", "Take off the list"),
@@ -1742,7 +2107,28 @@ namespace GPUEnsembleApp
                     off.LinkClicked += (s, e) => RemoveModel(id, shown);
                     name.Controls.Add(off);
                 }
-                name.Controls.Add(Wrap(fits ? Placement(m) : T("この PC には入りません", "Does not fit on this PC"), w - Px(560), Small, Muted));
+                name.Controls.Add(Wrap(fits ? Placement(m) : WhyNotFit(m), w - Px(560), Small, Muted));
+                if (State.Flag(m, "downloaded") && State.Str(m, "hf_repo").Length > 0 && !(pull != null && pull.Id == id && pull.Running))
+                {
+                    // The disk is freed here (a 59 GiB model stayed until the user found its folder by hand). A link
+                    // under the name: as a third thing beside 「ダウンロード済み」 and 「起動」 it was cut off at the right
+                    // edge of the list (the laptop, 2026-12-14), and a slip of the hand next to 「起動」 costs a download.
+                    var del = new LinkLabel
+                    {
+                        Text = T("ダウンロードしたファイルを削除", "Delete the downloaded file"),
+                        Font = Small,
+                        AutoSize = true,
+                        LinkColor = Muted,
+                        ActiveLinkColor = Ink,
+                        BackColor = Color.Transparent,
+                        Margin = new Padding(0, Px(2), 0, Px(4)),
+                        Enabled = !server.Running && !deletingModel,
+                    };
+                    var shownName = State.Str(m, "name");
+                    var gib = State.Num(m, "file_gib");
+                    del.LinkClicked += (s, e) => DeleteModel(id, shownName, gib);
+                    name.Controls.Add(del);
+                }
                 table.Controls.Add(name);
                 var sp = Label(fits ? T($"{State.Num(m, "speed"):0.#} トークン/秒", $"{State.Num(m, "speed"):0.#} tokens/s") : "-", Body, fits ? Ink : Muted);
                 sp.Margin = new Padding(0, Px(14), 0, 0);
@@ -1763,26 +2149,83 @@ namespace GPUEnsembleApp
                     act.Controls.Add(box);
                     act.Controls.Add(Button(T("止める", "Stop"), false, (s, e) => pull?.Stop()));
                 }
+                else if (pull != null && pull.Id == id && pull.State == RunState.Failed && !State.Flag(m, "downloaded"))
+                {
+                    // (a failed download vanished from the list without a word: the reason was only in the log)
+                    var box = Column(0);
+                    box.Margin = new Padding(0, 0, Px(10), 0);
+                    box.Controls.Add(Wrap(CauseText(Lines.FailureCause(pull.Log)) ?? T("ダウンロードが止まりました。理由はログに出ています。", "The download stopped. The log shows why."),
+                                          Px(250), Small, Bad));
+                    act.Controls.Add(box);
+                    var again = Button(T("続きから", "Resume"), false, (s, e) => StartPull(id));
+                    act.Controls.Add(again);
+                }
                 else if (fits && State.Flag(m, "downloaded"))
                 {
                     var done = Label(T("ダウンロード済み", "Downloaded"), Small, Good);
                     done.Margin = new Padding(0, Px(13), Px(10), 0);
                     act.Controls.Add(done);
-                    var b = Button(T("起動", "Start"), true, (s, e) => StartServer(id));
+                    var b = Button(T("起動", "Start"), true, (s, e) => StartChosen(id));
                     b.Enabled = !busy;
                     act.Controls.Add(b);
                 }
-                else if (fits)
+                else if (fits && State.Str(m, "hf_repo").Length > 0)
                 {
                     var b = Button(T("ダウンロード", "Download"), false, (s, e) => StartPull(id));
                     b.Enabled = pull == null || !pull.Running;
                     act.Controls.Add(b);
+                }
+                else if (State.Flag(m, "downloaded"))
+                {
+                    var done = Label(T("ダウンロード済み", "Downloaded"), Small, Muted);
+                    done.Margin = new Padding(0, Px(13), Px(10), 0);
+                    act.Controls.Add(done);
                 }
                 table.Controls.Add(act);
             }
             list.Controls.Add(table);
             col.Controls.Add(list);
             col.Controls.Add(Label(T($"保存先: {state.ModelsDir}", $"Saved in {state.ModelsDir}"), Small, Muted));
+        }
+
+        // plan.make_plan: "NAME does not fit: it needs about 59.0 GiB of weights plus KV cache, and the GPUs and RAM offer 48.2 GiB"
+        static readonly System.Text.RegularExpressions.Regex notFit =
+            new System.Text.RegularExpressions.Regex(@"needs about (?<need>[\d.]+) GiB of weights.* offer (?<have>[\d.]+) GiB");
+
+        /// <summary>Why a model is not on this PC's list of runnable ones: how much it needs and what the GPUs and RAM give
+        /// (the list said only "Does not fit on this PC").</summary>
+        static string WhyNotFit(Dictionary<string, object> m)
+        {
+            var g = notFit.Match(State.Str(m, "error"));
+            if (!g.Success) return T("この PC には入りません", "Does not fit on this PC");
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            var need = double.Parse(g.Groups["need"].Value, inv);
+            var have = double.Parse(g.Groups["have"].Value, inv);
+            return T($"この PC には入りません: 重みだけで約 {need:0.#} GiB 要りますが、GPU と RAM で使えるのは {have:0.#} GiB です（ほかの PC とつなぐと入ることがあります）",
+                     $"Does not fit on this PC: its weights alone need about {need:0.#} GiB, the GPUs and RAM give {have:0.#} GiB (linking other PCs may make it fit)");
+        }
+
+        /// <summary>The link under Home's Start that forgets the chosen model, so that Start runs the recommended one again.</summary>
+        Control BackToRecommended(string bestName)
+        {
+            var link = new LinkLabel
+            {
+                Text = T($"おすすめのモデルに戻す（{bestName}）", $"Back to the recommended model ({bestName})"),
+                Font = Small,
+                AutoSize = true,
+                LinkColor = Muted,
+                ActiveLinkColor = Ink,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, Px(6), 0, Px(4)),
+            };
+            link.LinkClicked += (s, e) =>
+            {
+                try { Settings.HomeModel = null; }
+                catch (Exception x) { AppendLog("[app] could not save the setting: " + x.Message); }
+                UpdateTray();
+                Render();
+            };
+            return link;
         }
 
         /// <summary>How the model is placed, in plain words: "GPU 3 枚 ・ 一部の層は CPU".</summary>
@@ -1801,7 +2244,9 @@ namespace GPUEnsembleApp
             if (l.TryGetValue("experts_on_gpu", out var e) && e != null)
             {
                 var f = State.Num(l, "experts_on_gpu");
-                parts.Add(f >= 0.995 ? T("エキスパートはすべて GPU", "all experts on the GPUs") : T($"エキスパートの {f:0%} を GPU、残りは CPU", $"{f:0%} of the experts on the GPUs, the rest on the CPU"));
+                parts.Add(f >= 0.995 ? T("エキスパートはすべて GPU", "all experts on the GPUs")
+                          : f < 0.005 ? T("エキスパートはすべて CPU", "all experts on the CPU")
+                          : T($"エキスパートの {f:0%} を GPU、残りは CPU", $"{f:0%} of the experts on the GPUs, the rest on the CPU"));
             }
             if (State.Str(l, "kv") != "f16" && State.Str(l, "kv").Length > 0) parts.Add(T("会話の記憶を圧縮", "compressed chat memory"));
             if (State.Flag(l, "there")) parts.Add(T("別の PC で動かします", "runs on the other PC"));
@@ -1901,6 +2346,21 @@ namespace GPUEnsembleApp
             how.Controls.Add(Row(
                 Button(T("つなぐ", "On"), trust, (s, e) => SetTrustLan(true)),
                 Button(T("毎回聞く", "Ask"), !trust, (s, e) => SetTrustLan(false))));
+            if (Settings.FortissimoOffered)
+            {
+                var lend = Settings.LendRam;
+                var lendTitle = Label(T("GPU を貸すとき、RAM も貸す", "Lend this PC's RAM too, with its GPUs"), Bold);
+                lendTitle.Margin = new Padding(0, Px(14), 0, 0);
+                how.Controls.Add(lendTitle);
+                how.Controls.Add(Wrap(T("フォルティッシモモードのメイン PC が、この PC の RAM にもモデルの層を置けるようになります。その層はこの PC の CPU が計算します。切り替えるとすぐに貸し直します（試験段階）。",
+                                        "A main PC in Fortissimo mode may then keep layers of its model in this PC's RAM; this PC's CPU computes them. Lending starts again with it as soon as you switch (experimental)."), inner, Small, Muted));
+                how.Controls.Add(Row(
+                    Button(T("貸す", "On"), lend, (s, e) => SetLendRam(true)),
+                    Button(T("貸さない", "Off"), !lend, (s, e) => SetLendRam(false))));
+                if (worker.Stale && worker.InUse)
+                    how.Controls.Add(Wrap(T("ほかの PC がこの PC の GPU を使っているので、使い終わってから貸し直します。",
+                                            "Another PC is using this PC's GPUs: lending starts again with this setting when it is done."), inner, Small, Purple));
+            }
             var atSignIn = Settings.OpenAtSignIn;
             var signIn = Label(T("Windows にサインインしたら、このアプリを開く", "Open this app when I sign in to Windows"), Bold);
             signIn.Margin = new Padding(0, Px(14), 0, 0);
@@ -1940,6 +2400,17 @@ namespace GPUEnsembleApp
                     line.Margin = new Padding(0, Px(2), 0, 0);
                     c.Controls.Add(line);
                 }
+                // Its GPUEnsemble version: one older than this PC's may run another llama.cpp, whose RPC does not match
+                var theirs = State.Str(wk, "version");
+                // (a PC that has not let this one in yet does not say its version)
+                var said = State.Flag(wk, "allowed") && !State.Flag(wk, "this_pc") && state.AppVersion.Length > 0;
+                var older = said && Older(theirs, state.AppVersion);
+                if (said)
+                    c.Controls.Add(Label(theirs.Length > 0 ? $"GPUEnsemble {theirs}" : T("GPUEnsemble 0.1.5 以前", "GPUEnsemble 0.1.5 or older"),
+                                         Small, older ? Bad : Muted));
+                if (older)
+                    c.Controls.Add(Wrap(T($"この PC（{state.AppVersion}）より古い版です。うまくつながらないときは、その PC も同じ版にしてください。",
+                                          $"Older than this PC's ({state.AppVersion}). If linking fails, update that PC to the same version."), cardW - Px(46), Small, Bad));
                 if (State.Flag(wk, "this_pc"))
                     c.Controls.Add(Label(T("この PC 自身（直接使います）", "This PC itself (used directly)"), Small, Muted));
                 else if (State.Flag(wk, "allowed"))
@@ -1956,8 +2427,67 @@ namespace GPUEnsembleApp
             add.Controls.Add(Wrap(T("その PC にもこのアプリを入れて開くと、ここに出てきます（役割が「自動」か「GPU を貸す」のとき）。別の場所の PC は、両方を Tailscale の同じアカウントにつなぎます。",
                                     "Install this app there too and open it; it shows up here (with Auto or Lend GPUs). For a PC at another place, sign both PCs in to the same Tailscale account."), cardW - Px(46), Small, Muted));
             add.Controls.Add(Row(Button(T("もう一度さがす", "Look again"), false, (s, e) => ReadState())));
+            // A PC that a broadcast does not reach (another subnet, a guest Wi-Fi, a second router): by its address
+            add.Controls.Add(Wrap(T("見つからないときは、その PC の IP アドレス（例: 192.168.1.20）か PC 名を入れて追加します。",
+                                    "Not found? Add it by its IP address (e.g. 192.168.1.20) or PC name."), cardW - Px(46), Small, Muted));
+            var box = new TextBox { Width = cardW - Px(150), Font = Body, BackColor = Ui.Theme.Ground, ForeColor = Ink };
+            var addBtn = Button(T("追加", "Add"), false, (s, e) => AddAddress(box.Text));
+            box.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; AddAddress(box.Text); } };
+            add.Controls.Add(Row(box, addBtn));
+            foreach (var a in Settings.PcAddresses())
+            {
+                var addr = a;
+                var off = new LinkLabel { Text = T($"{addr}（外す）", $"{addr} (remove)"), Font = Small, AutoSize = true, LinkColor = Muted,
+                                          ActiveLinkColor = Ink, BackColor = Color.Transparent, Margin = new Padding(0, Px(4), 0, 0) };
+                off.LinkClicked += (s, e) => { Settings.RemovePcAddress(addr); ReadState(); };
+                add.Controls.Add(off);
+            }
             list.Controls.Add(add);
             col.Controls.Add(list);
+        }
+
+        /// <summary>Whether version <paramref name="theirs"/> ("" = before 0.1.6, which did not say) is older than <paramref name="mine"/>.</summary>
+        static bool Older(string theirs, string mine)
+        {
+            if (mine.Length == 0) return false;
+            if (theirs.Length == 0) return true;
+            return System.Version.TryParse(theirs.Split('-')[0], out var a) && System.Version.TryParse(mine.Split('-')[0], out var b) && a < b;
+        }
+
+        void AddAddress(string text)
+        {
+            var address = text.Trim();
+            if (state == null || address.Length == 0) return;
+            if (!System.Text.RegularExpressions.Regex.IsMatch(address, @"^[A-Za-z0-9.\-:\[\]]{1,253}$"))
+            {
+                MessageBox.Show(this, T("IP アドレスか PC 名を入れてください（例: 192.168.1.20）。", "Type an IP address or a PC name (e.g. 192.168.1.20)."), "GPUEnsemble");
+                return;
+            }
+            try { Settings.AddPcAddress(address); }
+            catch (Exception x) { AppendLog("[app] could not save the address: " + x.Message); return; }
+            AppendLog("[link] look for a PC at " + address);
+            ReadState();
+        }
+
+        /// <summary>A newer GPUEnsemble is out (the app said nothing: viewers wrote from versions weeks old).</summary>
+        void NewVersion(FlowLayoutPanel col, int w, Dictionary<string, object> latest)
+        {
+            var c = Card(Notice, NoticeLine);
+            c.MinimumSize = new Size(w, 0);
+            c.MaximumSize = new Size(w, 0);
+            var version = State.Str(latest, "version");
+            var url = State.Str(latest, "url");
+            c.Controls.Add(Label(T($"新しい版 {version} が出ています", $"GPUEnsemble {version} is out"), Bold));
+            var current = State.Str(latest, "current");
+            c.Controls.Add(Wrap(T($"いまの版は {current} です。新しい版の zip を展開したら、このフォルダの data\\models を新しいほうの data に移すと、モデルをダウンロードし直さずに済みます。",
+                                  $"This is {current}. After unzipping the new version, move data\\models from this folder into the new one's data folder to keep the downloaded models."),
+                                w - Px(48), Small, Muted));
+            c.Controls.Add(Row(Button(T("ダウンロードのページを開く", "Open the download page"), false, (s, e) =>
+            {
+                try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+                catch (Exception x) { MessageBox.Show(this, x.Message, "GPUEnsemble"); }
+            })));
+            col.Controls.Add(c);
         }
 
         /// <summary>
@@ -2024,7 +2554,7 @@ namespace GPUEnsembleApp
             }
             if (members.Count == 0)
             {
-                card.Controls.Add(Wrap(T("このカードの組み合わせでは担当を組めませんでした: ", "No team fits these cards: ") + state.TeamError, inner, Body, Muted));
+                card.Controls.Add(Wrap(T("このカードの組み合わせでは担当を組めませんでした: ", "No team fits these cards: ") + NoteText(state.TeamError), inner, Body, Muted));
                 return;
             }
             foreach (var m in members)
@@ -2138,19 +2668,24 @@ namespace GPUEnsembleApp
 
         void ModeChoice(Control card, int inner)
         {
-            if (!Settings.ConcertoOffered) return;  // this version does not offer it (preview.py)
+            if (!Settings.ConcertoOffered && !Settings.FortissimoOffered) return;  // this version offers neither (preview.py)
             var on = Settings.Conductor;
+            var loud = Settings.Fortissimo;
             var title = Label(T("動かし方", "How to run"), Bold);
             title.Margin = new Padding(0, Px(14), 0, 0);
             card.Controls.Add(title);
             card.Controls.Add(Wrap(on
                 ? T("コンチェルト: カードごとに別のモデルを動かし、指揮者がほかのモデルに仕事を振り分けます（試験段階）。",
                     "Concerto: each card runs a model of its own, and the conductor hands work to the others (experimental).")
+                : loud
+                ? T("フォルティッシモ: ほかの PC の RAM とこの PC のドライブも使って、載るいちばん大きいモデルを動かします。遅くなります（試験段階）。",
+                    "Fortissimo: the largest model that fits, with other PCs' RAM and this PC's drive as well. Slow (experimental).")
                 : T("アンサンブル: 1 つの大きなモデルを GPU に分けて載せます。",
                     "Ensemble: one large model is split over the GPUs."), inner, Small, Muted));
-            card.Controls.Add(Row(
-                Button(T("アンサンブル", "Ensemble"), !on, (s, e) => SetConductor(false)),
-                Button(T("コンチェルト", "Concerto"), on, (s, e) => SetConductor(true))));
+            var buttons = new List<Control> { Button(T("アンサンブル", "Ensemble"), !on && !loud, (s, e) => SetMode(null)) };
+            if (Settings.ConcertoOffered) buttons.Add(Button(T("コンチェルト", "Concerto"), on, (s, e) => SetMode("conductor")));
+            if (Settings.FortissimoOffered) buttons.Add(Button(T("フォルティッシモ", "Fortissimo"), loud, (s, e) => SetMode("fortissimo")));
+            card.Controls.Add(Row(buttons.ToArray()));
         }
 
         /// <summary>Concerto mode: whether the team has a video member (<see cref="Settings.Video"/>), kept for the next starts.</summary>
@@ -2215,9 +2750,23 @@ namespace GPUEnsembleApp
             Render();
         }
 
-        void SetConductor(bool on)
+        /// <summary>The mode of the next starts: null = ensemble, "conductor" or "fortissimo".</summary>
+        void SetMode(string? mode)
         {
-            try { Settings.Conductor = on; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            try
+            {
+                if (mode == "fortissimo") Settings.Fortissimo = true;
+                else Settings.Conductor = mode == "conductor";  // (one setting holds the mode: this clears Fortissimo too)
+            }
+            catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            if (mode == "fortissimo" && state?.FortissimoPick == null) ReadState();  // the model that mode would start
+            Render();
+        }
+
+        void SetLendRam(bool on)
+        {
+            try { Settings.LendRam = on; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            RestartLending();  // the worker reads it only as it starts
             Render();
         }
 
@@ -2287,6 +2836,28 @@ namespace GPUEnsembleApp
             Render();
         }
 
+        /// <summary>Whether a model that can read pictures is started with its picture reader (<c>up --see</c>), so that
+        /// pictures can be attached in the chat page; off unless the user turns it on, kept for the next starts.</summary>
+        void SeeChoice(Control card, int inner)
+        {
+            var on = Settings.See;
+            var title = Label(T("画像を読む", "Read pictures"), Bold);
+            title.Margin = new Padding(0, Px(14), 0, 0);
+            card.Controls.Add(title);
+            card.Controls.Add(Wrap(T("このモデルは画像を読めます。オンにすると、チャット画面で画像を添付できます。画像を読む部品（1 GB 前後）がこの PC にまだなければ、最初にダウンロードします。GPU のメモリに余裕があれば部品も GPU に置きます。余裕がなければ CPU に置きます。答える速さはそのままで、画像を 1 枚読むのに十数秒ほどかかります（CPU の速さによります）。独自エンジンではなく llama.cpp で動かします。",
+                                     "This model can read pictures. When on, pictures can be attached in the chat page. Its picture reader (about 1 GB) is downloaded first when this PC does not have it yet. It goes on the GPU where there is room beside the model; otherwise it runs on the CPU: answers keep their speed, and each picture takes some 15 s to read (it depends on the CPU). llama.cpp runs the model, not the own engine."),
+                                   inner, Small, Muted));
+            card.Controls.Add(Row(
+                Button(T("オン", "On"), on, (s, e) => SetSee(true)),
+                Button(T("オフ", "Off"), !on, (s, e) => SetSee(false))));
+        }
+
+        void SetSee(bool on)
+        {
+            try { Settings.See = on; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+            Render();
+        }
+
         void SetBoost(bool on)
         {
             try { Settings.Boost = on; } catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
@@ -2300,12 +2871,17 @@ namespace GPUEnsembleApp
             Render();
         }
 
-        /// <summary>Starts the lending again with the new settings, unless another PC uses it now (then at its next start).</summary>
+        /// <summary>
+        /// Starts the lending again with the new settings. While another PC uses these GPUs, stopping would end its
+        /// model: then the worker starts again as soon as no PC uses them (the <c>worker.Changed</c> handler sees
+        /// <see cref="WorkerService.Stale"/>). It starts again from that handler once the old one has ended, as
+        /// a fixed wait could find it still running and leave the GPUs not lent.
+        /// </summary>
         void RestartLending()
         {
-            if (!worker.Running || worker.InUse) return;
+            if (!worker.Running || worker.InUse || restartLending || afterLending != null) return;
+            restartLending = true;
             worker.Stop();
-            Later(() => { if (!server.Running && !worker.Running && Lends && !exiting) worker.Start(); });
         }
 
         void SetOpenAtSignIn(bool on)

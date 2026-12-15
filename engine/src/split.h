@@ -74,13 +74,52 @@ private:
 const std::vector<std::vector<int>> & split_groups();
 bool split_on();
 
+// Keeps the calling thread off the logical processors the groups' threads are fixed to (nothing happens
+// without GPUE_SPLIT, or when they take every processor). For a thread of the engine that works all through
+// an answer beside them: where the system put it on one of their processors, the thread fixed there waited
+// for its turn with rows of an expert in hand, and the whole layer waited for it (experiment 105).
+void split_keep_off();
+
+// Whether the groups' threads are computing right now. The keep-awake thread rests then: its kernels on the
+// card took time from them even from other processors (experiment 106: experts 11.8 ms a token with it,
+// 6.8 without), and the card is only kept awake for the stretches in which it has work of its own.
+bool split_busy();
+
 // Has each group write a byte into every page of its rows of `t` (an expert tensor [cols, rows, experts]
 // whose memory nothing has written to yet).
 void split_touch(ggml_tensor * t);
 
-// ggml_mul_mat_id for one token, computed by the groups: as [cols, rows, experts], b [cols, 1 or
-// n_used, 1], ids [n_used, 1] -> [rows, n_used, 1]. `as` must be weights in RAM.
-ggml_tensor * split_mul_mat_id(ggml_context * ctx, ggml_tensor * as, ggml_tensor * b, ggml_tensor * ids);
+// ggml_mul_mat_id for one token or a few, computed by the groups: as [cols, rows, experts], b [cols, 1 or
+// n_used, n_tokens], ids [n_used, n_tokens] -> [rows, n_used, n_tokens]. `as` must be weights in RAM.
+// `may_skip`: see split_tail_rank.
+ggml_tensor * split_mul_mat_id(ggml_context * ctx, ggml_tensor * as, ggml_tensor * b, ggml_tensor * ids, bool may_skip = false);
+
+// Leaving out the least of a token's experts in RAM (an experiment after Strata's "route tail skip"; off by
+// default, because the text changes). The router's picks come ordered by weight. With rank R (2 to
+// n_used; GPUE_TAIL_RANK=R, or set here), split_mul_mat_id leaves out the experts a token picked R-th or
+// later where its caller allows it (`may_skip`: a layer whose experts have no biases): their part of the
+// result is 0, which silu(gate x) * up x and the down matrix carry to the layer's sum as nothing. The other
+// picks keep their weights (they are not scaled up to sum 1). 0: every picked expert is computed.
+// Only what split_mul_mat_id computes is touched: generated tokens (and the few of a step with the draft
+// block) in layers whose experts are in RAM, with GPUE_SPLIT on. Prompt chunks stay exact.
+void split_tail_rank(int rank);
+int  split_tail_rank();
+// picks left out so far (counted once a layer and token: at its down matrix)
+int64_t split_tail_skipped();
+
+// For a layer that keeps some experts on its device as well (layer::hot_slot, given as `slot`: for every
+// expert its place in the device's tables or -1), one generated token:
+// hot_slots: ids [n_used, 1] -> the places of the picked experts [n_used, 1] (0 for one that is only in RAM);
+// hot_mask: -> [1, n_used, 1], 1 for a picked expert in the tables and 0 for one only in RAM;
+// expert_misses: the weighted sum of the picked experts that are only in RAM, computed by the groups:
+// up, gate [n_embd, n_ff, experts], down [n_ff, n_embd, experts] in RAM, x [n_embd, 1, 1], ids [n_used, 1],
+// weights [1, n_used, 1] -> [n_embd, 1] (silu(gate x) * up x through down, times the expert's weight).
+ggml_tensor * hot_slots(ggml_context * ctx, ggml_tensor * ids, const std::vector<int32_t> * slot);
+ggml_tensor * hot_mask(ggml_context * ctx, ggml_tensor * ids, const std::vector<int32_t> * slot);
+ggml_tensor * expert_misses(ggml_context * ctx, ggml_tensor * up, ggml_tensor * gate, ggml_tensor * down, ggml_tensor * x,
+                            ggml_tensor * ids, ggml_tensor * weights, const std::vector<int32_t> * slot);
+// picked experts of generated tokens so far that were in a device's tables, and that were only in RAM
+void hot_counts(int64_t & hits, int64_t & misses);
 
 // nanoseconds spent inside split_mul_mat_id's computation so far (the experts in RAM of generated tokens)
 int64_t split_ns();

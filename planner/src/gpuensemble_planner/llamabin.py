@@ -294,14 +294,32 @@ def _crashed(code: int) -> bool:
     return code & 0xFFFFFFFF in (ACCESS_VIOLATION, DLL_NOT_FOUND)
 
 
+def moved_with(folder: str, root: str, program: str) -> str:
+    """``folder`` as ``installed.json`` recorded it, or the same folder under ``root`` when the record points
+    elsewhere. The record keeps the full path of the day of the install, so a GPUEnsemble folder that was
+    moved, renamed or copied (``data`` carried over to a new version's folder) went on running the programs
+    of the old place, or downloaded them again once that was deleted (the laptop, 2026-12-14). The folder
+    under ``root`` that ends like the recorded one and holds ``program`` is this install's own copy."""
+    was, top = os.path.normcase(os.path.abspath(folder)), os.path.normcase(os.path.abspath(root))
+    if was == top or was.startswith(top + os.sep):
+        return folder
+    parts = [p for p in re.split(r"[\\/]+", folder) if p]
+    for n in range(1, min(len(parts), 6)):
+        local = os.path.join(root, *parts[-n:])
+        if any(os.path.isfile(os.path.join(local, program + ext)) for ext in (".exe", "")):
+            return local
+    return folder
+
+
 def installed(root: str | None = None) -> Install | None:
     """The llama.cpp that ``setup`` installed last, if it is still there."""
+    root = root or llama_root()
     try:
-        with open(os.path.join(root or llama_root(), "installed.json"), encoding="utf-8") as f:
+        with open(os.path.join(root, "installed.json"), encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return None
-    inst = Install(data["tag"], data["backend"], data["folder"], data.get("devices", []))
+    inst = Install(data["tag"], data["backend"], moved_with(data["folder"], root, "llama-server"), data.get("devices", []))
     return inst if os.path.exists(inst.server) else None
 
 

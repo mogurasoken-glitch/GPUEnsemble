@@ -42,6 +42,38 @@ HOST_BYTES_NO_RING = int(1.75 * GIB)
 # What a card needs beside weights and KV cache without the ring: the graph buffer and the operations on
 # experts in RAM that a prompt chunk sends to the card (--op-offload). Measured on the 8 GB cards: 1.28 GiB.
 NO_RING_WORK_BYTES = int(1.3 * GIB)
+# Qwen4-35B-A3B runs without the ring, its long prompts in chunks of STATE_CHUNK tokens, and the cards keep
+# more experts for it. Measured on the development PC with its Q4_K_M (two 8 GB cards, experiments 91-93):
+# with the ring and 21-22 layers of experts in RAM it generated 26.5-27.0 tokens/s and read 2111 tokens in
+# 11.6 s; without the ring and 16 layers in RAM 29.5-30.8 tokens/s and 9.4 s in chunks of 1024 (llama.cpp:
+# 27.4-30.0 tokens/s and 15.1 s). A card then needs 0.2 GiB beside weights and KV cache, and 0.4 MiB more
+# for each token of a chunk (0.13 GiB at 256, 0.19 at 512, 0.41 at 1024 tokens; with 4096 the 0.5 GiB left
+# were not enough). Every chunk of MIN_BATCH tokens or more sends the experts in RAM to the cards once, so
+# shorter chunks read slower (640: 14.0 s), and so does a model with more experts in RAM: Qwen3.8-Flash-Next
+# (35 GiB in RAM) read the same prompt in 94.8 s against 31.2 s with the ring for 8.1 against 7.7 tokens/s,
+# and Qwen3.6-35B-A3B (qwen35moe) in 14.4 s against 7.2 s for 32 against 30 tokens/s. So only qwen4exp
+# models that leave at most STATE_MAX_HOST_BYTES of experts in RAM take this placement.
+STATE_ARCHITECTURES = frozenset({"qwen4exp"})
+STATE_MAX_HOST_BYTES = 12 * GIB
+STATE_CHUNK = 1024
+# The room a card keeps for such a chunk beside the card's reserve (``Device.reserve_bytes``, 1 GiB). It was
+# 0.25 GiB + 0.45 MiB a token (0.70 GiB) at first, which left 17 layers of experts in RAM on the development
+# PC and 0.95 GiB of each card unused at the most (29.0-29.5 tokens/s; experiment 95). With 15 layers in RAM
+# the same PC generated 29.6-31.7 tokens/s and read 2111 tokens in 9.1 s and 4206 in 16.1 s, the cards at
+# most at 7587 and 7658 of 8192 MiB (0.24 GiB of that other programs'); with 13 a long prompt no longer fit
+# (experiment 98). The cards grow by 0.40-0.43 GiB while reading in chunks of 1024, and start 0.3 GiB above
+# the weights and KV cache: the reserve takes most of that, and this number is the one that gives the 15
+# layers measured (0.45 GiB still gave 17, experiment 99).
+STATE_WORK_BYTES = int(0.28 * GIB)
+# That room was measured with prompts of up to 4206 tokens. A chunk's graph grows with what the chunk looks
+# back at: the table of which earlier position each of its tokens may read (32-bit as it is built, 16-bit
+# as the attention reads it) and one layer's keys and values. On the CPU with a model of Qwen4's width,
+# chunks of 1024: 106.1 MiB of graph at 2048 positions, 126.2 at 6144, 164.1 at 12288, which is 5-6.3 bytes
+# for each token of the chunk and position; a generated token's graph 1 KiB a position there, the keys and
+# values of a layer. With the flat number a 11880-token prompt did not fit at 16384 tokens of context on
+# the development PC (HTTP 500; the engine has read such a prompt in smaller chunks since, experiment 114).
+STATE_WORK_TOKENS = 4096
+STATE_CELL_BYTES = 6
 # The engine's measurements ran with 16 threads on a PC with 16 cores (32 with hyper-threading). One
 # run with 32 generated at 6.6-6.7 tokens/s where runs with 16 gave 6.4-8.1: not compared properly yet.
 MAX_THREADS = 16
@@ -53,10 +85,46 @@ MAX_THREADS = 16
 # gave llama.cpp's answers and 110 % of its speed on the development PC (experiment 74).
 # Qwen3.8 27B with a card of another PC answered long before llama.cpp did (experiment 76). qwen3: the real
 # Qwen3-8B gave llama.cpp's answers at llama.cpp's speed there, so nothing is gained by taking it yet.
-ARCHITECTURES = {"gpt-oss": None, "qwen3moe": "qwen3", "qwen3": "qwen3", "qwen35": "qwen35", "qwen35moe": "qwen35"}
+# qwen4exp (Qwen3.8-Flash-Next, Qwen4): the real Flash-Next file computes llama.cpp's numbers bit for bit on
+# the CPU and answers right on two 8 GB cards, at 3.6-4.3 tokens/s with every expert in RAM where llama.cpp
+# gave 9.1 (experiments 83-86), so it is not taken by itself.
+ARCHITECTURES = {"gpt-oss": None, "qwen3moe": "qwen3", "qwen3": "qwen3", "qwen35": "qwen35", "qwen35moe": "qwen35",
+                 "qwen4exp": "qwen4exp"}
 CHECKED_ARCHITECTURES = frozenset({"gpt-oss", "qwen35"})
+# Types taken by themselves in one shape of placement only, the one measured: qwen4exp where this PC's
+# cards hold most of the experts and the rest stay in RAM (``measured_shape``). Qwen4-35B-A3B on two 8 GB
+# cards through ``up``, the same hour (experiments 110-112): the engine 34.8-36.0 tokens/s and, with a file
+# that carries the block that guesses one token ahead, 35-41, where llama.cpp gave 31.3-33.2; a 2000-token
+# prompt in 8-9 s against 15 s (experiment 89). Not Qwen3.8-Flash-Next (see above), a card on another PC,
+# or cards that hold every expert, which are not measured.
+CHECKED_PLACED_ARCHITECTURES = frozenset({"qwen4exp"})
 # the types with recurrent layers (a state instead of keys and values)
-RECURRENT_ARCHITECTURES = frozenset({"qwen35", "qwen35moe"})
+RECURRENT_ARCHITECTURES = frozenset({"qwen35", "qwen35moe", "qwen4exp"})
+# The word a build says among its --features when it reads a model whose tokenizer name llama.cpp b12375
+# does not know (``llamacpp.PRE_TOKENIZER_ALIASES``: Qwen4-35B-A3B's "qwen4") as the rule it does know.
+PRE_ALIAS_FEATURE = "pre-alias"
+# The word a build says when it generates with a model's own block that guesses one token ahead (--mtp):
+# the block proposes the token after the next, the model checks both in one pass, and the text stays the
+# same token for token. The block (one layer with its experts) goes on the card that holds the output.
+DRAFT_FEATURE = "mtp"
+# The word a build says when the block's experts can stay in RAM (--mtp-host-experts), as those of a layer
+# do. On cards that do not hold all of the model's experts, the block's then take no room from them: in
+# Qwen4-35B-A3B the block's experts are as large as two layers' (0.83 GiB of the block's 0.9).
+DRAFT_HOST_FEATURE = "mtp-host"
+DRAFT_ARCHITECTURES = frozenset({"qwen4exp"})
+# What the block needs on its card beside its weights: its keys and values and the graphs it keeps.
+DRAFT_WORK_BYTES = int(0.1 * GIB)
+# ... as counted for AUTO_CONTEXT_BASE tokens of context. Past that the block's keys and values grow as a
+# layer's do, and so does the graph in which the block catches up with a prompt, DRAFT_STEP positions at a
+# time (the engine's ``draft_step_``; 1024 at first, and at 16384 tokens of context a 2111-token prompt then
+# ended in HTTP 500 on the development PC, experiment 114).
+DRAFT_STEP = 256
+
+
+def can_draft(model: ModelProfile, features: set[str] | None) -> bool:
+    """Whether ``model`` carries the block and a build with ``features`` generates with it."""
+    return (model.draft_bytes > 0 and model.architecture in DRAFT_ARCHITECTURES
+            and DRAFT_FEATURE in (features or set()))
 
 
 def has_avx2(platform: str | None = None) -> bool:
@@ -75,10 +143,31 @@ def has_avx2(platform: str | None = None) -> bool:
         return True
 
 
-def runs(architecture: str) -> bool:
+def runs(architecture: str, placement: "Placement | None" = None) -> bool:
     """Whether ``up --engine auto`` and the app take the own engine for a model of this type (GGUF
-    general.architecture): the types checked on real cards."""
-    return architecture in CHECKED_ARCHITECTURES
+    general.architecture): the types checked on real cards, and with ``placement`` (the engine's placement
+    of the model on this PC) also the types checked in that shape of placement only."""
+    if architecture in CHECKED_ARCHITECTURES:
+        return True
+    return architecture in CHECKED_PLACED_ARCHITECTURES and placement is not None and measured_shape(placement)
+
+
+def measured_shape(p: "Placement") -> bool:
+    """Whether ``p`` is the placement Qwen4-35B-A3B was measured in against llama.cpp: this PC's cards
+    alone, no ring, long prompts in short chunks, and some of the experts (not all, at most
+    ``STATE_MAX_HOST_BYTES``) in RAM."""
+    return (not p.ring_slots and p.chunk == STATE_CHUNK and not p.n_remote and bool(p.host_expert_layers)
+            and p.host_expert_bytes <= STATE_MAX_HOST_BYTES)
+
+
+def takes(model: ModelProfile, devices: list[Device], context: int, ram_bytes: int | None = None) -> bool:
+    """Whether ``up --engine auto`` and the app take the own engine for ``model`` on these cards: a type
+    it runs by itself (``runs``) that it has a placement for (``fits``)."""
+    try:
+        placement = engine_placement(model, devices, context, ram_bytes=ram_bytes)
+    except PlanError:
+        return False
+    return runs(model.architecture, placement)
 
 
 def fits(model: ModelProfile, devices: list[Device], context: int, ram_bytes: int | None = None) -> bool:
@@ -190,6 +279,18 @@ def _kv_bytes(model: ModelProfile, layer: int, context: int) -> int:
     return lp.kv_bytes_per_token * tokens + lp.state_bytes  # (the state of a recurrent layer: of a fixed size)
 
 
+def _chunk_work_bytes(model: ModelProfile, context: int) -> int:
+    """What a card keeps free for a prompt chunk of ``STATE_CHUNK`` tokens with ``context`` positions to look back at."""
+    row = max((lp.kv_bytes_per_token for lp in model.layers), default=0)
+    return STATE_WORK_BYTES + max(0, context - STATE_WORK_TOKENS) * (STATE_CHUNK * STATE_CELL_BYTES + row)
+
+
+def _draft_work_bytes(model: ModelProfile, context: int) -> int:
+    """What the block that guesses one token ahead needs on its card beside its weights."""
+    row = max((lp.kv_bytes_per_token for lp in model.layers), default=0)  # (the block's own are not in the profile)
+    return DRAFT_WORK_BYTES + max(0, context - AUTO_CONTEXT_BASE) * (DRAFT_STEP * STATE_CELL_BYTES + 2 * row)
+
+
 @dataclass
 class CardShare:
     """What one card holds."""
@@ -221,11 +322,15 @@ class Placement:
     n_remote: int = 0  # the first cards of ``cards`` are on other PCs and hold runs of whole layers
     ring_slots: int = RING_SLOTS  # slots a card keeps for experts streamed from RAM while a prompt runs
     alternate: bool = True  # this PC's cards take the layers in turn; else each a run of them (no experts, or states)
+    chunk: int = 4096  # tokens of a long prompt read at once (``CHUNK``; ``STATE_CHUNK`` for experts with states)
+    draft: bool = False  # the last card also holds the block that guesses one token ahead (``--mtp``)
+    draft_host: bool = False  # ... without the block's experts, which stay in RAM (``--mtp-host-experts``)
 
 
 def engine_placement(model: ModelProfile, devices: list[Device], context: int,
                      ram_bytes: int | None = None, make_room: bool | None = None,
-                     ring_slots: int | None = None) -> Placement:
+                     ring_slots: int | None = None, short_chunks: bool = False, draft: bool = False,
+                     draft_host: bool = False) -> Placement:
     """The own engine's placement of ``model`` on the local NVIDIA cards among ``devices``.
 
     ``ram_bytes`` is the RAM that weights may fill (``Host.ram_bytes``); without it RAM is not checked.
@@ -233,10 +338,20 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
     attention on it alone, it gives experts back to RAM until they fit. Left out, that is done when the
     RAM allows it. ``ring_slots``: the slots each card keeps for experts streamed from RAM while a prompt
     runs. Left out, the cards keep ``RING_SLOTS``, and none when the PC's RAM is too small for the experts
-    that then stay in it. Raises ``PlanError`` when the engine cannot run it.
+    that then stay in it. ``draft``: the last card also holds the model's block that guesses one token
+    ahead (``--mtp``), experts included. ``draft_host`` (a build that can, ``DRAFT_HOST_FEATURE``): the
+    block's experts stay in RAM unless the cards hold all of the model's experts and the block's beside
+    them. Raises ``PlanError`` when the engine cannot run it.
     """
     if ring_slots is None and not model.is_moe:
         ring_slots = 0  # nothing to stream: a model without experts is on the cards whole
+    if ring_slots is None and model.is_moe and model.architecture in STATE_ARCHITECTURES:
+        try:
+            short = engine_placement(model, devices, context, ram_bytes, make_room, 0, True, draft, draft_host)
+            if short.host_expert_bytes <= STATE_MAX_HOST_BYTES:
+                return short
+        except PlanError:
+            pass
     if ring_slots is None:
         # Without the slot a card holds one more layer of experts, so fewer stay in RAM. Measured on the
         # development PC alone (two 8 GB cards, 64 GB of RAM, experiment 72): with the slot 33 layers of
@@ -245,19 +360,20 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
         # llama.cpp does, each operation sent to the card (--op-offload): 4000 tokens in 40 s against 48 s
         # with llama.cpp (124 s on the CPU), and 12 s with the ring on a PC that has the RAM for it.
         try:
-            return engine_placement(model, devices, context, ram_bytes, make_room, RING_SLOTS)
+            return engine_placement(model, devices, context, ram_bytes, make_room, RING_SLOTS, draft=draft,
+                                    draft_host=draft_host)
         except PlanError:
-            return engine_placement(model, devices, context, ram_bytes, make_room, 0)
+            return engine_placement(model, devices, context, ram_bytes, make_room, 0, draft=draft, draft_host=draft_host)
     if make_room is None:
         # Measured on the development PC (two 8 GB cards and a 24 GB card of another PC, experiment 64):
         # 14.3-14.9 tokens/s as placed, 16.6-17.1 with one more layer of experts in RAM and the attention
         # gathered.
         try:
-            return engine_placement(model, devices, context, ram_bytes, True, ring_slots)
+            return engine_placement(model, devices, context, ram_bytes, True, ring_slots, short_chunks, draft, draft_host)
         except PlanError:
-            return engine_placement(model, devices, context, ram_bytes, False, ring_slots)
+            return engine_placement(model, devices, context, ram_bytes, False, ring_slots, short_chunks, draft, draft_host)
     if model.architecture not in ARCHITECTURES:
-        raise PlanError(f"the own engine runs gpt-oss, Qwen3 and Qwen3.5 models only (this one is {model.architecture})")
+        raise PlanError(f"the own engine runs gpt-oss, Qwen3, Qwen3.5 and Qwen4 models only (this one is {model.architecture})")
     local = [d for d in devices if not d.is_remote and (d.llama_device or "").startswith("CUDA")]
     if not local:
         raise PlanError("the own engine needs an NVIDIA card in this PC")
@@ -354,7 +470,12 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
     for i, dev in enumerate(local):
         weights = sum(model.layers[il].dense_bytes for il in on_card[i]) + (model.head_bytes if i == last else 0)
         kv = sum(_kv_bytes(model, il, context) for il in on_card[i])
-        work = GRAPH_BYTES + ring_slots * slot if ring_slots else NO_RING_WORK_BYTES
+        work = (GRAPH_BYTES + ring_slots * slot if ring_slots else
+                _chunk_work_bytes(model, context) if short_chunks else NO_RING_WORK_BYTES)
+        if draft and i == last:
+            # (with ``draft_host`` the block's experts are counted below, once the model's own have their place)
+            weights += model.draft_bytes - (model.draft_expert_bytes if draft_host else 0)
+            work += _draft_work_bytes(model, context)
         room = dev.usable_bytes - (weights + kv + work)
         if room < 0:
             raise PlanError(f"{dev.name} is too small for the own engine with this model "
@@ -372,6 +493,15 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
         shares.append(CardShare(dev.name, dev.llama_device, on_card[i], sorted(kept), weights, kv, work, 0,
                                 dev.usable_bytes))
     cards = local  # (what follows is about this PC's cards; in ``shares`` they come after the remote ones)
+
+    # The block's experts: in RAM when some of the model's own are there, since a layer's experts on the
+    # card save a generated token more than the block's do (the block is read once a guess, and a step
+    # reads two tokens through every layer). On the card when it holds them beside all of the model's.
+    block_in_ram = draft and draft_host and model.draft_expert_bytes > 0
+    if block_in_ram and not host_experts and left[last] >= model.draft_expert_bytes:
+        block_in_ram = False
+        left[last] -= model.draft_expert_bytes
+        shares[n_remote + last].weight_bytes += model.draft_expert_bytes
 
     # Generated tokens compute their attention on the last card alone. With the layers on the cards in
     # turn, a generated token makes each card work in short bursts, and a card that drives a display
@@ -407,7 +537,7 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
     # full: 49.0 GiB of experts left 0.4-2.3 GiB of 64 free, and 50.6 GiB left 0.9 (experiment 72, stopped
     # before the PC swapped). With them, the placement leaves about as much free as the planner's own
     # margin (``devices.FREE_RAM_MARGIN``).
-    in_ram = sum(model.layers[il].expert_bytes for il in host_experts)
+    in_ram = sum(model.layers[il].expert_bytes for il in host_experts) + (model.draft_expert_bytes if block_in_ram else 0)
     beside = HOST_BYTES if ring_slots else HOST_BYTES_NO_RING
     if ram_bytes is not None and in_ram + beside > ram_bytes:
         raise PlanError(f"the own engine would keep {in_ram / GIB:.1f} GiB of experts in RAM with these cards and "
@@ -417,46 +547,69 @@ def engine_placement(model: ModelProfile, devices: list[Device], context: int,
     notes = []
     if gather is not None:
         notes.append(f"generated tokens compute their attention on {shares[gather].device}")
-    if not ring_slots and model.is_moe:
+    if not ring_slots and model.is_moe and not short_chunks:
         notes.append("RAM is too small for the usual placement: the cards hold more experts and long prompts "
                      "take longer")
+    if draft:
+        notes.append(f"{shares[-1].device} also holds the block that guesses one token ahead"
+                     + (" (its experts stay in RAM)" if block_in_ram else ""))
     notes.append("the model is read into RAM; loading takes several minutes")
     return Placement(model.name, context, shares, sorted(host_experts), in_ram, gather, notes, n_remote, ring_slots,
-                     alternate)
+                     alternate, STATE_CHUNK if short_chunks else CHUNK, draft, block_in_ram)
 
 
 def auto_context(model: ModelProfile, devices: list[Device], ram_bytes: int | None = None,
-                 base: int = AUTO_CONTEXT_BASE) -> Placement:
+                 base: int = AUTO_CONTEXT_BASE, draft: bool = False, draft_host: bool = False) -> Placement:
     """The own engine's placement with the longest context that keeps the placement of ``base`` tokens.
 
     As for llama.cpp (``plan.auto_context``), a longer context only takes memory, its keys and values:
     the context grows through ``AUTO_CONTEXTS`` (up to the model's own ``max_context``) while every card
     keeps the same layers and experts, the attention stays gathered on the same card and no more experts
     stay in RAM, so generation is as fast. On the development PC alone (two 8 GB cards, 64 GB of RAM) that
-    is ``base``: one more layer of experts in RAM would not fit in its RAM (experiment 72). Raises
-    ``PlanError`` when the engine cannot run the model at ``base`` either.
+    is ``base``: one more layer of experts in RAM would not fit in its RAM (experiment 72).
+
+    The placement that reads long prompts in short chunks (Qwen4-35B-A3B, ``measured_shape``) may leave
+    ``AUTO_CONTEXT_HOST_LAYERS`` more layers of experts in RAM than at ``base``, as llama.cpp's plan may be
+    3 % slower (``plan.AUTO_CONTEXT_SLOWER``). Measured on the development PC through ``up`` (two 8 GB
+    cards, experiment 114): 8192 tokens with 15 such layers 36.8 / 37.2 / 36.1 tokens/s, 16384 with 16
+    35.6 / 35.5 / 35.5, where llama.cpp, which takes 16384 there by itself, gave 30.0 / 30.5 / 30.8.
+    Raises ``PlanError`` when the engine cannot run the model at ``base`` either.
     """
     cap = model.max_context or AUTO_CONTEXT_UNKNOWN_MAX
     base = min(base, cap) if model.max_context else base
-    first = engine_placement(model, devices, base, ram_bytes=ram_bytes)
+    first = engine_placement(model, devices, base, ram_bytes=ram_bytes, draft=draft, draft_host=draft_host)
     best = first
     for context in AUTO_CONTEXTS:
         if context <= base or context > cap:
             continue
         try:
-            placement = engine_placement(model, devices, context, ram_bytes=ram_bytes)
+            placement = engine_placement(model, devices, context, ram_bytes=ram_bytes, draft=draft, draft_host=draft_host)
         except PlanError:
             break
-        if not _same_shape(placement, first):
+        if not (_same_shape(placement, first) or _a_layer_more(placement, first)):
             break
         best = placement
     return best
 
 
+AUTO_CONTEXT_HOST_LAYERS = 1
+
+
+def _a_layer_more(a: Placement, first: Placement) -> bool:
+    """Whether ``a`` is the short-chunk placement ``first`` with at most ``AUTO_CONTEXT_HOST_LAYERS`` more
+    layers of experts in RAM, everything else in the same place."""
+    return (not first.ring_slots and first.chunk == STATE_CHUNK and bool(first.host_expert_layers)
+            and a.ring_slots == first.ring_slots and a.chunk == first.chunk and a.gather == first.gather
+            and a.n_remote == first.n_remote and a.draft == first.draft and a.draft_host == first.draft_host
+            and [(c.llama_device, c.layers) for c in a.cards] == [(c.llama_device, c.layers) for c in first.cards]
+            and set(a.host_expert_layers) >= set(first.host_expert_layers)
+            and len(a.host_expert_layers) <= len(first.host_expert_layers) + AUTO_CONTEXT_HOST_LAYERS)
+
+
 def _same_shape(a: Placement, b: Placement) -> bool:
     """Whether two placements put every layer and expert in the same place (and so run as fast)."""
-    return (a.ring_slots == b.ring_slots and a.gather == b.gather and a.n_remote == b.n_remote
-            and a.host_expert_layers == b.host_expert_layers
+    return (a.ring_slots == b.ring_slots and a.chunk == b.chunk and a.gather == b.gather and a.n_remote == b.n_remote
+            and a.host_expert_layers == b.host_expert_layers and a.draft_host == b.draft_host
             and [(c.llama_device, c.layers, c.expert_layers) for c in a.cards]
             == [(c.llama_device, c.layers, c.expert_layers) for c in b.cards])
 
@@ -478,13 +631,17 @@ def engine_command(model: ModelProfile, devices: list[Device], context: int, thr
     args = ["--devices", ",".join(share.llama_device for share in p.cards), "--layers", ",".join(str(c) for c in counts)] + (
             ["--alternate"] + (["--block-first", str(p.n_remote)] if p.n_remote else []) if p.alternate else []) + [
             "--ring", str(p.ring_slots), "--ram", "--flash",
-            "--min-batch", str(MIN_BATCH), "--chunk", str(CHUNK), "-c", str(context)]
+            "--min-batch", str(MIN_BATCH), "--chunk", str(p.chunk), "-c", str(context)]
     if not p.ring_slots:
         args.append("--op-offload")
     if p.host_expert_layers:
         args += ["--host-experts", _ranges(p.host_expert_layers)]
     if p.gather is not None:
         args += ["--gen-device", str(p.gather)]
+    if p.draft:
+        args.append("--mtp")
+        if p.draft_host:
+            args.append("--mtp-host-experts")
     if threads:
         args += ["-t", str(min(threads, MAX_THREADS))]
         # a generated token wants the cores of one processor only (measured with 8 of 16: 14.1-14.2
@@ -504,7 +661,14 @@ def engine_command(model: ModelProfile, devices: list[Device], context: int, thr
         "GPUE_AWAKE": f"0,512,{p.gather if p.gather is not None else len(p.cards) - 1}"
                       + (",0,1" if len(p.cards) > 1 else ""),
     }
-    if model.architecture in RECURRENT_ARCHITECTURES and len(p.cards) == 1:
+    if p.chunk == STATE_CHUNK and p.host_expert_layers:
+        # Not with the short-chunk placement: the kernel works while the processors compute the experts in
+        # RAM, and those then take longer than the clocks are worth. Measured on the development PC with
+        # Qwen4-35B-A3B (two 8 GB cards, experiments 105-107): with the kernel 30.7-31.8 tokens/s (experts
+        # 8.1 ms a token; 13.8 ms and 27-28 tokens/s before the engine rested it while they are computed),
+        # without it 32.6-32.8 (6.4 ms), although the second card then ran at about 1200 MHz instead of 2000.
+        del env["GPUE_AWAKE"]
+    if "GPUE_AWAKE" in env and model.architecture in RECURRENT_ARCHITECTURES and len(p.cards) == 1:
         # With one card the kernel shares the stream the engine works on, and the copies of the recurrent
         # states (a graph CUDA records) are made without holding the card: gpue-server with Qwen3.5-9B on one
         # card ended in the warm-up on "operation not permitted when stream is capturing". Without the kernel

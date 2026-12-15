@@ -187,9 +187,11 @@ void read_hparams(const gguf_context * g, hparams & hp) {
     hp.gate_all   = !oai;
     hp.swiglu_oai = oai;
     r.get_int("block_count", hp.n_layer);
-    int32_t n_nextn = 0;  // blocks after the model's own that predict further tokens (llama.cpp's MTP): not used
+    int32_t n_nextn = 0;  // blocks after the model's own that predict further tokens (llama.cpp's MTP)
     r.get_int("nextn_predict_layers", n_nextn, false);
-    hp.n_layer -= std::min(std::max(n_nextn, 0), hp.n_layer);
+    n_nextn = std::min(std::max(n_nextn, 0), hp.n_layer);
+    hp.n_layer -= n_nextn;
+    hp.n_draft = r.arch == "qwen4exp" && n_nextn == 1 ? 1 : 0;  // (other architectures' are not read)
     r.get_int("embedding_length", hp.n_embd);
     r.get_int("context_length", hp.n_ctx_train);
     r.get_int("attention.head_count", hp.n_head);
@@ -340,14 +342,17 @@ void read_hparams(const gguf_context * g, hparams & hp) {
         const int64_t ratios = r.find("attention.compress_ratios", false);
         int32_t ratio = 0;
         if (ratios >= 0 && gguf_get_kv_type(g, ratios) == GGUF_TYPE_ARRAY) {
-            for (uint64_t v : ints("attention.compress_ratios", 0)) {
+            const std::vector<uint64_t> all = ints("attention.compress_ratios", 0);
+            for (uint64_t v : all) {
                 if (v != 0 && ratio != 0 && (int32_t) v != ratio) {
                     fail("the layers' compress ratios differ, which is not read");
                 }
                 ratio = v != 0 ? (int32_t) v : ratio;
             }
+            hp.draft_qsa = hp.n_draft > 0 && all.size() > (size_t) hp.n_layer && all[(size_t) hp.n_layer] != 0;
         } else if (ratios >= 0) {
             r.get_int("attention.compress_ratios", ratio, false);
+            hp.draft_qsa = hp.n_draft > 0 && ratio != 0;
         }
         if (ratio != 0) {
             int32_t top_k = 0;
@@ -415,43 +420,115 @@ model::~model() {
     if (map) {
         unmap_file(map, map_size);
     }
+    for (file_part & p : parts) {
+        if (p.buffer) ggml_backend_buffer_free(p.buffer);
+        if (p.ctx)    ggml_free(p.ctx);
+        if (p.gguf)   gguf_free(p.gguf);
+        if (p.map)    unmap_file(p.map, p.map_size);
+    }
+    if (table_buffer) {
+        ggml_backend_buffer_free(table_buffer);
+    }
+    if (table_map) {
+        unmap_file(table_map, table_map_size);
+    }
 }
 
-void load_model(const std::string & path, model & m) {
-    gguf_init_params params = { /*.no_alloc =*/ true, /*.ctx =*/ &m.ctx };
-    m.gguf = gguf_init_from_file(path.c_str(), params);
-    if (m.gguf == nullptr || m.ctx == nullptr) {
+namespace {
+
+// Maps one file of a model and points its tensors into the mapping.
+void map_tensors(const std::string & path, gguf_context *& gguf, ggml_context *& ctx, ggml_backend_buffer_t & buffer,
+                 void *& map, size_t & map_size) {
+    gguf_init_params params = { /*.no_alloc =*/ true, /*.ctx =*/ &ctx };
+    gguf = gguf_init_from_file(path.c_str(), params);
+    if (gguf == nullptr || ctx == nullptr) {
         fail("cannot read " + path + " as GGUF");
     }
-    read_hparams(m.gguf, m.hp);
-
-    m.path = path;
-    m.map = map_file(path, m.map_size);
+    map = map_file(path, map_size);
     // The tensors stay where the file is mapped. ggml takes a writable pointer; nothing writes through it.
-    m.buffer = ggml_backend_cpu_buffer_from_ptr(m.map, m.map_size);
+    buffer = ggml_backend_cpu_buffer_from_ptr(map, map_size);
     // Marked as weights, so the scheduler runs operations on them where they are (or offloads them with
     // op_offload) instead of copying them to the device of the neighbouring operations, as llama.cpp does.
-    ggml_backend_buffer_set_usage(m.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    const size_t data_offset = gguf_get_data_offset(m.gguf);
-    const int64_t n_tensors = gguf_get_n_tensors(m.gguf);
+    ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    const size_t data_offset = gguf_get_data_offset(gguf);
+    const int64_t n_tensors = gguf_get_n_tensors(gguf);
     for (int64_t i = 0; i < n_tensors; i++) {
-        const char * name = gguf_get_tensor_name(m.gguf, i);
-        ggml_tensor * t = ggml_get_tensor(m.ctx, name);
+        const char * name = gguf_get_tensor_name(gguf, i);
+        ggml_tensor * t = ggml_get_tensor(ctx, name);
         if (t == nullptr) {
             fail(std::string("tensor ") + name + " is in the file's list but not in its context");
         }
-        const size_t offset = data_offset + gguf_get_tensor_offset(m.gguf, i);
-        if (offset + ggml_nbytes(t) > m.map_size) {
-            fail(std::string("tensor ") + name + " runs past the end of the file");
+        const size_t offset = data_offset + gguf_get_tensor_offset(gguf, i);
+        if (offset + ggml_nbytes(t) > map_size) {
+            fail(std::string("tensor ") + name + " runs past the end of " + path);
         }
-        if (ggml_backend_tensor_alloc(m.buffer, t, (uint8_t *) m.map + offset) != GGML_STATUS_SUCCESS) {
+        if (ggml_backend_tensor_alloc(buffer, t, (uint8_t *) map + offset) != GGML_STATUS_SUCCESS) {
             fail(std::string("cannot place tensor ") + name);
         }
     }
+}
+
+// The names of the other files of a model whose first file is `path` and says it is one of `count`
+// (llama.cpp's gguf-split: name-00001-of-00003.gguf, name-00002-of-00003.gguf ...).
+std::vector<std::string> other_files(const std::string & path, int count) {
+    char want[32];
+    snprintf(want, sizeof(want), "-00001-of-%05d.gguf", count);
+    const size_t n = strlen(want);
+    if (path.size() < n || path.compare(path.size() - n, n, want) != 0) {
+        fail(path + " is the first of " + std::to_string(count) + " files, but its name does not end in " + want +
+             ", so the others cannot be found");
+    }
+    std::vector<std::string> others;
+    for (int i = 2; i <= count; i++) {
+        char tail[32];
+        snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", i, count);
+        others.push_back(path.substr(0, path.size() - n) + tail);
+    }
+    return others;
+}
+
+} // namespace
+
+void load_model(const std::string & path, model & m) {
+    m.path = path;
+    map_tensors(path, m.gguf, m.ctx, m.buffer, m.map, m.map_size);
+    read_hparams(m.gguf, m.hp);
+
+    // a model in several files: the first has the metadata, each has some of the tensors
+    const int64_t split_count = gguf_find_key(m.gguf, "split.count");
+    int32_t n_files = 1;
+    if (split_count >= 0) {
+        switch (gguf_get_kv_type(m.gguf, split_count)) {
+            case GGUF_TYPE_UINT16: n_files = gguf_get_val_u16(m.gguf, split_count); break;
+            case GGUF_TYPE_UINT32: n_files = (int32_t) gguf_get_val_u32(m.gguf, split_count); break;
+            case GGUF_TYPE_INT32:  n_files = gguf_get_val_i32(m.gguf, split_count); break;
+            default: fail("split.count is not an integer");
+        }
+    }
+    if (n_files > 1) {
+        const int64_t split_no = gguf_find_key(m.gguf, "split.no");
+        if (split_no >= 0 && gguf_get_kv_type(m.gguf, split_no) == GGUF_TYPE_UINT16 && gguf_get_val_u16(m.gguf, split_no) != 0) {
+            fail(path + " is not the first file of its model");
+        }
+        const std::vector<std::string> others = other_files(path, n_files);
+        m.parts.resize(others.size());
+        for (size_t i = 0; i < others.size(); i++) {
+            m.parts[i].path = others[i];
+            map_tensors(others[i], m.parts[i].gguf, m.parts[i].ctx, m.parts[i].buffer, m.parts[i].map, m.parts[i].map_size);
+        }
+    }
+    // a tensor by its name, whichever file has it
+    const auto find = [&](const std::string & name) -> ggml_tensor * {
+        ggml_tensor * t = ggml_get_tensor(m.ctx, name.c_str());
+        for (size_t i = 0; t == nullptr && i < m.parts.size(); i++) {
+            t = ggml_get_tensor(m.parts[i].ctx, name.c_str());
+        }
+        return t;
+    };
 
     const hparams & hp = m.hp;
     const auto get = [&](const std::string & name, std::vector<int64_t> shape, bool required = true) -> ggml_tensor * {
-        ggml_tensor * t = ggml_get_tensor(m.ctx, name.c_str());
+        ggml_tensor * t = find(name);
         if (t == nullptr) {
             if (required) {
                 fail("the file has no tensor " + name);
@@ -469,7 +546,7 @@ void load_model(const std::string & path, model & m) {
 
     // a norm over the streams: [n_embd, streams], which converted files keep as one row
     const auto get_norm = [&](const std::string & name, int64_t rows, int64_t streams) -> ggml_tensor * {
-        ggml_tensor * t = ggml_get_tensor(m.ctx, name.c_str());
+        ggml_tensor * t = find(name);
         if (t != nullptr && streams > 1 && t->ne[0] == rows * streams && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1) {
             t->ne[0] = rows;
             t->ne[1] = streams;
@@ -503,10 +580,24 @@ void load_model(const std::string & path, model & m) {
         m.output = m.tok_embd;  // a file without it uses the token embeddings (llama.cpp does the same)
     }
     const bool oai = hp.arch == "gpt-oss", q35 = hp.arch == "qwen35" || hp.arch == "qwen35moe" || q4;
-    m.layers.resize(hp.n_layer);
-    for (int il = 0; il < hp.n_layer; il++) {
+    // (a file may say it has a draft block and come without its tensors: then there is none)
+    if (hp.n_draft > 0 && find("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight") == nullptr) {
+        m.hp.n_draft = 0;
+        m.hp.draft_qsa = false;
+    }
+    m.layers.resize(hp.n_layer + hp.n_draft);
+    for (int il = 0; il < hp.n_layer + hp.n_draft; il++) {
         const std::string b = "blk." + std::to_string(il) + ".";
         layer & l = m.layers[il];
+        const bool draft = il == hp.n_layer;
+        if (draft) {
+            m.nextn_eh_proj   = get(b + "nextn.eh_proj.weight", {2 * n_embd, n_embd});
+            m.nextn_enorm     = get(b + "nextn.enorm.weight", {n_embd});
+            m.nextn_hnorm     = get_norm(b + "nextn.hnorm.weight", n_embd, hc);
+            m.nextn_head_norm = get_norm(b + "nextn.hc_head_norm.weight", n_embd, hc);
+            m.nextn_head_down = get(b + "nextn.hc_head_down.weight", {hc_dim, hc_lr});
+            m.nextn_head_up   = get(b + "nextn.hc_head_up.weight", {hc_lr, hc_dim});
+        }
         if (q4) {
             l.hc_attn_norm = get_norm(b + "hc_attn_norm.weight", n_embd, hc);
             l.hc_attn_up   = get(b + "hc_attn_up.weight", {hc_lr, hc_dim});
@@ -541,11 +632,11 @@ void load_model(const std::string & path, model & m) {
             l.attn_q_norm = get(b + "attn_q_norm.weight", {hp.n_rot});
             l.attn_k_norm = get(b + "attn_k_norm.weight", {hp.n_rot});
         }
-        if (q35 && ggml_get_tensor(m.ctx, (b + "attn_q.weight").c_str()) == nullptr &&
-                ggml_get_tensor(m.ctx, (b + "attn_qkv.weight").c_str()) != nullptr) {
+        if (q35 && find(b + "attn_q.weight") == nullptr &&
+                find(b + "attn_qkv.weight") != nullptr) {
             fail("this file keeps the query, key and value matrices of a layer as one (--fuse-qkv), which is not read yet");
         }
-        if (hp.qsa_ratio > 0) {
+        if (hp.qsa_ratio > 0 && (!draft || hp.draft_qsa)) {
             l.idx_q      = get(b + "indexer.q_proj.weight", {n_embd, (int64_t) hp.idx_heads * hp.idx_dim});
             l.idx_k      = get(b + "indexer.k_proj.weight", {n_embd, hp.idx_dim});
             l.idx_q_norm = get(b + "indexer.q_norm.weight", {hp.idx_dim});
@@ -566,7 +657,7 @@ void load_model(const std::string & path, model & m) {
 
         if (il == hp.ple_layer) {
             const int64_t n_in = (int64_t) hp.ple_head_dim * hp.ple_heads;
-            l.ple_table = ggml_get_tensor(m.ctx, "per_layer_token_embd.weight");
+            l.ple_table = find("per_layer_token_embd.weight");
             int64_t rows = 0;
             for (int h = 0; h < hp.ple_heads; h++) {
                 rows = std::max<int64_t>(rows, (int64_t) (hp.ple_offsets[h] + hp.ple_vocab[h]));
@@ -584,8 +675,8 @@ void load_model(const std::string & path, model & m) {
 
         // the feed-forward part: experts, or one block (kept in the experts' fields, see layer)
         const std::string exps = hp.n_expert > 0 ? "_exps" : "";
-        ggml_tensor * gate = ggml_get_tensor(m.ctx, (b + "ffn_gate" + exps + ".weight").c_str());
-        if (gate == nullptr && ggml_get_tensor(m.ctx, (b + "ffn_gate_up_exps.weight").c_str()) != nullptr) {
+        ggml_tensor * gate = find(b + "ffn_gate" + exps + ".weight");
+        if (gate == nullptr && find(b + "ffn_gate_up_exps.weight") != nullptr) {
             fail("this file keeps the experts' gate and up matrices as one (ffn_gate_up_exps), which is not read yet");
         }
         if (gate == nullptr) {
@@ -602,7 +693,7 @@ void load_model(const std::string & path, model & m) {
         l.ffn_gate_exps = get(b + "ffn_gate" + exps + ".weight", shape(n_embd, n_ff));
         l.ffn_up_exps   = get(b + "ffn_up" + exps + ".weight", shape(n_embd, n_ff));
         l.ffn_down_exps = get(b + "ffn_down" + exps + ".weight", shape(n_ff, n_embd));
-        if ((hp.arch == "qwen35moe" || q4) && (l.ffn_up_shexp = ggml_get_tensor(m.ctx, (b + "ffn_up_shexp.weight").c_str())) != nullptr) {
+        if ((hp.arch == "qwen35moe" || q4) && (l.ffn_up_shexp = find(b + "ffn_up_shexp.weight")) != nullptr) {
             const int64_t n_sh = l.ffn_up_shexp->ne[1];
             l.ffn_up_shexp       = get(b + "ffn_up_shexp.weight", {n_embd, n_sh});
             l.ffn_gate_shexp     = get(b + "ffn_gate_shexp.weight", {n_embd, n_sh});
@@ -654,17 +745,54 @@ void place_model(model & m, const std::vector<ggml_backend_t> & devices, const p
                 if (*t != nullptr) moved.push_back(t);
             }
         }
+        if (m.layer_device[n_layer] == d && p.draft && m.has_draft()) {
+            layer & l = m.layers[(size_t) n_layer];
+            for (ggml_tensor ** t : small_tensors(l)) {
+                if (*t != nullptr) moved.push_back(t);
+            }
+            if (!p.draft_experts_on_host) {
+                for (ggml_tensor ** t : {&l.ffn_gate_exps, &l.ffn_up_exps, &l.ffn_down_exps}) {
+                    if (*t != nullptr) moved.push_back(t);
+                }
+            }
+            for (ggml_tensor ** t : {&m.nextn_eh_proj, &m.nextn_enorm, &m.nextn_hnorm, &m.nextn_head_norm, &m.nextn_head_down,
+                                     &m.nextn_head_up}) {
+                if (*t != nullptr) moved.push_back(t);
+            }
+        }
         if (moved.empty()) {
             continue;
         }
+        // the layers of this device that keep their experts in RAM and some of them here as well
+        std::vector<int> with_hot;
+        for (int il = 0; il < n_layer; il++) {
+            const layer & l = m.layers[il];
+            if (m.layer_device[il] == d && il < (int) p.hot.size() && !p.hot[il].empty() && m.hp.n_expert > 0 &&
+                il < (int) p.experts_on_host.size() && p.experts_on_host[il] &&
+                l.ffn_up_exps_b == nullptr && l.ffn_gate_exps_b == nullptr && l.ffn_down_exps_b == nullptr) {
+                with_hot.push_back(il);
+            }
+        }
 
-        ggml_init_params ip = { ggml_tensor_overhead() * moved.size(), nullptr, /*.no_alloc =*/ true };
+        ggml_init_params ip = { ggml_tensor_overhead() * (moved.size() + 3 * with_hot.size()), nullptr, /*.no_alloc =*/ true };
         ggml_context * ctx = ggml_init(ip);
         std::vector<ggml_tensor *> copies;
         for (ggml_tensor ** t : moved) {
             ggml_tensor * c = ggml_dup_tensor(ctx, *t);
             ggml_set_name(c, ggml_get_name(*t));
             copies.push_back(c);
+        }
+        for (int il : with_hot) {
+            layer & l = m.layers[il];
+            const int64_t n = (int64_t) p.hot[il].size();
+            const auto table = [&](const ggml_tensor * all, const char * what) {
+                ggml_tensor * t = ggml_new_tensor_3d(ctx, all->type, all->ne[0], all->ne[1], n);
+                ggml_format_name(t, "blk.%d.%s", il, what);
+                return t;
+            };
+            l.hot_gate_exps = table(l.ffn_gate_exps, "hot_gate_exps");
+            l.hot_up_exps   = table(l.ffn_up_exps, "hot_up_exps");
+            l.hot_down_exps = table(l.ffn_down_exps, "hot_down_exps");
         }
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, devices[d]);
         if (buf == nullptr) {
@@ -678,7 +806,75 @@ void place_model(model & m, const std::vector<ggml_backend_t> & devices, const p
             ggml_backend_tensor_set(copies[i], (*moved[i])->data, 0, ggml_nbytes(copies[i]));
             *moved[i] = copies[i];
         }
+        for (int il : with_hot) {
+            layer & l = m.layers[il];
+            l.hot_slot = std::make_shared<std::vector<int32_t>>((size_t) m.hp.n_expert, -1);
+            const std::vector<int32_t> & ids = p.hot[il];
+            for (size_t s = 0; s < ids.size(); s++) {
+                if (ids[s] < 0 || ids[s] >= m.hp.n_expert || (*l.hot_slot)[(size_t) ids[s]] >= 0) {
+                    fail("the placement names an expert twice or one the model does not have");
+                }
+                (*l.hot_slot)[(size_t) ids[s]] = (int32_t) s;
+                // (the experts of a tensor lie one after the other)
+                for (const auto & pair : {std::make_pair(l.ffn_gate_exps, l.hot_gate_exps), std::make_pair(l.ffn_up_exps, l.hot_up_exps),
+                                          std::make_pair(l.ffn_down_exps, l.hot_down_exps)}) {
+                    const size_t one = ggml_nbytes(pair.first) / (size_t) m.hp.n_expert;
+                    ggml_backend_tensor_set(pair.second, (const char *) pair.first->data + (size_t) ids[s] * one, s * one, one);
+                }
+            }
+        }
     }
+}
+
+std::vector<std::vector<int32_t>> hot_experts(const model & m, const std::vector<bool> & experts_on_host, int n,
+                                              const std::string & stats) {
+    const int n_layer = m.hp.n_layer, n_expert = m.hp.n_expert;
+    std::vector<std::vector<int32_t>> hot((size_t) n_layer);
+    n = std::min(n, n_expert);
+    if (n <= 0) {
+        return hot;
+    }
+    std::vector<std::vector<int64_t>> counts((size_t) n_layer);
+    if (!stats.empty()) {
+        FILE * f = fopen(stats.c_str(), "r");
+        if (f == nullptr) {
+            fail("cannot open " + stats);
+        }
+        std::string text;
+        char buf[65536];
+        size_t got;
+        while ((got = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, got);
+        fclose(f);
+        size_t at = 0;
+        while (at < text.size()) {
+            const size_t end = std::min(text.find('\n', at), text.size());
+            const std::string line = text.substr(at, end - at);
+            at = end + 1;
+            int il = -1;
+            const size_t colon = line.find(':');
+            if (colon == std::string::npos || sscanf(line.c_str(), "blk.%d.", &il) != 1 || il < 0 || il >= n_layer) {
+                continue;
+            }
+            const char * c = line.c_str() + colon + 1;
+            char * stop = nullptr;
+            for (long long v = strtoll(c, &stop, 10); stop != c; c = stop, v = strtoll(c, &stop, 10)) {
+                counts[(size_t) il].push_back(v);
+            }
+        }
+    }
+    for (int il = 0; il < n_layer; il++) {
+        if (il >= (int) experts_on_host.size() || !experts_on_host[il]) {
+            continue;
+        }
+        std::vector<int32_t> order((size_t) n_expert);
+        for (int e = 0; e < n_expert; e++) order[(size_t) e] = e;
+        const std::vector<int64_t> & c = counts[(size_t) il];
+        if ((int) c.size() == n_expert) {
+            std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return c[(size_t) a] > c[(size_t) b]; });
+        }
+        hot[(size_t) il].assign(order.begin(), order.begin() + n);
+    }
+    return hot;
 }
 
 #ifdef _WIN32
@@ -745,7 +941,9 @@ void load_into_ram(model & m) {
         ~same_again() { if (tied) m.output = m.tok_embd; }
     } tie{m, m.output == m.tok_embd};
     std::vector<ggml_tensor **> kept;
-    for (ggml_tensor ** t : {&m.tok_embd, &m.output_norm, &m.hc_head_norm, &m.hc_head_down, &m.hc_head_up, &m.output}) {
+    for (ggml_tensor ** t : {&m.tok_embd, &m.output_norm, &m.hc_head_norm, &m.hc_head_down, &m.hc_head_up, &m.output,
+                             &m.nextn_eh_proj, &m.nextn_enorm, &m.nextn_hnorm, &m.nextn_head_norm, &m.nextn_head_down,
+                             &m.nextn_head_up}) {
         if (*t != nullptr && (t != &m.output || !tie.tied)) kept.push_back(t);
     }
     for (layer & l : m.layers) {
@@ -757,52 +955,97 @@ void load_into_ram(model & m) {
             kept.push_back(t);
         }
     }
+    // The files the weights are still mapped from: the model's first file, then the others of a split one.
+    struct source {
+        const std::string *     path;
+        ggml_backend_buffer_t * buffer;
+        void **                 map;
+        size_t *                map_size;
+    };
+    std::vector<source> files = {{&m.path, &m.buffer, &m.map, &m.map_size}};
+    for (file_part & p : m.parts) {
+        files.push_back({&p.path, &p.buffer, &p.map, &p.map_size});
+    }
+    const auto file_of = [&](const ggml_tensor * t) -> int {
+        for (size_t f = 0; t != nullptr && t->buffer != nullptr && f < files.size(); f++) {
+            if (t->buffer == *files[f].buffer) return (int) f;
+        }
+        return -1;
+    };
+
+    // Where each of them is in its file. They are read with ordinary file reads after the mapping is let
+    // go: copying out of the mapping would need the file's pages and the copies in RAM at the same time,
+    // and on the dev rig (64 GB, 45 GiB to read) Windows then spent minutes trading one for the other.
     std::vector<ggml_tensor **> mapped;
+    std::vector<int>            from;
+    std::vector<size_t>         offsets;
     for (ggml_tensor ** t : kept) {
-        if (*t != nullptr && (*t)->buffer == m.buffer) {
+        const int f = file_of(*t);
+        if (f >= 0) {
             mapped.push_back(t);
+            from.push_back(f);
+            offsets.push_back((size_t) ((const char *) (*t)->data - (const char *) *files[f].map));
         }
     }
 
-    // Where each of them is in the file. They are read with ordinary file reads after the mapping is let
-    // go: copying out of the mapping would need the file's pages and the copies in RAM at the same time,
-    // and on the dev rig (64 GB, 45 GiB to read) Windows then spent minutes trading one for the other.
-    std::vector<size_t> offsets;
-    for (ggml_tensor ** t : mapped) {
-        offsets.push_back((size_t) ((const char *) (*t)->data - (const char *) m.map));
+    // The n-gram table is not copied anywhere (see small_tensors): it gets a view of its own of the part of
+    // its file it lies in, so that the rest of that file can be let go.
+    for (layer & l : m.layers) {
+        const int f = file_of(l.ple_table);
+        if (f < 0) {
+            continue;
+        }
+        const uint64_t first = (uint64_t) ((const char *) l.ple_table->data - (const char *) *files[f].map);
+        char * base = map_range(*files[f].path, first, first + ggml_nbytes(l.ple_table), m.table_map, m.table_map_size);
+        m.table_buffer = ggml_backend_cpu_buffer_from_ptr(m.table_map, m.table_map_size);
+        ggml_backend_buffer_set_usage(m.table_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        l.ple_table->data = base;
+        l.ple_table->buffer = m.table_buffer;
+        break;
     }
 
     // GPUE_RAM_MAP=1 (an experiment): the weights stay pages of the file instead of becoming memory of
     // the process. Windows counts such pages against no commit limit (RAM + page file), which 49.6 GiB of
-    // copies ran into on the development PC while 42 GiB of RAM were free. Only the span of the file that
+    // copies ran into on the development PC while 42 GiB of RAM were free. Only the span of each file that
     // holds what stays on the host is mapped: with the whole file mapped, the pages of the weights already
     // on the cards competed for RAM (README: 272 s for 4096 tokens). Each tensor is then read once, so the
     // first prompt does not wait for the disk.
     const auto stay_mapped = [&] {
-        uint64_t first = UINT64_MAX, end = 0, total = 0;
-        for (size_t i = 0; i < mapped.size(); i++) {
-            first = std::min<uint64_t>(first, offsets[i]);
-            end = std::max<uint64_t>(end, offsets[i] + ggml_nbytes(*mapped[i]));
-            total += ggml_nbytes(*mapped[i]);
+        uint64_t total = 0, viewed = 0;
+        for (size_t f = 0; f < files.size(); f++) {
+            uint64_t first = UINT64_MAX, end = 0;
+            for (size_t i = 0; i < mapped.size(); i++) {
+                if (from[i] != (int) f) continue;
+                first = std::min<uint64_t>(first, offsets[i]);
+                end = std::max<uint64_t>(end, offsets[i] + ggml_nbytes(*mapped[i]));
+                total += ggml_nbytes(*mapped[i]);
+            }
+            void * view = nullptr;
+            size_t view_size = 0;
+            ggml_backend_buffer_t wrapped = nullptr;
+            if (end > 0) {
+                char * base = map_range(*files[f].path, first, end, view, view_size);
+                wrapped = ggml_backend_cpu_buffer_from_ptr(view, view_size);
+                ggml_backend_buffer_set_usage(wrapped, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                for (size_t i = 0; i < mapped.size(); i++) {
+                    if (from[i] != (int) f) continue;
+                    (*mapped[i])->data = base + (offsets[i] - first);
+                    (*mapped[i])->buffer = wrapped;
+                }
+                viewed += view_size;
+            }
+            ggml_backend_buffer_free(*files[f].buffer);
+            unmap_file(*files[f].map, *files[f].map_size);
+            *files[f].buffer = wrapped;
+            *files[f].map = view;
+            *files[f].map_size = view_size;
         }
-        void * view = nullptr;
-        size_t view_size = 0;
-        char * base = map_range(m.path, first, end, view, view_size);
-        ggml_backend_buffer_t wrapped = ggml_backend_cpu_buffer_from_ptr(view, view_size);
-        ggml_backend_buffer_set_usage(wrapped, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        for (size_t i = 0; i < mapped.size(); i++) {
-            (*mapped[i])->data = base + (offsets[i] - first);
-            (*mapped[i])->buffer = wrapped;
-        }
-        ggml_backend_buffer_free(m.buffer);
-        unmap_file(m.map, m.map_size);
-        m.buffer = wrapped;
-        m.map = view;
-        m.map_size = view_size;
         // read them in: a few threads, each touching every page of its share of the tensors in file order
         std::vector<size_t> order(mapped.size());
         for (size_t i = 0; i < order.size(); i++) order[i] = i;
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return offsets[a] < offsets[b]; });
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return from[a] != from[b] ? from[a] < from[b] : offsets[a] < offsets[b];
+        });
         const int n_readers = getenv("GPUE_RAM_MAP_READERS") ? std::max(1, atoi(getenv("GPUE_RAM_MAP_READERS"))) : 4;
         std::atomic<size_t> next{0};
         std::atomic<uint64_t> sum{0};
@@ -819,8 +1062,8 @@ void load_into_ram(model & m) {
                     PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
 #else
                     const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
-                    const uintptr_t from = (uintptr_t) t->data & ~(page - 1);
-                    madvise((void *) from, (uintptr_t) t->data + n - from, MADV_WILLNEED);
+                    const uintptr_t start = (uintptr_t) t->data & ~(page - 1);
+                    madvise((void *) start, (uintptr_t) t->data + n - start, MADV_WILLNEED);
 #endif
                     for (size_t at = 0; at < n; at += 4096) {
                         mine += p[at];
@@ -836,7 +1079,7 @@ void load_into_ram(model & m) {
             r.join();
         }
         printf("gpue: %.2f GiB of weights stay mapped from the file (GPUE_RAM_MAP; a view of %.2f GiB)\n",
-               total / 1073741824.0, view_size / 1073741824.0);
+               total / 1073741824.0, viewed / 1073741824.0);
     };
     if (getenv("GPUE_RAM_MAP") != nullptr && !mapped.empty()) {
         stay_mapped();
@@ -873,12 +1116,15 @@ void load_into_ram(model & m) {
             *mapped[i] = copies[i];
         }
     }
-    // the old host buffer only wrapped the mapping; the new one takes its place (model::~model frees it)
-    ggml_backend_buffer_free(m.buffer);
+    // the old host buffers only wrapped the mappings; the new one takes the first one's place (model::~model frees it)
+    for (size_t f = 0; f < files.size(); f++) {
+        ggml_backend_buffer_free(*files[f].buffer);
+        unmap_file(*files[f].map, *files[f].map_size);
+        *files[f].buffer = nullptr;
+        *files[f].map = nullptr;
+        *files[f].map_size = 0;
+    }
     m.buffer = ram;
-    unmap_file(m.map, m.map_size);
-    m.map = nullptr;
-    m.map_size = 0;
 
     if (copies.empty()) {
         return;
@@ -895,90 +1141,104 @@ void load_into_ram(model & m) {
             }
         }
     }
+    for (size_t f = 0; f < files.size(); f++) {
+        const std::string & path = *files[f].path;
+        std::vector<size_t> mine;
+        for (size_t i = 0; i < copies.size(); i++) {
+            if (from[i] == (int) f) mine.push_back(i);
+        }
+        if (mine.empty()) {
+            continue;
+        }
+        bool done_unbuffered = false;
 #ifdef _WIN32
-    // Past the file cache: an ordinary read leaves a second copy of every page in the cache, and once RAM
-    // ran low on the development PC (64 GB, 48 GiB to read) Windows spent minutes trading the cached
-    // pages for ours. GPUE_BUFFERED_READ=1 reads the ordinary way, to compare.
-    if (getenv("GPUE_BUFFERED_READ") == nullptr) {
-        HANDLE h = CreateFileA(m.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                               FILE_FLAG_NO_BUFFERING, nullptr);
-        const size_t cap = (size_t) 32 << 20;
-        char * bounce = h != INVALID_HANDLE_VALUE
-            ? (char *) VirtualAlloc(nullptr, cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) : nullptr;
-        if (bounce != nullptr) {
-            // such reads start and end on sector boundaries, in memory aligned the same way
-            const uint64_t align = 4096;
-            bool ok = true;
-            const std::vector<GROUP_AFFINITY> nodes = numa_nodes();
-            if (!nodes.empty()) {
-                printf("gpue: the weights are spread over %d NUMA nodes\n", (int) nodes.size());
-            }
-            for (size_t i = 0; ok && i < copies.size(); i++) {
-                const uint64_t first = offsets[i], end = first + ggml_nbytes(copies[i]);
-                char * out = (char *) copies[i]->data;
-                uint64_t pos = first & ~(align - 1);
-                while (ok && pos < end) {
-                    const uint64_t want = std::min<uint64_t>(cap, (end - pos + align - 1) & ~(align - 1));
-                    OVERLAPPED at = {};
-                    at.Offset = (DWORD) (pos & 0xffffffffu);
-                    at.OffsetHigh = (DWORD) (pos >> 32);
-                    DWORD got = 0;
-                    if (!ReadFile(h, bounce, (DWORD) want, &got, &at) || got == 0) {
-                        ok = false;
-                        break;
-                    }
-                    const uint64_t from = std::max(pos, first), to = std::min<uint64_t>(pos + got, end);
-                    if (to <= from) {
-                        ok = false;
-                        break;
-                    }
-                    spread_copy(out + (from - first), bounce + (from - pos), (size_t) (to - from), nodes);
-                    pos += got;
-                    if (got % align != 0 && pos < end) {
-                        ok = false;  // the file ended early
+        // Past the file cache: an ordinary read leaves a second copy of every page in the cache, and once RAM
+        // ran low on the development PC (64 GB, 48 GiB to read) Windows spent minutes trading the cached
+        // pages for ours. GPUE_BUFFERED_READ=1 reads the ordinary way, to compare.
+        if (getenv("GPUE_BUFFERED_READ") == nullptr) {
+            HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_NO_BUFFERING, nullptr);
+            const size_t cap = (size_t) 32 << 20;
+            char * bounce = h != INVALID_HANDLE_VALUE
+                ? (char *) VirtualAlloc(nullptr, cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) : nullptr;
+            if (bounce != nullptr) {
+                // such reads start and end on sector boundaries, in memory aligned the same way
+                const uint64_t align = 4096;
+                bool ok = true;
+                const std::vector<GROUP_AFFINITY> nodes = numa_nodes();
+                if (!nodes.empty() && f == 0) {
+                    printf("gpue: the weights are spread over %d NUMA nodes\n", (int) nodes.size());
+                }
+                for (size_t k = 0; ok && k < mine.size(); k++) {
+                    const size_t i = mine[k];
+                    const uint64_t first = offsets[i], end = first + ggml_nbytes(copies[i]);
+                    char * out = (char *) copies[i]->data;
+                    uint64_t pos = first & ~(align - 1);
+                    while (ok && pos < end) {
+                        const uint64_t want = std::min<uint64_t>(cap, (end - pos + align - 1) & ~(align - 1));
+                        OVERLAPPED at = {};
+                        at.Offset = (DWORD) (pos & 0xffffffffu);
+                        at.OffsetHigh = (DWORD) (pos >> 32);
+                        DWORD got = 0;
+                        if (!ReadFile(h, bounce, (DWORD) want, &got, &at) || got == 0) {
+                            ok = false;
+                            break;
+                        }
+                        const uint64_t lo = std::max(pos, first), hi = std::min<uint64_t>(pos + got, end);
+                        if (hi <= lo) {
+                            ok = false;
+                            break;
+                        }
+                        spread_copy(out + (lo - first), bounce + (lo - pos), (size_t) (hi - lo), nodes);
+                        pos += got;
+                        if (got % align != 0 && pos < end) {
+                            ok = false;  // the file ended early
+                        }
                     }
                 }
+                VirtualFree(bounce, 0, MEM_RELEASE);
+                CloseHandle(h);
+                if (!ok) {
+                    fail("cannot read " + path);
+                }
+                done_unbuffered = true;
+            } else if (h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
             }
-            VirtualFree(bounce, 0, MEM_RELEASE);
-            CloseHandle(h);
-            if (!ok) {
-                fail("cannot read " + m.path);
-            }
-            return;
+            // (no such handle or memory: the ordinary way below)
         }
-        if (h != INVALID_HANDLE_VALUE) {
-            CloseHandle(h);
-        }
-        // (no such handle or memory: the ordinary way below)
-    }
 #endif
-    FILE * f = fopen(m.path.c_str(), "rb");
-    if (f == nullptr) {
-        fail("cannot open " + m.path);
-    }
-    setvbuf(f, nullptr, _IONBF, 0);  // large reads straight into the tensors
-    for (size_t i = 0; i < copies.size(); i++) {
+        if (done_unbuffered) {
+            continue;
+        }
+        FILE * file = fopen(path.c_str(), "rb");
+        if (file == nullptr) {
+            fail("cannot open " + path);
+        }
+        setvbuf(file, nullptr, _IONBF, 0);  // large reads straight into the tensors
+        for (size_t i : mine) {
 #ifdef _WIN32
-        const bool sought = _fseeki64(f, (long long) offsets[i], SEEK_SET) == 0;
+            const bool sought = _fseeki64(file, (long long) offsets[i], SEEK_SET) == 0;
 #else
-        const bool sought = fseeko(f, (off_t) offsets[i], SEEK_SET) == 0;
+            const bool sought = fseeko(file, (off_t) offsets[i], SEEK_SET) == 0;
 #endif
-        const size_t size = ggml_nbytes(copies[i]);
-        size_t done = 0;
-        while (sought && done < size) {
-            const size_t want = std::min<size_t>(size - done, (size_t) 64 << 20);
-            const size_t got = fread((char *) copies[i]->data + done, 1, want, f);
-            if (got == 0) {
-                break;
+            const size_t size = ggml_nbytes(copies[i]);
+            size_t done = 0;
+            while (sought && done < size) {
+                const size_t want = std::min<size_t>(size - done, (size_t) 64 << 20);
+                const size_t got = fread((char *) copies[i]->data + done, 1, want, file);
+                if (got == 0) {
+                    break;
+                }
+                done += got;
             }
-            done += got;
+            if (done != size) {
+                fclose(file);
+                fail("cannot read " + path);
+            }
         }
-        if (done != size) {
-            fclose(f);
-            fail("cannot read " + m.path);
-        }
+        fclose(file);
     }
-    fclose(f);
 }
 
 } // namespace gpue

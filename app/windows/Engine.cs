@@ -104,12 +104,18 @@ namespace GPUEnsembleApp
         /// Runs <c>catalog --add SOURCE</c> (a model from Hugging Face on this PC's own list) or
         /// <c>catalog --remove ID</c>. Returns whether it worked and what it said.
         /// </summary>
-        public static Task<(bool Ok, string Output)> Catalog(params string[] args)
+        public static Task<(bool Ok, string Output)> Catalog(params string[] args) => Short("catalog", args);
+
+        /// <summary><c>models --delete ID</c>: a downloaded model's files leave the models folder. Whether it worked and what it said.</summary>
+        public static Task<(bool Ok, string Output)> DeleteModel(string id) => Short("models", "--delete", id);
+
+        /// <summary>A short engine command (seconds, a few minutes at most); whether it worked and what it said.</summary>
+        static Task<(bool Ok, string Output)> Short(string command, params string[] args)
         {
             return Task.Run(() =>
             {
                 if (StateFile != null) return (false, "");
-                var list = new List<string> { "catalog" };
+                var list = new List<string> { command };
                 list.AddRange(args);
                 var p = new ChildProcess(StartInfo(list));
                 var output = new StringBuilder();
@@ -183,6 +189,7 @@ namespace GPUEnsembleApp
                 var args = new List<string> { "state" };
                 if (askOtherPcs) { args.Add("--remote"); args.Add("auto"); }
                 args.AddRange(Settings.SkipArgs());
+                if (Settings.Fortissimo) args.Add("--fortissimo");  // the model that mode would start by itself
                 if (Settings.HandTeam) { args.Add("--team"); args.Add(TeamChoice.TeamPath); }  // the team chosen card by card
                 else
                 {
@@ -230,6 +237,42 @@ namespace GPUEnsembleApp
             return new Dictionary<string, object>();
         }
 
+        // The other PCs' addresses the user typed on the Other PCs page: the engine asks them too when it looks
+        // for workers (cli.saved_addresses reads the same file, <home>/pcs.json).
+        static string PcsPath => Path.Combine(Engine.Home, "pcs.json");
+
+        public static List<string> PcAddresses()
+        {
+            try
+            {
+                if (File.Exists(PcsPath) &&
+                    new JavaScriptSerializer().DeserializeObject(File.ReadAllText(PcsPath, Encoding.UTF8)) is Dictionary<string, object> d &&
+                    d.TryGetValue("addresses", out var v) && v is object[] items)
+                    return items.OfType<string>().Select(a => a.Trim()).Where(a => a.Length > 0).Distinct().ToList();
+            }
+            catch (Exception) { }
+            return new List<string>();
+        }
+
+        static void WritePcAddresses(List<string> addresses)
+        {
+            Directory.CreateDirectory(Engine.Home);
+            File.WriteAllText(PcsPath, new JavaScriptSerializer().Serialize(new Dictionary<string, object> { ["addresses"] = addresses }), new UTF8Encoding(false));
+        }
+
+        public static void AddPcAddress(string address)
+        {
+            var list = PcAddresses();
+            if (!list.Contains(address, StringComparer.OrdinalIgnoreCase)) list.Add(address);
+            WritePcAddresses(list);
+        }
+
+        public static void RemovePcAddress(string address)
+        {
+            try { WritePcAddresses(PcAddresses().Where(a => !string.Equals(a, address, StringComparison.OrdinalIgnoreCase)).ToList()); }
+            catch (Exception) { }
+        }
+
         /// <summary>The folder models are downloaded to and looked for in; null for the default (data\models).</summary>
         public static string? ModelsDir
         {
@@ -262,6 +305,46 @@ namespace GPUEnsembleApp
         {
             get => ConcertoOffered && Get("mode") == "conductor";
             set => Put("mode", value ? "conductor" : null);
+        }
+
+        /// <summary>
+        /// Fortissimo mode (<c>up --mode fortissimo</c>): the largest model that this PC holds together with the PCs it
+        /// links, with the RAM they lend and with experts read from this PC's drive. Slow, and experimental.
+        /// </summary>
+        public static bool Fortissimo
+        {
+            get => FortissimoOffered && Get("mode") == "fortissimo";
+            set => Put("mode", value ? "fortissimo" : null);
+        }
+
+        static bool? fortissimoOffered;
+
+        /// <summary>
+        /// Whether this version offers Fortissimo mode (<c>state</c>'s <c>fortissimo</c>). Until the first state of this
+        /// run is read (30 s and more on a slow PC), what the last run read: the lending starts before that, and
+        /// with "lend RAM too" on it has to lend the RAM from its first start.
+        /// </summary>
+        public static bool FortissimoOffered
+        {
+            get => fortissimoOffered ?? Get("fortissimo_offered") == "on";
+            set
+            {
+                if (fortissimoOffered == value) return;
+                fortissimoOffered = value;
+                try { if ((Get("fortissimo_offered") == "on") != value) Put("fortissimo_offered", value ? "on" : null); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        /// <summary>
+        /// While this PC lends its GPUs, whether it lends its RAM too (<c>worker --lend-ram</c>), for a main PC in
+        /// Fortissimo mode. Off unless the user turns it on.
+        /// </summary>
+        public static bool LendRam
+        {
+            get => FortissimoOffered && Get("lend_ram") == "on";
+            set => Put("lend_ram", value ? "on" : null);
         }
 
         /// <summary>
@@ -323,6 +406,16 @@ namespace GPUEnsembleApp
             set => Put("image", value ? "auto" : null);
         }
 
+        /// <summary>
+        /// The model Home's Start runs (<c>"home_model"</c>, a catalog id): the one last started from the Models page, so that
+        /// a user who prefers another model does not have to choose it again each time; null for the recommended one.
+        /// </summary>
+        public static string? HomeModel
+        {
+            get => Get("home_model");
+            set => Put("home_model", value);
+        }
+
         /// <summary>Models tagged "uncensored" are listed on the Models page (off: they are hidden).</summary>
         public static bool ShowUncensored
         {
@@ -334,6 +427,13 @@ namespace GPUEnsembleApp
         {
             get => Get("boost") == "on";
             set => Put("boost", value ? "on" : null);
+        }
+
+        /// <summary>Start a model that reads pictures with its picture reader (<c>up --see</c>); off by default.</summary>
+        public static bool See
+        {
+            get => Get("see") == "on";
+            set => Put("see", value ? "on" : null);
         }
 
         /// <summary>
@@ -456,7 +556,15 @@ namespace GPUEnsembleApp
         public bool LlamaCpp => d.TryGetValue("llama_cpp", out var v) && v is bool b && b;
         /// <summary>This version offers conductor mode (<c>concerto</c>; a state without the key does not).</summary>
         public bool Concerto => d.TryGetValue("concerto", out var v) && v is bool b && b;
+        /// <summary>This version offers Fortissimo mode (<c>fortissimo</c>; a state without the key does not).</summary>
+        public bool Fortissimo => d.TryGetValue("fortissimo", out var f) && f is bool fb && fb;
+        /// <summary>The model Fortissimo mode would start by itself (<c>fortissimo_pick</c>, with <c>state --fortissimo</c>), or null.</summary>
+        public Dictionary<string, object>? FortissimoPick => d.TryGetValue("fortissimo_pick", out var v) ? v as Dictionary<string, object> : null;
         public string ModelsDir => Str(d, "models_dir");
+        /// <summary>This PC's GPUEnsemble version, as the engine says it ("" from an engine before 0.1.6).</summary>
+        public string AppVersion => Str(d, "app_version");
+        /// <summary>A newer GPUEnsemble that has been released (<c>{"version", "url"}</c>, updates.notice), else null.</summary>
+        public Dictionary<string, object>? Latest => d.TryGetValue("latest", out var v) ? v as Dictionary<string, object> : null;
         public IEnumerable<Dictionary<string, object>> Gpus => List("gpus");
         public IEnumerable<Dictionary<string, object>> Workers => List("workers");
         public IEnumerable<Dictionary<string, object>> Models => List("models");
@@ -739,6 +847,58 @@ namespace GPUEnsembleApp
                 ? line.Substring(6) : null;
 
         public static string? Starting(string line) { var m = starting.Match(line); return m.Success ? m.Groups["name"].Value : null; }
+
+        /// <summary>
+        /// What a start is doing, from the engine's and llama-server's lines (a concerto member's lines carry its name in
+        /// front): "start", "remote" (weights go to or are fetched by another PC), "load" (weights into the cards and RAM),
+        /// "context" (the KV cache), "warmup"; null for any other line. A viewer waited 220 s to start and 163 s to warm
+        /// up (2026-12) with nothing on Home but "the first start can take a few minutes".
+        /// </summary>
+        public static string? Phase(string line)
+        {
+            if (starting.IsMatch(line)) return "start";
+            // GPUEnsemble's own engine reads the weights as soon as it starts and writes nothing until it listens
+            // (Home showed "Starting the model" for all 73 s of a Qwen4 load on the E5, 2026-12-14)
+            if (line.StartsWith("starting: ", StringComparison.Ordinal) && line.IndexOf("gpue-server", StringComparison.Ordinal) >= 0) return "load";
+            if (line.StartsWith("remote: the PC at ", StringComparison.Ordinal)) return "remote";
+            if (line.StartsWith("loaded in ", StringComparison.Ordinal) && line.IndexOf("warming up", StringComparison.Ordinal) >= 0) return "warmup";
+            if (line.IndexOf("llama_context:", StringComparison.Ordinal) >= 0 || line.IndexOf("llama_kv_cache", StringComparison.Ordinal) >= 0) return "context";
+            if (line.IndexOf("load_model: initializing", StringComparison.Ordinal) >= 0) return "context";
+            // (the bundled llama-server writes only "load_model: loading model" while the weights load: the E5, 2026-12-14)
+            if (line.IndexOf("load_tensors:", StringComparison.Ordinal) >= 0 || line.IndexOf("llama_model_loader:", StringComparison.Ordinal) >= 0
+                || line.IndexOf("load_model: loading model", StringComparison.Ordinal) >= 0) return "load";
+            return null;
+        }
+
+        /// <summary>
+        /// Why a model stopped, from the last lines of its log, for people who do not read llama.cpp's English:
+        /// "vram" (a card ran out of memory), "ram", "port", "file" (the model file cannot be read), "remote" (another PC's
+        /// GPUs cannot be reached), "disk" (a download filled the drive), "network" (Hugging Face cannot be reached), else null. The app showed only "Stopped with an error" and llama-server's exit code.
+        /// </summary>
+        public static string? FailureCause(IList<string> log)
+        {
+            for (int i = log.Count - 1, seen = 0; i >= 0 && seen < 300; i--, seen++)
+            {
+                var l = log[i].ToLowerInvariant();
+                if (l.Contains("out of memory") || l.Contains("erroroutofdevicememory") || l.Contains("cudamalloc failed")
+                    || (l.Contains("failed to allocate") && (l.Contains("cuda") || l.Contains("vulkan") || l.Contains("buffer"))))
+                    return "vram";
+                if (l.Contains("bad_alloc") || l.Contains("not enough memory") || l.Contains("paging file is too small")) return "ram";
+                if (l.Contains("couldn't bind") || l.Contains("failed to bind") || l.Contains("address already in use")) return "port";
+                if (l.Contains("error loading model") || l.Contains("failed to load model") || l.Contains("invalid magic")
+                    || l.Contains("tensor data is not within the file bounds"))
+                    return "file";
+                if (l.Contains("failed to connect to") || l.Contains("no rpc server answers")) return "remote";
+                // a download (hub.pull): the drive is full, or Hugging Face cannot be reached
+                if (l.Contains("gib more but") || l.Contains("no space left on device") || l.Contains("not enough space on the disk")
+                    || l.Contains("errno 28")) return "disk";
+                if (l.StartsWith("error: ", StringComparison.Ordinal) && (l.Contains("urlopen error") || l.Contains("getaddrinfo") || l.Contains("timed out")
+                    || l.Contains("name resolution") || l.Contains("connection reset") || l.Contains("connection aborted")
+                    || l.Contains("remote end closed") || l.Contains("http error 5") || l.Contains("http error 429")))
+                    return "network";
+            }
+            return null;
+        }
         // the started command: "starting: ... llama-server -m ... -c 32768 ..."
         static readonly Regex contextArg = new Regex(@"^starting: .* -c (?<n>\d+)\b");
         /// <summary>The context length in a "starting:" line, else null.</summary>

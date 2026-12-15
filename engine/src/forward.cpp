@@ -27,6 +27,78 @@
 #include <stdexcept>
 
 namespace gpue {
+bool trace_on() {
+    static const bool on = getenv("GPUE_TRACE") != nullptr;
+    return on;
+}
+
+// A graph did not get its memory: a device has no room for it. Nothing was computed.
+struct no_room : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Gives a graph its memory on the devices. false: one of them has no room.
+// GPUE_GRAPH_STATS=1 prints what each graph takes on each device (stderr): the memory of a chunk's graph
+// grows with the chunk and with the keys it attends over, and this is how to see by how much on a given
+// model. For tests, `limit_env` names a variable (GPUE_TEST_GRAPH_CELLS, GPUE_TEST_KEPT_CELLS,
+// GPUE_TEST_DRAFT_CELLS) that holds a number: a graph with more tokens x keys than that counts as one
+// without room, on a machine with room for all.
+bool give_memory(ggml_backend_sched_t sched, ggml_cgraph * gf, const char * what, int64_t n_tokens, int64_t n_keys,
+        const char * limit_env) {
+    static const bool stats = getenv("GPUE_GRAPH_STATS") != nullptr && atoi(getenv("GPUE_GRAPH_STATS")) > 0;
+    bool fits = ggml_backend_sched_alloc_graph(sched, gf);
+    const char * limit = getenv(limit_env);
+    if (!stats && limit == nullptr) {
+        return fits;
+    }
+    std::string line = std::string("gpue: ") + what + ": " + std::to_string(n_tokens) + " tokens, " + std::to_string(n_keys) + " keys";
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); i++) {
+        ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+        const size_t bytes = ggml_backend_sched_get_buffer_size(sched, b);
+        if (bytes > 0) {
+            char part[160];
+            snprintf(part, sizeof(part), ", %s %.1f MiB", ggml_backend_name(b), (double) bytes / (1024.0 * 1024.0));
+            line += part;
+        }
+    }
+    if (fits && limit != nullptr && n_tokens * n_keys > atoll(limit)) {
+        fits = false;
+    }
+    if (stats) {
+        fprintf(stderr, "%s%s\n", line.c_str(), fits ? "" : " (no room)");
+    }
+    return fits;
+}
+trace_map & engine_trace() {
+    static trace_map kept;
+    return kept;
+}
+bool trace_node(ggml_tensor * t, bool ask, void * user_data) {
+    static const char * const names[] = {"hc_combine-", "ffn_out-", "l_last-", "l_out-", "ple_out-", "hc_norm-", "hc_gate-",
+                                         "hc_mixed-", "hc_inject-", "linear_attn_out-", "attn_output-"};
+    bool wanted = false;
+    for (const char * n : names) {
+        wanted = wanted || strncmp(t->name, n, strlen(n)) == 0;
+    }
+    if (ask || !wanted) {
+        return ask ? wanted : true;
+    }
+    std::vector<float> & into = (*(trace_map *) user_data)[t->name];
+    // (A view that skips over memory spans more bytes than its elements take: copying its span overran
+    // the vector, which ended gpue-compare on the real Qwen4-35B-A3B with a corrupted heap. Such a tensor is
+    // left out.)
+    if (t->type == GGML_TYPE_F32 && into.empty() && ggml_is_contiguous(t)
+            && ggml_nbytes(t) == (size_t) ggml_nelements(t) * sizeof(float)) {  // (the first of two tensors with one name: llama.cpp's two hc_combine)
+        into.resize((size_t) ggml_nelements(t));
+        ggml_backend_tensor_get(t, into.data(), 0, ggml_nbytes(t));
+    }
+    return true;
+}
+static void trace_name(ggml_tensor * t, const char * what, int il) {
+    if (trace_on()) {
+        ggml_format_name(t, "%s-%d", what, il);
+    }
+}
 
 namespace {
 
@@ -42,6 +114,10 @@ struct graph_inputs {
     // 1 or 0) and the blocks' positions (I32 [n_blocks * n_pos])
     ggml_tensor * qsa_blocks = nullptr, * qsa_tail = nullptr, * qsa_pos = nullptr;
     std::vector<ggml_tensor *> zeros;   // states of recurrent layers when nothing is kept (the reference path): to be zeroed
+    // set before the graph is built: also give what the draft block reads (h_out, F32 [n_act, n_tokens]:
+    // the residual streams of every token before the output mixer). Every token then passes the last layer whole.
+    bool          want_h    = false;
+    ggml_tensor * h_out     = nullptr;
 };
 
 // The keys and values of the tokens read so far (null for the reference path, which has none).
@@ -54,6 +130,10 @@ struct kv_view {
     // read by a model that hashes token n-grams
     const std::vector<int32_t> * seen = nullptr;
     bool    flash  = false;  // flash attention (no n_keys x n_tokens matrix), as llama.cpp's -fa 1
+    // A run of two or more tokens also leaves the recurrent layers' states as they were before its last
+    // token, in the second row of each state (see alloc_kv and state_backs): a step of `speculation`
+    // whose guess was wrong then goes one token back without reading anything again.
+    bool    back   = false;
     // masks for this chunk that already sit on the device (null: the run sends its own); 32-bit, or
     // 16-bit as flash attention reads them
     ggml_tensor * mask_full = nullptr;
@@ -338,8 +418,14 @@ ggml_tensor * attention(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp
 // sequence. In place of keys and values the layer has two states that each run reads and writes:
 // `conv_state`, the last ssm_d_conv - 1 inputs of a short convolution over the tokens, and `net_state`,
 // the delta net's memory. Both must hold what the tokens before this run left (zeros at position 0).
+// `conv_back` and `net_both` (with keep, for a run of two tokens or more; null otherwise): where the states
+// before the run's last token go as well, and with `backs` 2 those before the last two (a run of three
+// tokens or more). conv_back is like conv_state, with one row per token back; net_both is net_state and
+// the same size again behind it for each token back ([size, 1, 1 + backs]), which takes the new state and
+// the ones before the last tokens.
 ggml_tensor * linear_attention(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, const layer & l,
-        ggml_tensor * cur, ggml_tensor * conv_state, ggml_tensor * net_state, bool keep) {
+        ggml_tensor * cur, ggml_tensor * conv_state, ggml_tensor * net_state, bool keep,
+        ggml_tensor * conv_back = nullptr, ggml_tensor * net_both = nullptr, int backs = 1) {
     const int64_t n = cur->ne[1];
     const int64_t S = hp.ssm_d_state, Hk = hp.ssm_n_group, Hv = hp.ssm_dt_rank;
     const int64_t key = S * Hk, value = S * Hv, qkv_dim = 2 * key + value;
@@ -374,6 +460,12 @@ ggml_tensor * linear_attention(ggml_context * ctx, ggml_cgraph * gf, const hpara
             ggml_row_size(conv_in->type, n));
     if (keep) {
         ggml_build_forward_expand(gf, ggml_cpy(ctx, last, ggml_view_2d(ctx, conv_state, (taps - 1) * qkv_dim, 1, conv_state->nb[1], 0)));
+        for (int b = 1; conv_back != nullptr && b <= backs && n > b; b++) {
+            ggml_tensor * before_last = ggml_view_3d(ctx, conv_in, taps - 1, qkv_dim, 1, conv_in->nb[1], conv_in->nb[2],
+                    ggml_row_size(conv_in->type, n - b));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, before_last,
+                    ggml_view_2d(ctx, conv_back, (taps - 1) * qkv_dim, 1, conv_back->nb[1], (size_t) (b - 1) * conv_back->nb[1])));
+        }
     }
 
     ggml_tensor * conv = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_in, l.ssm_conv1d));  // [qkv_dim, n, 1]
@@ -392,13 +484,23 @@ ggml_tensor * linear_attention(ggml_context * ctx, ggml_cgraph * gf, const hpara
     // The net reads a copy of the state, as in llama.cpp (which takes the state's row out of its cache):
     // the CUDA backend writes the new state straight into `net_state` in place of the copy below, and
     // would then read and write the same memory.
+    // With net_both the op is asked for two or three states (its K): the new one, and behind it the one
+    // before the last token (and the one before the last two). One copy takes them all; the CUDA backend
+    // writes them to their place itself when the copy comes right after the op and has this shape
+    // (ggml_cuda_try_gdn_cache_fusion).
+    const bool both = keep && net_both != nullptr && n >= 2;
+    const int64_t K = both ? std::min<int64_t>(n, 1 + backs) : 1;
     ggml_tensor * state = ggml_cont(ctx, ggml_reshape_4d(ctx, net_state, S, S, Hv, 1));
-    ggml_tensor * net = ggml_gated_delta_net(ctx, q, k, v, gate, beta, state, 1);  // the output, then the new state
+    ggml_tensor * net = ggml_gated_delta_net(ctx, q, k, v, gate, beta, state, K);  // the output, then the new state
     ggml_tensor * out = ggml_view_4d(ctx, net, S, Hv, n, 1, ggml_row_size(net->type, S), ggml_row_size(net->type, S * Hv),
             ggml_row_size(net->type, S * Hv * n), 0);
     ggml_tensor * new_state = ggml_view_4d(ctx, net, S, S, Hv, 1, ggml_row_size(net->type, S), ggml_row_size(net->type, S * S),
             ggml_row_size(net->type, S * S * Hv), ggml_row_size(net->type, S * Hv * n));
-    if (keep) {
+    if (both) {
+        const size_t one = ggml_row_size(net->type, S * S * Hv);
+        ggml_tensor * states = ggml_view_3d(ctx, net, S * S * Hv, 1, K, one, one, ggml_row_size(net->type, S * Hv * n));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, states, ggml_view_3d(ctx, net_both, S * S * Hv, 1, K, one, one, 0)));
+    } else if (keep) {
         ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state, ggml_view_2d(ctx, net_state, S * S * Hv, 1, net_state->nb[1], 0)));
     }
 
@@ -419,6 +521,8 @@ ggml_tensor * ffn(ggml_context * ctx, const layer & l, ggml_tensor * cur) {
 // The mixture of experts: the router picks n_expert_used experts for each token, and their outputs are
 // weighted and summed. The weights are the softmax of the picked router scores (gpt-oss), or the picked
 // ones of the softmax over all experts, scaled to sum 1 (Qwen3: hp.gate_all).
+const int64_t SPLIT_TOKENS = 4;  // the most tokens of one run whose experts in RAM the groups of processors compute
+
 ggml_tensor * moe(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, const layer & l, ggml_tensor * cur) {
     if (hp.n_expert == 0) {
         return ffn(ctx, l, cur);
@@ -452,10 +556,49 @@ ggml_tensor * moe(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, cons
     cur = ggml_reshape_3d(ctx, cur, n_embd, 1, n_tokens);
     // A generated token whose experts are in RAM: on a PC with two processors each computes the rows that
     // lie in its own memory, when asked to (GPUE_SPLIT, see split.h). The numbers are the same.
-    const bool split = n_tokens == 1 && split_on() && l.ffn_up_exps->data != nullptr && l.ffn_up_exps->buffer != nullptr &&
+    // (also the two or three tokens of a step with the draft block)
+    const bool split = n_tokens <= SPLIT_TOKENS && split_on() && l.ffn_up_exps->data != nullptr && l.ffn_up_exps->buffer != nullptr &&
                        ggml_backend_buffer_is_host(l.ffn_up_exps->buffer);
+    // ... and when the layer's device has the experts most tokens pick (layer::hot_slot), the device computes
+    // the picked ones it has and the processors only the others. The card's tables are read at the
+    // expert's place in them; an expert that is not there reads place 0 and counts 0.
+    const bool hot = split && n_tokens == 1 && l.hot_up_exps != nullptr && !hp.swiglu_oai;
+    ggml_tensor * misses = nullptr;
+    // GPUE_EXPERT_FUSED=1 (an experiment): the experts in RAM of a generated token as one step on the
+    // processors (both matrices, the activation, down, the weights and the sum), so that the token leaves
+    // the device once for the layer and not once for up and gate and once more for down.
+    static const bool fused_asked = getenv("GPUE_EXPERT_FUSED") != nullptr && atoi(getenv("GPUE_EXPERT_FUSED")) != 0;
+    if (split && n_tokens == 1 && !hot && fused_asked && !hp.swiglu_oai && l.ffn_up_exps_b == nullptr && l.ffn_gate_exps_b == nullptr &&
+        l.ffn_down_exps_b == nullptr) {
+        static const std::vector<int32_t> none(1 << 16, -1);  // no expert is on a device
+        ggml_tensor * out = expert_misses(ctx, l.ffn_up_exps, l.ffn_gate_exps, l.ffn_down_exps, cur, selected, weights, &none);
+        if (l.ffn_up_shexp != nullptr) {
+            ggml_tensor * shared = ggml_mul_mat(ctx, l.ffn_down_shexp,
+                    ggml_swiglu_split(ctx, ggml_mul_mat(ctx, l.ffn_gate_shexp, inp), ggml_mul_mat(ctx, l.ffn_up_shexp, inp)));
+            shared = ggml_mul(ctx, shared, ggml_sigmoid(ctx, ggml_mul_mat(ctx, l.ffn_gate_inp_shexp, inp)));
+            return ggml_add(ctx, out, shared);
+        }
+        return out;
+    }
+    if (hot) {
+        ggml_tensor * slots = hot_slots(ctx, selected, l.hot_slot.get());
+        ggml_tensor * mask = hot_mask(ctx, selected, l.hot_slot.get());
+        misses = expert_misses(ctx, l.ffn_up_exps, l.ffn_gate_exps, l.ffn_down_exps, cur, selected, weights, l.hot_slot.get());
+        ggml_build_forward_expand(gf, slots);
+        ggml_build_forward_expand(gf, mask);
+        ggml_build_forward_expand(gf, misses);
+        selected = slots;
+        weights = ggml_mul(ctx, weights, mask);
+    }
     auto mul_mat_id = [&](ggml_tensor * as, ggml_tensor * b) {
-        return split ? split_mul_mat_id(ctx, as, b, selected) : ggml_mul_mat_id(ctx, as, b, selected);
+        if (hot) {
+            return ggml_mul_mat_id(ctx, as == l.ffn_up_exps ? l.hot_up_exps : as == l.ffn_gate_exps ? l.hot_gate_exps : l.hot_down_exps,
+                                   b, selected);
+        }
+        // (the least of the picks may be left out when asked to, split_tail_rank: not with biases, which
+        // would give an expert that was left out a part in the sum)
+        const bool may_skip = l.ffn_up_exps_b == nullptr && l.ffn_gate_exps_b == nullptr && l.ffn_down_exps_b == nullptr;
+        return split ? split_mul_mat_id(ctx, as, b, selected, may_skip) : ggml_mul_mat_id(ctx, as, b, selected);
     };
     const auto add_id = [&](ggml_tensor * a, ggml_tensor * bias) {
         return bias ? ggml_add_id(ctx, a, bias, selected) : a;
@@ -476,6 +619,9 @@ ggml_tensor * moe(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, cons
         if (i > 0) {
             ggml_build_forward_expand(gf, out);
         }
+    }
+    if (misses != nullptr) {
+        out = ggml_add(ctx, out, misses);
     }
     if (l.ffn_up_shexp != nullptr) {
         // qwen35moe: the block every token passes, scaled by its own gate (one number for each token)
@@ -521,7 +667,7 @@ std::vector<int32_t> ple_rows(const hparams & hp, const int32_t * all, int64_t f
 // `rows`: see ple_rows. `history` holds the convolution's last inputs before this run ([history tokens x
 // channels], zeros at position 0) and takes this run's when `keep`.
 ggml_tensor * ple(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, const layer & l, ggml_tensor * hidden,
-        ggml_tensor * rows, ggml_tensor * history, bool keep) {
+        ggml_tensor * rows, ggml_tensor * history, bool keep, ggml_tensor * history_back = nullptr, int backs = 1) {
     const int64_t hc = hp.n_hc, n_embd = hp.n_embd, hc_dim = hp.n_act(), n = hidden->ne[2];
     ggml_tensor * emb = ggml_get_rows(ctx, l.ple_table, rows);
     emb = ggml_reshape_2d(ctx, emb, (int64_t) hp.ple_head_dim * hp.ple_heads, n);
@@ -550,6 +696,13 @@ ggml_tensor * ple(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, cons
     if (keep) {
         ggml_tensor * last = ggml_view_3d(ctx, padded, hist, hc_dim, 1, padded->nb[1], padded->nb[2], ggml_row_size(padded->type, n));
         ggml_build_forward_expand(gf, ggml_cpy(ctx, last, ggml_view_2d(ctx, history, hist * hc_dim, 1, history->nb[1], 0)));
+        for (int b = 1; history_back != nullptr && b <= backs && n > b; b++) {
+            // (the same without the run's last token, or last two; history_back: one row for each)
+            ggml_tensor * before_last = ggml_view_3d(ctx, padded, hist, hc_dim, 1, padded->nb[1], padded->nb[2],
+                    ggml_row_size(padded->type, n - b));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, before_last,
+                    ggml_view_2d(ctx, history_back, hist * hc_dim, 1, history_back->nb[1], (size_t) (b - 1) * history_back->nb[1])));
+        }
     }
     ggml_tensor * conv = nullptr;
     for (int64_t k = 0; k < kern; k++) {
@@ -568,8 +721,7 @@ ggml_tensor * ple(ggml_context * ctx, ggml_cgraph * gf, const hparams & hp, cons
     return ggml_add(ctx, hidden, ggml_add(ctx, gated, conv));
 }
 
-// Hyper-connections (qwen4exp), as llama.cpp's build_hc_mix and build_hc_combine without the fused
-// operations. `x` is the residual streams [n_embd, n_hc, n_tokens]. The mixer norms each stream, a small
+// Hyper-connections (qwen4exp), as llama.cpp's build_hc_mix and build_hc_combine. `x` is the residual streams [n_embd, n_hc, n_tokens]. The mixer norms each stream, a small
 // two-step network gives a gate for every number of every stream, and the gated streams' mean is the
 // block's input [n_embd, n_tokens]. `inject` ([n_hc, n_tokens], null for the mixer before the output
 // matrix) says how much of the block's output each stream then takes.
@@ -578,11 +730,19 @@ struct hc_mixed {
     ggml_tensor * inject = nullptr;
 };
 
+// GPUE_HC_SPLIT=1: the mixers as single operations, as this file had them before (to compare; llama.cpp
+// uses the fused ones wherever the backend has them, and on a card their rounding is not the same).
+static bool hc_fused() {
+    static const bool on = getenv("GPUE_HC_SPLIT") == nullptr;
+    return on;
+}
+
 hc_mixed hc_mix(ggml_context * ctx, const hparams & hp, ggml_tensor * x, ggml_tensor * w_norm, ggml_tensor * w_down,
-        ggml_tensor * w_up, ggml_tensor * w_inject, ggml_tensor * w_down_inject) {
+        ggml_tensor * w_up, ggml_tensor * w_inject, ggml_tensor * w_down_inject, bool in_layer = true, int trace_il = -1) {
     const int64_t hc = hp.n_hc, n_embd = hp.n_embd, nt = x->ne[2];
     ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, hp.norm_rms_eps), w_norm);
     xn = ggml_reshape_2d(ctx, xn, n_embd * hc, nt);
+    if (trace_il >= 0) trace_name(xn, "hc_norm", trace_il);
 
     hc_mixed out;
     ggml_tensor * lo = nullptr;
@@ -595,15 +755,27 @@ hc_mixed hc_mix(ggml_context * ctx, const hparams & hp, ggml_tensor * x, ggml_te
         lo = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn), 1.0f / (float) hc);
     }
     ggml_tensor * gate = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
-    ggml_tensor * gated = ggml_reshape_3d(ctx, ggml_mul(ctx, xn, ggml_sigmoid(ctx, gate)), n_embd, hc, nt);
-    const size_t stream = ggml_row_size(gated->type, n_embd);
-    ggml_tensor * mixed = ggml_cont(ctx, ggml_view_2d(ctx, gated, n_embd, nt, stream * hc, 0));
-    for (int64_t c = 1; c < hc; c++) {
-        mixed = ggml_add(ctx, mixed, ggml_view_2d(ctx, gated, n_embd, nt, stream * hc, stream * c));
+    if (trace_il >= 0) trace_name(gate, "hc_gate", trace_il);
+    if (in_layer && hc_fused()) {
+        // the sigmoid gate and the mean over the streams in one operation (llama.cpp does the same in the
+        // layers, not before the output matrix)
+        out.cur = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, nt), ggml_reshape_3d(ctx, gate, n_embd, hc, nt),
+                1.0f / (float) hc);
+    } else {
+        ggml_tensor * gated = ggml_reshape_3d(ctx, ggml_mul(ctx, xn, ggml_sigmoid(ctx, gate)), n_embd, hc, nt);
+        const size_t stream = ggml_row_size(gated->type, n_embd);
+        ggml_tensor * mixed = ggml_cont(ctx, ggml_view_2d(ctx, gated, n_embd, nt, stream * hc, 0));
+        for (int64_t c = 1; c < hc; c++) {
+            mixed = ggml_add(ctx, mixed, ggml_view_2d(ctx, gated, n_embd, nt, stream * hc, stream * c));
+        }
+        out.cur = ggml_scale(ctx, mixed, 1.0f / (float) hc);
     }
-    out.cur = ggml_scale(ctx, mixed, 1.0f / (float) hc);
     if (w_down_inject == nullptr && w_inject != nullptr) {
         out.inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_inject, xn), 1.0f / (float) hc);
+    }
+    if (trace_il >= 0) {
+        trace_name(out.cur, "hc_mixed", trace_il);
+        if (out.inject != nullptr) trace_name(out.inject, "hc_inject", trace_il);
     }
     return out;
 }
@@ -611,6 +783,9 @@ hc_mixed hc_mix(ggml_context * ctx, const hparams & hp, ggml_tensor * x, ggml_te
 // every stream adds the block's output, scaled by twice the sigmoid of its inject value (1 at zero)
 ggml_tensor * hc_combine(ggml_context * ctx, const hparams & hp, ggml_tensor * residual, ggml_tensor * block_out, ggml_tensor * inject) {
     const int64_t hc = hp.n_hc, nt = residual->ne[2];
+    if (hc_fused()) {
+        return ggml_dsv4_hc_post(ctx, block_out, residual, ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f), nullptr);
+    }
     ggml_tensor * w = ggml_reshape_3d(ctx, ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f), 1, hc, nt);
     ggml_tensor * b = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, block_out, hp.n_embd, 1, nt), hp.n_embd, hc, nt, 1);
     return ggml_add(ctx, residual, ggml_mul(ctx, b, w));
@@ -669,11 +844,26 @@ ggml_tensor * build_range(ggml_context * ctx, ggml_cgraph * gf, const model & m,
 
         // a recurrent layer's states (the layer with the n-gram embedding keeps one more behind its first)
         ggml_tensor * conv_state = nullptr, * net_state = nullptr, * ple_state = nullptr;
+        ggml_tensor * conv_back = nullptr, * net_both = nullptr, * ple_back = nullptr;
         bool keep = false;
+        int backs = 0;
         if (hp.recr(il)) {
             conv_state = kv.k ? (*kv.k)[il] : nullptr;
             net_state  = kv.v ? (*kv.v)[il] : nullptr;
             keep = conv_state != nullptr;
+            if (keep) {
+                // each kept state has a second row, for the state one token back, and may have a third
+                // for the state two tokens back (see alloc_kv)
+                ggml_tensor * convs = conv_state, * nets = net_state;
+                const size_t conv_row = ggml_row_size(convs->type, hp.conv_state_size(il));
+                conv_state = ggml_view_2d(ctx, convs, hp.conv_state_size(il), 1, conv_row, 0);
+                net_state  = ggml_view_2d(ctx, nets, hp.net_state_size(), 1, ggml_row_size(nets->type, hp.net_state_size()), 0);
+                if (kv.back && n_tokens >= 2) {
+                    backs     = (int) std::min<int64_t>(n_tokens, convs->ne[1]) - 1;
+                    conv_back = ggml_view_2d(ctx, convs, hp.conv_state_size(il), backs, conv_row, conv_row);
+                    net_both  = nets;
+                }
+            }
             if (!keep) {
                 conv_state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.conv_state_size(il), 1);
                 net_state  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.net_state_size(), 1);
@@ -685,23 +875,30 @@ ggml_tensor * build_range(ggml_context * ctx, ggml_cgraph * gf, const model & m,
             if (il == hp.ple_layer) {
                 ple_state  = ggml_view_2d(ctx, conv_state, hp.ple_history() * hp.n_act(), 1, conv_state->nb[1],
                         ggml_row_size(conv_state->type, hp.conv_state_size()));
+                if (conv_back != nullptr) {
+                    ple_back  = ggml_view_2d(ctx, conv_back, hp.ple_history() * hp.n_act(), backs, conv_back->nb[1],
+                            ggml_row_size(conv_back->type, hp.conv_state_size()));
+                    conv_back = ggml_view_2d(ctx, conv_back, hp.conv_state_size(), backs, conv_back->nb[1], 0);
+                }
                 conv_state = ggml_view_2d(ctx, conv_state, hp.conv_state_size(), 1, conv_state->nb[1], 0);
             }
         }
         if (il == hp.ple_layer) {
             in.ple_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) hp.ple_heads * n_tokens);
             ggml_set_input(in.ple_rows);
-            inpL = ple(ctx, gf, hp, l, inpL, in.ple_rows, ple_state, keep);
+            inpL = ple(ctx, gf, hp, l, inpL, in.ple_rows, ple_state, keep, ple_back, backs);
+            trace_name(inpL, "ple_out", il);
         }
 
         hc_mixed mix;
         if (hyper) {
-            mix = hc_mix(ctx, hp, inpL, l.hc_attn_norm, l.hc_attn_down, l.hc_attn_up, l.hc_attn_inject, l.hc_attn_down_inject);
+            mix = hc_mix(ctx, hp, inpL, l.hc_attn_norm, l.hc_attn_down, l.hc_attn_up, l.hc_attn_inject, l.hc_attn_down_inject, true, il);
         }
         ggml_tensor * cur = hyper ? mix.cur : rms_norm(ctx, inpL, l.attn_norm, hp.norm_rms_eps);
         if (hp.recr(il)) {
             ggml_build_forward_expand(gf, cur);
-            cur = linear_attention(ctx, gf, hp, l, cur, conv_state, net_state, keep);
+            cur = linear_attention(ctx, gf, hp, l, cur, conv_state, net_state, keep, conv_back, net_both, backs);
+            trace_name(cur, "linear_attn_out", il);
         } else if (hp.qsa_ratio > 0) {
             // the attention over selected blocks: the mask comes from the indexer
             ggml_build_forward_expand(gf, cur);
@@ -727,7 +924,7 @@ ggml_tensor * build_range(ggml_context * ctx, ggml_cgraph * gf, const model & m,
             cur = attention(ctx, gf, hp, l, cur, in.pos, kv.flash ? mask16 : hp.is_swa[il] ? in.mask_swa : in.mask_full,
                     kv.k ? (*kv.k)[il] : nullptr, kv.v ? (*kv.v)[il] : nullptr, kv.n_past, n_keys, kv.flash);
         }
-        if (last_only && il == hp.n_layer - 1 && n_tokens > 1) {
+        if (last_only && il == hp.n_layer - 1 && n_tokens > 1 && !(in.want_h && head && hyper)) {
             cur  = ggml_view_2d(ctx, cur,  hp.n_embd, 1, cur->nb[1],  (n_tokens - 1) * cur->nb[1]);
             if (hyper) {
                 mix.inject = ggml_view_2d(ctx, mix.inject, hp.n_hc, 1, mix.inject->nb[1], (n_tokens - 1) * mix.inject->nb[1]);
@@ -739,22 +936,35 @@ ggml_tensor * build_range(ggml_context * ctx, ggml_cgraph * gf, const model & m,
         }
         if (hyper) {
             inpL = hc_combine(ctx, hp, inpL, cur, mix.inject);
+            trace_name(inpL, "hc_combine", il);
             mix = hc_mix(ctx, hp, inpL, l.hc_ffn_norm, l.hc_ffn_down, l.hc_ffn_up, l.hc_ffn_inject, l.hc_ffn_down_inject);
             cur = moe(ctx, gf, hp, l, mix.cur);
+            trace_name(cur, "ffn_out", il);
             inpL = hc_combine(ctx, hp, inpL, cur, mix.inject);
+            trace_name(inpL, "l_last", il);
             continue;
         }
         ggml_tensor * ffn_inp = ggml_add(ctx, cur, inpL);
 
         cur = rms_norm(ctx, ffn_inp, l.attn_post_norm, hp.norm_rms_eps);
         cur = moe(ctx, gf, hp, l, cur);
+        trace_name(cur, "ffn_out", il);
         inpL = ggml_add(ctx, cur, ffn_inp);
+        trace_name(inpL, "l_out", il);
     }
 
     ggml_tensor * cur = inpL;
+    if (in.want_h && head && hyper) {
+        in.h_out = ggml_cont_2d(ctx, cur, hp.n_act(), n_tokens);
+        ggml_set_output(in.h_out);
+        ggml_build_forward_expand(gf, in.h_out);
+        if (last_only && n_tokens > 1) {
+            cur = ggml_view_3d(ctx, cur, hp.n_embd, hp.n_hc, 1, cur->nb[1], cur->nb[2], (n_tokens - 1) * cur->nb[2]);
+        }
+    }
     if (head && hyper) {
         // the mixer before the output matrix is the output norm: there is no other
-        cur = hc_mix(ctx, hp, cur, m.hc_head_norm, m.hc_head_down, m.hc_head_up, nullptr, nullptr).cur;
+        cur = hc_mix(ctx, hp, cur, m.hc_head_norm, m.hc_head_down, m.hc_head_up, nullptr, nullptr, false).cur;
         cur = ggml_mul_mat(ctx, m.output, cur);
     } else if (hyper) {
         cur = ggml_cont_2d(ctx, cur, hp.n_act(), n_res);
@@ -927,6 +1137,9 @@ std::mutex        profile_mutex;
 std::map<std::string, std::pair<int64_t, int64_t>> profile;  // name -> (ns, runs)
 thread_local int64_t profile_t0 = 0;
 bool op_profile_on() { return profiling.load(); }
+static ggml_backend_sched_eval_callback eval_callback() {
+    return trace_on() ? trace_node : op_profile_on() ? op_profile_node : nullptr;
+}
 int64_t profile_now() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -939,19 +1152,24 @@ struct range {
     bool embd = true, head = true;
 };
 
-// Runs one piece of work. `recycle`: a vector whose memory the result may take; it may be `act` itself,
+// Runs one piece of work. With probe_tokens the work is not done: the graph for that many tokens is built
+// and given its memory, nothing more (no_room is thrown when a device has no room for it), and the
+// memory stays with the scheduler, so a graph that needs no more finds it there.
+// `recycle`: a vector whose memory the result may take; it may be `act` itself,
 // which has gone to the device by then. The activations of a 4096-token chunk are 47 MB, and a new
 // vector for the result of every stage means that many pages asked of the system and given back, stage
 // after stage.
 std::vector<float> run(const model & m, ggml_backend_sched_t sched, const std::vector<int32_t> & tokens,
         const std::vector<float> & act, const kv_view & kv, bool last_only, const range & r, const layer * swapped = nullptr,
-        pinned_io * io = nullptr, std::vector<float> * recycle = nullptr) {
+        pinned_io * io = nullptr, std::vector<float> * recycle = nullptr, std::vector<float> * hidden = nullptr,
+        int64_t probe_tokens = 0) {
     pinned_io direct;
     if (io == nullptr) {
         io = &direct;
     }
     const hparams & hp = m.hp;
-    const int64_t n_tokens = r.embd ? (int64_t) tokens.size() : (int64_t) (act.size() / hp.n_act());
+    const int64_t n_tokens = probe_tokens > 0 ? probe_tokens
+                           : r.embd ? (int64_t) tokens.size() : (int64_t) (act.size() / hp.n_act());
     const size_t max_nodes = graph_max_nodes(hp);
     const size_t meta_size = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
     lap clock;
@@ -967,14 +1185,19 @@ std::vector<float> run(const model & m, ggml_backend_sched_t sched, const std::v
     try {
         ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
         graph_inputs in;
+        in.want_h = hidden != nullptr && r.head;  // (what the draft block reads, see graph_inputs)
         ggml_tensor * result = build_range(ctx, gf, m, n_tokens, in, kv, last_only, r.l0, r.l1, r.embd, r.head, swapped);
 
         clock.to(run_time_totals().build_ns);
         ggml_backend_sched_reset(sched);
-        if (!ggml_backend_sched_alloc_graph(sched, gf)) {
-            throw std::runtime_error("gpue: cannot allocate the graph");
+        if (!give_memory(sched, gf, "graph", n_tokens, keys_of(hp, kv, n_tokens), "GPUE_TEST_GRAPH_CELLS")) {
+            throw no_room("gpue: cannot allocate the graph");
         }
         clock.to(run_time_totals().alloc_ns);
+        if (probe_tokens > 0) {
+            ggml_free(ctx);
+            return out;
+        }
         if (in.tokens) {
             ggml_backend_tensor_set(in.tokens, tokens.data(), 0, ggml_nbytes(in.tokens));
         }
@@ -1012,7 +1235,7 @@ std::vector<float> run(const model & m, ggml_backend_sched_t sched, const std::v
         }
 
         clock.to(run_time_totals().mask_ns);
-        ggml_backend_sched_set_eval_callback(sched, op_profile_on() ? op_profile_node : nullptr, nullptr);
+        ggml_backend_sched_set_eval_callback(sched, eval_callback(), trace_on() ? (void *) &engine_trace() : nullptr);
         if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("gpue: the graph did not compute");
         }
@@ -1024,6 +1247,10 @@ std::vector<float> run(const model & m, ggml_backend_sched_t sched, const std::v
         }
         out.resize(n_out);
         io->get(result, out.data(), out.size() * sizeof(float));
+        if (in.h_out != nullptr) {
+            hidden->resize((size_t) ggml_nelements(in.h_out));
+            io->get(in.h_out, hidden->data(), hidden->size() * sizeof(float));
+        }
         clock.to(run_time_totals().output_ns);
     } catch (...) {
         ggml_free(ctx);
@@ -1038,16 +1265,18 @@ std::vector<float> run(const model & m, ggml_backend_sched_t sched, const std::v
 // no token was written to is masked out, but must not hold something that is not a number.
 ggml_backend_buffer_t alloc_kv(const hparams & hp, int n_ctx, const std::vector<int> & layers, ggml_backend_t backend,
         std::vector<ggml_tensor *> & k, std::vector<ggml_tensor *> & v, ggml_context ** ctx_out, bool f16 = false,
-        std::vector<ggml_tensor *> * x = nullptr) {
+        std::vector<ggml_tensor *> * x = nullptr, int state_back = 1) {
     const ggml_type type = f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
     ggml_init_params ip = { ggml_tensor_overhead() * 3 * layers.size(), nullptr, /*.no_alloc =*/ true };
     ggml_context * ctx = ggml_init(ip);
     for (int il : layers) {
         if (hp.recr(il)) {
             // a recurrent layer has two states in place of keys and values (see linear_attention), small
-            // and of a size that does not grow with the context
-            k[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.conv_state_size(il), 1);
-            v[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.net_state_size(), 1);
+            // and of a size that does not grow with the context. Each has a second row: the state as it
+            // was one token back, where a run was asked to leave it (kv_view::back); with state_back 2 a
+            // third, for two tokens back.
+            k[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.conv_state_size(il), 1 + state_back);
+            v[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.net_state_size(), 1 + state_back);
             continue;
         }
         k[il] = ggml_new_tensor_2d(ctx, type, (int64_t) hp.n_rot * hp.n_head_kv, pad_keys(n_ctx));
@@ -1080,6 +1309,7 @@ struct kept_states {
         ggml_cgraph *         out = nullptr;   // states -> copies
         ggml_cgraph *         in  = nullptr;   // copies -> states
         std::vector<ggml_tensor *> states;
+        std::vector<ggml_tensor *> copies;
     };
     std::vector<group>                groups;
     std::vector<std::vector<uint8_t>> bytes;   // GPUE_STATE_BYTES
@@ -1129,7 +1359,29 @@ struct kept_states {
                 ggml_build_forward_expand(out ? g.out : g.in, to);
             }
         }
+        g.copies = copies;
         groups.push_back(g);
+    }
+
+    // the first row (the state itself) of the copy kept of `state`; false when there is none
+    bool read_copy(const ggml_tensor * state, std::vector<char> & out) const {
+        size_t i = 0;
+        for (const group & g : groups) {
+            for (size_t j = 0; j < g.states.size(); j++, i++) {
+                if (g.states[j] != state) {
+                    continue;
+                }
+                out.resize(ggml_row_size(state->type, state->ne[0]));
+                if (as_bytes) {
+                    if (i >= bytes.size() || bytes[i].size() < out.size()) return false;
+                    memcpy(out.data(), bytes[i].data(), out.size());
+                } else {
+                    ggml_backend_tensor_get(g.copies[j], out.data(), 0, out.size());
+                }
+                return true;
+            }
+        }
+        return false;
     }
 
     void run(bool out) {
@@ -1160,6 +1412,73 @@ struct kept_states {
         for (group & g : groups) {
             for (ggml_tensor * t : g.states) {
                 ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
+// One token back for the recurrent layers: the second row of each state (what a run with kv_view::back
+// left: the state before its last token) becomes the state. Two tokens back, where the states have a
+// third row: that one does. One graph per device and distance, as for kept_states.
+struct state_backs {
+    struct group {
+        ggml_backend_t backend = nullptr;
+        ggml_context * ctx = nullptr;
+        ggml_cgraph *  gf[2] = { nullptr, nullptr };  // one token back, two
+    };
+    std::vector<group> groups;
+
+    ~state_backs() {
+        for (group & g : groups) {
+            if (g.ctx) ggml_free(g.ctx);
+        }
+    }
+
+    void add(const hparams & hp, const std::vector<int> & layers, ggml_backend_t backend,
+            const std::vector<ggml_tensor *> & k, const std::vector<ggml_tensor *> & v) {
+        std::vector<ggml_tensor *> states;
+        for (int il : layers) {
+            if (hp.recr(il)) {
+                states.push_back(k[il]);
+                states.push_back(v[il]);
+            }
+        }
+        if (states.empty()) {
+            return;
+        }
+        const size_t n = states.size();
+        group g;
+        g.backend = backend;
+        ggml_init_params params = { 2 * (ggml_tensor_overhead() * n * 3 + ggml_graph_overhead_custom(4 * n, false)), nullptr, true };
+        g.ctx = ggml_init(params);
+        for (int back = 1; back <= 2; back++) {
+            if (states[0]->ne[1] <= back) {
+                break;
+            }
+            ggml_cgraph * gf = g.gf[back - 1] = ggml_new_graph_custom(g.ctx, 4 * n, false);
+            for (ggml_tensor * t : states) {
+                ggml_tensor * row[2];
+                for (int r = 0; r < 2; r++) {
+                    row[r] = ggml_view_2d(g.ctx, t, t->ne[0], 1, t->nb[1], (size_t) (r * back) * t->nb[1]);
+                    if (row[r]->buffer == nullptr) {
+                        ggml_backend_view_init(row[r]);
+                    }
+                }
+                ggml_tensor * to = ggml_cpy(g.ctx, row[1], row[0]);
+                if (to->buffer == nullptr) {
+                    ggml_backend_view_init(to);
+                }
+                ggml_build_forward_expand(gf, to);
+            }
+        }
+        groups.push_back(g);
+    }
+
+    void run(int back = 1) {
+        for (group & g : groups) {
+            ggml_cgraph * gf = back >= 1 && back <= 2 ? g.gf[back - 1] : nullptr;
+            if (gf == nullptr || ggml_backend_graph_compute(g.backend, gf) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("gpue: could not take the recurrent states back");
             }
         }
     }
@@ -1356,6 +1675,16 @@ struct direct {
     int64_t                              n_tokens = -1;
     bool                                 last_only = false, flash = false;
     std::vector<char>                    scratch;
+    std::vector<ggml_backend_t>          sched_backends;
+    bool                                 sched_offload = false;
+    // Set by an owner that keeps more graphs than this one (the draft block's, those for other token
+    // counts): called before a graph that is in use is built again, and forgets them all. Building it
+    // again frees memory on the devices, and a llama.cpp rpc-server then drops every graph it keeps; one
+    // that was forgotten is built anew without freeing anything.
+    std::function<void()>                before_rebuild;
+    bool                                 want_h = false;  // also fetch what the draft block reads (see graph_inputs)
+    bool                                 back = false;    // also leave the states before the last token (kv_view::back)
+    std::vector<float>                   hidden;          // of the last decode, n_act for each of its tokens
 
     direct(const model & m_, int n_threads, const std::vector<ggml_backend_t> & devices, bool op_offload,
             const std::vector<ggml_tensor *> & k_, const std::vector<ggml_tensor *> & v_)
@@ -1373,6 +1702,8 @@ struct direct {
             }
         }
         mark();
+        sched_backends = backends;
+        sched_offload = op_offload;
         sched = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), graph_max_nodes(m.hp), false, op_offload);
     }
 
@@ -1429,6 +1760,12 @@ struct direct {
         if (ctx != nullptr) {
             ggml_backend_sched_reset(sched);
             ggml_free(ctx);
+            if (before_rebuild) {
+                // (with other kept graphs about: nothing of this one stays on the devices, see before_rebuild)
+                ggml_backend_sched_free(sched);
+                sched = ggml_backend_sched_new(sched_backends.data(), nullptr, (int) sched_backends.size(), graph_max_nodes(m.hp),
+                        false, sched_offload);
+            }
         }
         ctx = nullptr;
         gf = nullptr;
@@ -1488,7 +1825,9 @@ struct direct {
         kv.x = x;
         kv.flash = fl;
         kv.kept = &kept;
+        kv.back = back;
         in = graph_inputs();
+        in.want_h = want_h && m.hp.n_hc > 0;
         const layer * layers = nullptr;
         if (twins != nullptr || parked != nullptr) {
             // the layers as the model has them now (reading the weights into RAM moves the experts), with
@@ -1513,9 +1852,9 @@ struct direct {
         result = build_range(ctx, gf, m, n, in, kv, last, 0, hp.n_layer, true, true, layers);
         ggml_backend_sched_reset(sched);
         norms_with_their_weights(sched, gf);
-        if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+        if (!give_memory(sched, gf, "kept graph", n, n_keys, "GPUE_TEST_KEPT_CELLS")) {
             forget();
-            throw std::runtime_error("gpue: cannot allocate the graph");
+            throw no_room("gpue: cannot allocate the graph");
         }
         n_tokens = n;
         last_only = last;
@@ -1531,6 +1870,9 @@ struct direct {
         const int64_t n_keys = std::max(used, std::min(cache_rows(), pad_keys(used)));
         lap clock;
         if (gf == nullptr || n != n_tokens || n_keys != kept.n_keys || last != last_only || fl != flash) {
+            if (gf != nullptr && before_rebuild) {
+                before_rebuild();
+            }
             build(n, n_keys, last, fl);
             clock.to(run_time_totals().build_ns);
         }
@@ -1566,14 +1908,286 @@ struct direct {
             }
         }
         clock.to(run_time_totals().mask_ns);
-        ggml_backend_sched_set_eval_callback(sched, op_profile_on() ? op_profile_node : nullptr, nullptr);
+        ggml_backend_sched_set_eval_callback(sched, eval_callback(), trace_on() ? (void *) &engine_trace() : nullptr);
         if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("gpue: the graph did not compute");
         }
         clock.to(run_time_totals().compute_ns);
         std::vector<float> out(ggml_nelements(result));
         places[place_of(hp.n_layer)].io->get(result, out.data(), out.size() * sizeof(float));
+        if (in.h_out != nullptr) {
+            hidden.resize((size_t) ggml_nelements(in.h_out));
+            places[place_of(hp.n_layer)].io->get(in.h_out, hidden.data(), hidden.size() * sizeof(float));
+        }
         clock.to(run_time_totals().output_ns);
+        return out;
+    }
+};
+
+// The draft block of a model (model::draft_layer) with keys and values of its own, on the device of the
+// output (or the host). Like `direct`, a graph is built once for a number of tokens and of keys and then
+// computed again: what changes with the position is in small tensors beside it. A few graphs are kept,
+// since the block reads one position in some steps and two in others (see speculation); building one
+// again for every change would also make the CUDA backend record its kernels again.
+struct drafter {
+    struct graph {
+        ggml_backend_sched_t          sched = nullptr;
+        ggml_context *                in_ctx = nullptr;    // positions, rows and mask
+        ggml_backend_buffer_t         in_buf = nullptr;
+        ggml_tensor *                 pos = nullptr, * rows = nullptr, * mask = nullptr;
+        std::vector<uint8_t>          meta;
+        ggml_context *                ctx = nullptr;
+        ggml_cgraph *                 gf = nullptr;
+        graph_inputs                  in;
+        ggml_tensor *                 h_in = nullptr, * result = nullptr;
+        ggml_tensor *                 h_out = nullptr;     // the block's own row of the last position (for a chained guess)
+        int64_t                       n_tokens = -1, n_keys = -1;
+        bool                          last_only = false, flash = false;
+        int64_t                       used = 0;
+
+        void forget() {
+            if (ctx != nullptr) {
+                ggml_free(ctx);
+            }
+            if (sched) ggml_backend_sched_free(sched);  // (nothing of a forgotten graph stays on the device)
+            sched = nullptr;
+            if (in_buf) ggml_backend_buffer_free(in_buf);
+            if (in_ctx) ggml_free(in_ctx);
+            ctx = nullptr; gf = nullptr; result = nullptr; h_out = nullptr; in_buf = nullptr; in_ctx = nullptr;
+            n_tokens = -1;
+        }
+        ~graph() {
+            forget();
+        }
+    };
+
+    const model &                 m;
+    ggml_backend_t                backend = nullptr;   // where the block is
+    ggml_backend_t                cpu = nullptr;
+    int                           n_threads = 1, gen_threads = 0;  // of `cpu`: for many positions, for a few (0: the same)
+    bool                          host_experts = false;            // the block is on a device, its experts in RAM
+    std::vector<ggml_backend_t>   backends;
+    std::vector<ggml_tensor *>    k, v, x;             // sized n_layer + 1: only the block's entries are set
+    ggml_context *                kv_ctx = nullptr;
+    ggml_backend_buffer_t         kv_buf = nullptr;
+    std::vector<std::unique_ptr<graph>> graphs;
+    int64_t                       clock = 0;
+    pinned_io                     io;
+    std::vector<char>             scratch;
+    static const size_t           MAX_GRAPHS = 3;
+    std::function<void()>         before_rebuild;      // as direct's
+
+    drafter(const model & m_, int n_ctx, int n_threads_, const std::vector<ggml_backend_t> & devices, bool kv_f16) : m(m_) {
+        const hparams & hp = m.hp;
+        cpu = ggml_backend_cpu_init();
+        n_threads = n_threads_ > 0 ? n_threads_ : 1;
+        ggml_backend_cpu_set_n_threads(cpu, n_threads);
+        // the block is where its weights are: on the output's device when it was placed there
+        const int dev = m.layer_device.empty() ? -1 : m.layer_device[(size_t) hp.n_layer];
+        const bool placed = dev >= 0 && dev < (int) devices.size() && devices[(size_t) dev] != nullptr &&
+                            !m.in_file_buffer(m.nextn_eh_proj) && m.nextn_eh_proj->buffer != nullptr &&
+                            !ggml_backend_buffer_is_host(m.nextn_eh_proj->buffer);
+        backend = placed ? devices[(size_t) dev] : cpu;
+        const ggml_tensor * exps = m.draft_layer().ffn_up_exps;
+        host_experts = placed && hp.n_expert > 0 && exps != nullptr && exps->buffer != nullptr &&
+                       ggml_backend_buffer_is_host(exps->buffer);
+        if (placed) {
+            io.host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            backends.push_back(backend);
+        }
+        backends.push_back(cpu);
+        k.assign((size_t) hp.n_layer + 1, nullptr);
+        v.assign((size_t) hp.n_layer + 1, nullptr);
+        x.assign((size_t) hp.n_layer + 1, nullptr);
+        try {
+            kv_buf = alloc_kv(hp, n_ctx, {hp.n_layer}, backend, k, v, &kv_ctx, kv_f16, &x);
+        } catch (...) {
+            ggml_backend_free(cpu);
+            throw;
+        }
+    }
+
+    ~drafter() {
+        graphs.clear();
+        io.release();
+        if (kv_buf) ggml_backend_buffer_free(kv_buf);
+        if (kv_ctx) ggml_free(kv_ctx);
+        ggml_backend_free(cpu);
+    }
+
+    void forget() {
+        for (auto & g : graphs) {
+            g->forget();
+        }
+    }
+
+    // the kept graph of this shape, or the one used longest ago, built again
+    graph & graph_for(int64_t n, int64_t keys, bool last, bool fl) {
+        graph * oldest = nullptr;
+        for (auto & g : graphs) {
+            if (g->gf != nullptr && g->n_tokens == n && g->n_keys == keys && g->last_only == last && g->flash == fl) {
+                g->used = ++clock;
+                return *g;
+            }
+            if (oldest == nullptr || g->used < oldest->used) oldest = g.get();
+        }
+        // one that holds nothing, a new one, or the oldest: that one is in use, and everything kept goes with it
+        graph * empty = nullptr;
+        for (auto & g : graphs) {
+            if (g->gf == nullptr) empty = g.get();
+        }
+        if (empty != nullptr) {
+            oldest = empty;
+        } else if (graphs.size() < MAX_GRAPHS) {
+            graphs.emplace_back(new graph);
+            oldest = graphs.back().get();
+        } else if (before_rebuild) {
+            before_rebuild();
+        }
+        build(*oldest, n, keys, last, fl);
+        oldest->used = ++clock;
+        return *oldest;
+    }
+
+    void build(graph & g, int64_t n, int64_t keys, bool last, bool fl) {
+        g.forget();
+        g.sched = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), graph_max_nodes(m.hp), false, false);
+        const hparams & hp = m.hp;
+        const int il = hp.n_layer;
+        const layer & l = m.draft_layer();
+        ggml_init_params ip0 = { ggml_tensor_overhead() * 4, nullptr, /*.no_alloc =*/ true };
+        g.in_ctx = ggml_init(ip0);
+        g.pos  = ggml_new_tensor_1d(g.in_ctx, GGML_TYPE_I32, n * hp.n_pos);
+        g.rows = ggml_new_tensor_1d(g.in_ctx, GGML_TYPE_I64, n);
+        g.mask = hp.draft_qsa ? nullptr : ggml_new_tensor_2d(g.in_ctx, fl ? GGML_TYPE_F16 : GGML_TYPE_F32, keys, n);
+        g.in_buf = ggml_backend_alloc_ctx_tensors(g.in_ctx, backend);
+        if (g.in_buf == nullptr) {
+            g.forget();
+            throw std::runtime_error("gpue: no memory for the inputs of the draft graph");
+        }
+
+        const size_t max_nodes = graph_max_nodes(hp);
+        const size_t meta_size = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        if (g.meta.size() < meta_size) {
+            g.meta.resize(meta_size);
+        }
+        ggml_init_params ip = { meta_size, g.meta.data(), /*.no_alloc =*/ true };
+        ggml_context * ctx = g.ctx = ggml_init(ip);
+        ggml_cgraph * gf = g.gf = ggml_new_graph_custom(ctx, max_nodes, false);
+        graph_inputs & in = g.in;
+        in = graph_inputs();
+        const int64_t n_embd = hp.n_embd, hc = hp.n_hc;
+
+        in.tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+        ggml_set_input(in.tokens);
+        g.h_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_act(), n);
+        ggml_set_input(g.h_in);
+        // what the block reads: the token's embedding beside each stream of the token before, each normed
+        ggml_tensor * e = rms_norm(ctx, ggml_get_rows(ctx, m.tok_embd, in.tokens), m.nextn_enorm, hp.norm_rms_eps);
+        e = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, e, n_embd, 1, n), n_embd, hc, n, 1);
+        ggml_tensor * h = rms_norm(ctx, ggml_reshape_3d(ctx, g.h_in, n_embd, hc, n), m.nextn_hnorm, hp.norm_rms_eps);
+        ggml_tensor * res = ggml_mul_mat(ctx, m.nextn_eh_proj, ggml_concat(ctx, e, h, 0));  // [n_embd, hc, n]
+
+        hc_mixed mix = hc_mix(ctx, hp, res, l.hc_attn_norm, l.hc_attn_down, l.hc_attn_up, l.hc_attn_inject, l.hc_attn_down_inject);
+        ggml_tensor * cur = mix.cur;
+        if (hp.draft_qsa) {
+            ggml_build_forward_expand(gf, cur);
+            ggml_tensor * qm = qsa_mask(ctx, gf, hp, l, cur, g.pos, in, x[(size_t) il], 0, keys, g.rows);
+            if (fl) {
+                qm = ggml_cast(ctx, qm, GGML_TYPE_F16);
+            }
+            ggml_build_forward_expand(gf, qm);
+            cur = attention(ctx, gf, hp, l, cur, g.pos, qm, k[(size_t) il], v[(size_t) il], 0, keys, fl, g.rows);
+        } else {
+            cur = attention(ctx, gf, hp, l, cur, g.pos, g.mask, k[(size_t) il], v[(size_t) il], 0, keys, fl, g.rows);
+        }
+        res = hc_combine(ctx, hp, res, cur, mix.inject);
+        mix = hc_mix(ctx, hp, res, l.hc_ffn_norm, l.hc_ffn_down, l.hc_ffn_up, l.hc_ffn_inject, l.hc_ffn_down_inject);
+        cur = moe(ctx, gf, hp, l, mix.cur);
+        res = hc_combine(ctx, hp, res, cur, mix.inject);
+        // what a chained guess reads in place of the model's row: the streams of the last position as the
+        // block leaves them, before its head (llama.cpp's h_nextn of the block)
+        ggml_tensor * last_res = n > 1 ? ggml_view_3d(ctx, res, n_embd, hc, 1, res->nb[1], res->nb[2], (n - 1) * res->nb[2]) : res;
+        if (last) {
+            res = last_res;
+        }
+        g.h_out = ggml_cont(ctx, ggml_reshape_2d(ctx, ggml_cont(ctx, last_res), hp.n_act(), 1));
+        ggml_set_output(g.h_out);
+        cur = hc_mix(ctx, hp, res, m.nextn_head_norm, m.nextn_head_down, m.nextn_head_up, nullptr, nullptr).cur;
+        g.result = ggml_mul_mat(ctx, m.output, cur);
+        ggml_set_output(g.result);
+        ggml_build_forward_expand(gf, g.result);
+        ggml_build_forward_expand(gf, g.h_out);
+
+        norms_with_their_weights(g.sched, gf);
+        if (!give_memory(g.sched, gf, "draft graph", n, keys, "GPUE_TEST_DRAFT_CELLS")) {
+            g.forget();
+            throw no_room("gpue: cannot allocate the draft graph");
+        }
+        g.n_tokens = n;
+        g.n_keys = keys;
+        g.last_only = last;
+        g.flash = fl;
+    }
+
+    // Positions n_past.. take `tokens` and the rows of h (n_act each): the logits of the last (last) or of all.
+    // where the time of the calls went: setting the inputs, and computing with fetching the logits; and the
+    // positions read
+    int64_t in_ns = 0, run_ns = 0, n_read = 0;
+    static int64_t clock_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    // h_out: also the block's own row of the last position (see build)
+    std::vector<float> decode(const std::vector<int32_t> & tokens, const std::vector<float> & h, int64_t n_past, bool last, bool fl,
+            std::vector<float> * h_out = nullptr) {
+        const hparams & hp = m.hp;
+        const int64_t n = (int64_t) tokens.size();
+        const int64_t used = n_past + n;
+        const int64_t cache_rows = k[(size_t) hp.n_layer]->ne[1];
+        const int64_t keys = std::max(used, std::min(cache_rows, pad_keys(used)));
+        graph & g = graph_for(n, keys, last, fl);
+        graph_inputs & in = g.in;
+        if (host_experts) {
+            // as for the model's own layers with experts in RAM (pipeline::decode): the experts of a few
+            // positions have threads of their own, or take the count set for generated tokens
+            const bool few = n <= SPLIT_TOKENS;
+            ggml_backend_cpu_set_n_threads(cpu, !few ? n_threads : split_on() ? 1 :
+                    gen_threads > 0 && gen_threads < n_threads ? gen_threads : n_threads);
+        }
+        const int64_t t0 = clock_ns();
+        ggml_backend_tensor_set(in.tokens, tokens.data(), 0, ggml_nbytes(in.tokens));
+        io.set(g.h_in, h.data());
+        if (in.qsa_blocks != nullptr) {
+            const qsa_host q = qsa_inputs(hp, n_past, n, keys);
+            if (in.qsa_blocks->buffer) ggml_backend_tensor_set(in.qsa_blocks, q.blocks.data(), 0, q.blocks.size() * sizeof(float));
+            if (in.qsa_tail->buffer)   ggml_backend_tensor_set(in.qsa_tail, q.tail.data(), 0, ggml_nbytes(in.qsa_tail));
+            if (in.qsa_pos->buffer)    ggml_backend_tensor_set(in.qsa_pos, q.pos.data(), 0, q.pos.size() * sizeof(int32_t));
+        }
+        const std::vector<int32_t> p = positions(hp, n_past, n);
+        std::vector<int64_t> r((size_t) n);
+        for (int64_t i = 0; i < n; i++) {
+            r[(size_t) i] = n_past + i;
+        }
+        ggml_backend_tensor_set(g.pos, p.data(), 0, ggml_nbytes(g.pos));
+        ggml_backend_tensor_set(g.rows, r.data(), 0, ggml_nbytes(g.rows));
+        if (g.mask != nullptr) {
+            upload_mask(g.mask, io, scratch, hp, n_past, false);
+        }
+        const int64_t t1 = clock_ns();
+        ggml_backend_sched_set_eval_callback(g.sched, eval_callback(), trace_on() ? (void *) &engine_trace() : nullptr);
+        if (ggml_backend_sched_graph_compute(g.sched, g.gf) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("gpue: the draft graph did not compute");
+        }
+        std::vector<float> out((size_t) ggml_nelements(g.result));
+        io.get(g.result, out.data(), out.size() * sizeof(float));
+        if (h_out != nullptr) {
+            h_out->resize((size_t) ggml_nelements(g.h_out));
+            ggml_backend_tensor_get(g.h_out, h_out->data(), 0, ggml_nbytes(g.h_out));
+        }
+        in_ns += t1 - t0;
+        run_ns += clock_ns() - t1;
+        n_read += n;
         return out;
     }
 };
@@ -1590,6 +2204,9 @@ session::session(const model & m, int n_ctx, int n_threads, const std::vector<gg
     v_.assign(hp.n_layer, nullptr);
     direct_.reset(new direct(m, n_threads, devices, op_offload, k_, v_));
     direct_->x = &x_;
+    draft_threads_ = n_threads;
+    draft_devices_ = devices;
+    draft_f16_     = kv_f16;
 
     // the keys and values of a layer go where the layer is
     for (size_t p = 0; p < direct_->places.size(); p++) {
@@ -1621,6 +2238,7 @@ session::session(const model & m, int n_ctx, int n_threads, const std::vector<gg
 }
 
 session::~session() {
+    drafter_.reset();
     states_.reset();
     direct_.reset();
     for (ggml_backend_buffer_t b : kv_buffers_) {
@@ -1644,6 +2262,54 @@ std::vector<float> session::decode(const std::vector<int32_t> & tokens, bool all
     std::vector<float> out = direct_->decode(tokens, n_past_, !all_logits, flash_, seen_);
     n_past_ += (int) tokens.size();
     return out;
+}
+
+void session::enable_draft() {
+    if (!m_.has_draft()) {
+        throw std::runtime_error("gpue: the model has no draft block");
+    }
+    if (!drafter_) {
+        drafter_.reset(new drafter(m_, n_ctx_, draft_threads_, draft_devices_, draft_f16_));
+        direct_->want_h = true;
+        direct_->forget();
+        const auto all = [this] {
+            direct_->forget();
+            drafter_->forget();
+        };
+        direct_->before_rebuild = all;
+        drafter_->before_rebuild = all;
+    }
+}
+
+const std::vector<float> & session::hidden() const {
+    return direct_->hidden;
+}
+
+std::vector<float> session::draft(const std::vector<int32_t> & tokens, const std::vector<float> & h, bool all_logits,
+        std::vector<float> * own) {
+    if (!drafter_) {
+        throw std::runtime_error("gpue: enable_draft was not called");
+    }
+    if (tokens.empty()) {
+        return {};
+    }
+    check_tokens(m_.hp, tokens);
+    if (h.size() != tokens.size() * (size_t) m_.hp.n_act()) {
+        throw std::runtime_error("gpue: the draft block needs one hidden row for each token");
+    }
+    if (n_draft_past_ + (int) tokens.size() > n_ctx_) {
+        throw std::runtime_error("gpue: the context is full");
+    }
+    std::vector<float> out = drafter_->decode(tokens, h, n_draft_past_, !all_logits, flash_, own);
+    n_draft_past_ += (int) tokens.size();
+    return out;
+}
+
+void session::draft_rewind(int n_past) {
+    if (n_past < 0 || n_past > n_draft_past_) {
+        throw std::runtime_error("gpue: the draft block cannot go to a position it has not read");
+    }
+    n_draft_past_ = n_past;
 }
 
 void session::rewind(int n_past) {
@@ -1828,6 +2494,11 @@ struct share {
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     continue;
                 }
+                static const bool through = getenv("GPUE_AWAKE_THROUGH") != nullptr;  // (as before, to compare)
+                if (!through && split_busy()) {
+                    std::this_thread::yield();  // the experts in RAM are being computed: not now
+                    continue;
+                }
                 if (own) {
                     ggml_backend_graph_compute(on, gf);
                     ggml_backend_synchronize(on);
@@ -1866,6 +2537,7 @@ struct share {
         const char * data;
         size_t       size;
         int          area;  // index into staging, -1: data is the model's own memory
+        const ggml_tensor * like;  // the model's tensor: its type is what the slot's tensor becomes
     };
     std::deque<staged_tensor>         staged;       // in the order of use
     std::set<int64_t>                 dead;         // failed jobs: what is staged for them is dropped
@@ -1896,7 +2568,7 @@ struct share {
                 // (a tensor the architecture does not have still takes its turn, with nothing to send:
                 // the loader counts the six)
                 const size_t size = src ? ggml_nbytes(src) : 0;
-                staged_tensor st = { job, il, i, src ? (const char *) src->data : nullptr, size, -1 };
+                staged_tensor st = { job, il, i, src ? (const char *) src->data : nullptr, size, -1, src };
                 times.bytes += (int64_t) size;
                 if (!staging.empty() && size > 0) {
                     {
@@ -1977,7 +2649,15 @@ struct share {
             }
             if (!skip) {
                 const auto t0 = clock::now();
-                if (st.size > 0) ggml_backend_tensor_set(slot->t[st.i], st.data, 0, st.size);
+                if (st.size > 0) {
+                    // The layers of a model need not keep their experts in one type (Qwen3.8-Flash-Next
+                    // IQ3_XXS mixes four, and its later layers are larger): the slot has room for the
+                    // largest, and its tensor takes the type of the layer it holds.
+                    ggml_tensor * to = slot->t[st.i];
+                    to->type = st.like->type;
+                    for (int d = 0; d < GGML_MAX_DIMS; d++) to->nb[d] = st.like->nb[d];
+                    ggml_backend_tensor_set(to, st.data, 0, st.size);
+                }
                 times.upload_ns += ns_between(t0, clock::now());
             }
             {
@@ -2091,8 +2771,15 @@ static std::vector<share *> shares_of(const stages_t & stages) {
 }
 
 pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<ggml_backend_t> & devices, bool op_offload,
-        int ring_slots, int min_batch, bool kv_f16)
+        int ring_slots, int min_batch, bool kv_f16, int state_back)
         : m_(m), n_ctx_(n_ctx), ring_slots_(ring_slots), min_batch_(min_batch), n_threads_(n_threads > 0 ? n_threads : 1) {
+    if (state_back < 1 || state_back > 2) {
+        throw std::runtime_error("gpue: the states are kept one or two tokens back");
+    }
+    state_back_ = state_back;
+    draft_f16_ = kv_f16;
+    devices_ = devices;
+    op_offload_ = op_offload;
     if (n_ctx <= 0) {
         throw std::runtime_error("gpue: the context size must be positive");
     }
@@ -2150,7 +2837,7 @@ pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<
                 layers.push_back(il);
             }
             if (!layers.empty()) {
-                s->kv_buf = alloc_kv(hp, n_ctx, layers, sh.device ? sh.device : sh.cpu, k_, v_, &s->kv_ctx, kv_f16, &x_);
+                s->kv_buf = alloc_kv(hp, n_ctx, layers, sh.device ? sh.device : sh.cpu, k_, v_, &s->kv_ctx, kv_f16, &x_, state_back_);
                 if (hp.recurrent()) {
                     if (!states_) states_.reset(new kept_states);
                     states_->add(hp, layers, sh.device ? sh.device : sh.cpu, k_, v_);
@@ -2159,7 +2846,7 @@ pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<
             // the expert ring: for layers of a device stage whose experts stayed in the file mapping
             if (ring_slots > 0 && s->device >= 0) {
                 for (int il : layers) {
-                    if (m.layers[il].ffn_up_exps->buffer == m.buffer) {
+                    if (m.in_file_buffer(m.layers[il].ffn_up_exps)) {
                         s->stream_layers.push_back(il);
                         sh.shape_layer = il;
                     }
@@ -2173,8 +2860,8 @@ pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<
             }
             layer shape = m.layers[sh.shape_layer];
             sh.slots.resize(ring_slots);
+            std::vector<int> streamed;
             {
-                std::vector<int> streamed;
                 for (auto & s : stages_) {
                     if (s->sh.get() == shp) {
                         streamed.insert(streamed.end(), s->stream_layers.begin(), s->stream_layers.end());
@@ -2188,7 +2875,17 @@ pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<
                 ggml_init_params ip = { ggml_tensor_overhead() * 6, nullptr, /*.no_alloc =*/ true };
                 slot.ctx = ggml_init(ip);
                 for (int i = 0; i < 6; i++) {
+                    // (room for the largest of the layers that stream here: their types can differ)
                     ggml_tensor * like = *expert_tensors(shape, i);
+                    for (int il : streamed) {
+                        layer other = m.layers[il];
+                        ggml_tensor * t = *expert_tensors(other, i);
+                        if (t == nullptr || like == nullptr) continue;
+                        for (int d = 0; d < GGML_MAX_DIMS; d++) {
+                            if (t->ne[d] != like->ne[d]) throw std::runtime_error("gpue: the experts of the layers differ in shape");
+                        }
+                        if (ggml_nbytes(t) > ggml_nbytes(like)) like = t;
+                    }
                     slot.t[i] = like ? ggml_dup_tensor(slot.ctx, like) : nullptr;
                 }
                 slot.buf = ggml_backend_alloc_ctx_tensors(slot.ctx, sh.device);
@@ -2261,6 +2958,7 @@ pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<
         for (share * sh : shares_of(stages_)) {
             if (sh->device != nullptr && (only < 0 || only == index)) {
                 sh->awake = std::thread([sh, sleep_ms, size, always, own] {
+                    split_keep_off();  // (it works without a pause: not on a processor that computes experts)
                     sh->keep_awake(std::max(0, sleep_ms), std::max(16, size), always != 0, own != 0);
                 });
             }
@@ -2270,6 +2968,7 @@ pipeline::pipeline(const model & m, int n_ctx, int n_threads, const std::vector<
 }
 
 void pipeline::release() {
+    small_more_.clear();
     small_.reset();
     gen_.reset();
     for (share * sh : shares_of(stages_)) {
@@ -2297,6 +2996,8 @@ void pipeline::release() {
 }
 
 pipeline::~pipeline() {
+    drafter_.reset();
+    backs_.reset();
     states_.reset();
     if (!stages_.empty()) {
         for (share * sh : shares_of(stages_)) {
@@ -2425,8 +3126,9 @@ void pipeline::work(size_t first) {
                 kv.n_past = j.n_past;
                 kv.flash = flash_;
                 kv.seen = &seen_;
+                kv.back = backs_ && j.tokens.size() >= 2 && j.tokens.size() <= 3;
                 for (int il = s.r.l0; il < s.r.l1; il++) {
-                    if (m_.hp.recr(il)) continue;  // (no keys to mask)
+                    if (m_.hp.recr(il) || m_.hp.qsa_ratio > 0) continue;  // (no keys to mask, or a mask of the layer's own making)
                     ggml_tensor *& kept = m_.hp.is_swa[il] ? kv.mask_swa : kv.mask_full;
                     if (kept == nullptr) {
                         kept = s.sh->mask(m_.hp, j.n_past, (int64_t) j.tokens.size(), keys_of(m_.hp, kv, (int64_t) j.tokens.size()),
@@ -2435,7 +3137,8 @@ void pipeline::work(size_t first) {
                 }
                 if (!streams(s, j)) {
                     computing_lock computing(*s.sh);
-                    j.act = run(m_, s.sh->sched, j.tokens, j.act, kv, j.last_only, s.r, nullptr, &s.sh->io, &j.act);
+                    j.act = run(m_, s.sh->sched, j.tokens, j.act, kv, j.last_only, s.r, nullptr, &s.sh->io, &j.act,
+                            drafter_ ? &j.hidden : nullptr);
                 } else {
                     // layer by layer, so each streamed layer can take its experts from the ring
                     for (int il = s.r.l0; il < s.r.l1; il++) {
@@ -2446,7 +3149,8 @@ void pipeline::work(size_t first) {
                         one.head = s.r.head && il == s.r.l1 - 1;
                         if (!s.streams(il)) {
                             computing_lock computing(*s.sh);
-                            j.act = run(m_, s.sh->sched, j.tokens, j.act, kv, j.last_only, one, nullptr, &s.sh->io, &j.act);
+                            j.act = run(m_, s.sh->sched, j.tokens, j.act, kv, j.last_only, one, nullptr, &s.sh->io, &j.act,
+                                    drafter_ ? &j.hidden : nullptr);
                             continue;
                         }
                         lap waiting;
@@ -2460,7 +3164,8 @@ void pipeline::work(size_t first) {
                             lap entering;
                             computing_lock computing(*s.sh);
                             entering.to(run_time_totals().device_ns);
-                            j.act = run(m_, s.sh->sched, j.tokens, j.act, kv, j.last_only, one, &l, &s.sh->io, &j.act);
+                            j.act = run(m_, s.sh->sched, j.tokens, j.act, kv, j.last_only, one, &l, &s.sh->io, &j.act,
+                                    drafter_ ? &j.hidden : nullptr);
                         } catch (...) {
                             s.sh->give_back(slot);
                             throw;
@@ -2501,6 +3206,9 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
     const bool few = chunk >= n && n < min_batch_ && getenv("GPUE_NO_INLINE") == nullptr;
     const int64_t token_before = last_token_ns_;  // when the generated token before this one was through (0: none)
     last_token_ns_ = 0;
+    // With the draft block, two or three tokens also leave the states before the last of them (step_back).
+    const bool back = backs_ && n >= 2 && n <= 3 && chunk >= n;
+    back_at_ = -1;
     if (few) {
         // (more than 64 tokens with all their logits asked for: those would not fit on a device)
         if (small_ && n <= small_max_ && (n <= 64 || !all_logits) && getenv("GPUE_SMALL_STAGED") == nullptr) {
@@ -2536,12 +3244,14 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
                 }
             }
             try {
+                // with the draft block a step reads two or three tokens: each count has a kept graph of its own
+                direct & sm = n >= 2 && n - 2 < (int) small_more_.size() ? *small_more_[(size_t) n - 2] : *small_;
                 if (split_on()) {
                     // the experts of a generated token have threads of their own then (split.h); ggml's would
                     // only wait beside them, on the same processors
-                    ggml_backend_cpu_set_n_threads(small_->cpu, n == 1 ? 1 : n_threads_);
+                    ggml_backend_cpu_set_n_threads(sm.cpu, n <= SPLIT_TOKENS ? 1 : n_threads_);
                 } else if (gen_threads_ > 0 && gen_threads_ < n_threads_) {
-                    ggml_backend_cpu_set_n_threads(small_->cpu, n == 1 ? gen_threads_ : n_threads_);
+                    ggml_backend_cpu_set_n_threads(sm.cpu, n <= SPLIT_TOKENS ? gen_threads_ : n_threads_);
                 }
                 const int64_t t_before = share::now_ns();
                 park();
@@ -2549,8 +3259,11 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
                     sync_kv(true);
                 }
                 const int64_t t_graph = share::now_ns(), experts_before = split_ns();
-                std::vector<float> out = small_->decode(tokens, n_past_, !all_logits, flash_, seen_);
-                if (n == 1) {
+                std::vector<float> out = sm.decode(tokens, n_past_, !all_logits, flash_, seen_);
+                if (drafter_) {
+                    hidden_add(n_past_, tokens, sm.hidden);
+                }
+                if (n <= SPLIT_TOKENS) {
                     token_times_.tokens++;
                     token_times_.before_ns += t_graph - t_before;
                     token_times_.graph_ns  += share::now_ns() - t_graph;
@@ -2562,6 +3275,10 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
                 }
                 if (n == 1) {
                     last_token_ns_ = share::now_ns();
+                }
+                if (back && sm.back) {
+                    back_at_ = n_past_ - 1;
+                    back_n_  = std::min(n - 1, state_back_);
                 }
                 return out;
             } catch (const std::exception & e) {
@@ -2579,13 +3296,15 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
         // server closes the connection ("graph with uid N not found"; three cards, a second long prompt
         // of another length, experiment 74). So the kept graph is built again for the next few tokens.
         small_->forget();
+        for (auto & more : small_more_) more->forget();
+        if (drafter_) drafter_->forget();
     }
     if (few && n <= 64) {
         // Stage by stage (GPUE_SMALL_STAGED=1 asks for this): the stages run one after the other.
         // Handing such a job from worker thread to worker thread cost more than computing it (36
         // stages: about 60 ms per token on the development PC).
         kv_home();
-        std::vector<float> act;
+        std::vector<float> act, hid;
         for (share * sh : shares_of(stages_)) {
             sh->awake_until = share::now_ns() + 500 * 1000000ll;
         }
@@ -2598,8 +3317,9 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
             kv.n_past = n_past_;
             kv.flash = flash_;
             kv.seen = &seen_;
+            kv.back = back;
             for (int il = s.r.l0; il < s.r.l1; il++) {
-                if (m_.hp.recr(il)) continue;
+                if (m_.hp.recr(il) || m_.hp.qsa_ratio > 0) continue;
                 ggml_tensor *& kept = m_.hp.is_swa[il] ? kv.mask_swa : kv.mask_full;
                 if (kept == nullptr) {
                     kept = s.sh->mask(m_.hp, n_past_, n, keys_of(m_.hp, kv, n), m_.hp.is_swa[il], flash_);
@@ -2607,20 +3327,28 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
             }
             computing_lock computing(*s.sh);
             lap whole;
-            act = run(m_, s.sh->sched, tokens, act, kv, !all_logits, s.r, nullptr, &s.sh->io, &act);
+            act = run(m_, s.sh->sched, tokens, act, kv, !all_logits, s.r, nullptr, &s.sh->io, &act, drafter_ ? &hid : nullptr);
             if (s.device >= 0 && s.device < 2) {
                 const int kind = 2 * s.device + (s.stream_layers.empty() ? 0 : 1);
                 whole.to(run_time_totals().small_ns[kind]);
                 run_time_totals().small_n[kind]++;
             }
         }
+        if (drafter_) {
+            hidden_add(n_past_, tokens, hid);
+        }
         n_past_ += n;
         if (gen_) {
             gen_->home_rows = n_past_;
         }
+        if (back) {
+            back_at_ = n_past_ - 1;
+            back_n_  = std::min(n - 1, state_back_);
+        }
         return act;
     }
     kv_home();
+    chunk = fitting_chunk(n, chunk, all_logits);
     // every chunk enters the first stage at once; each stage works through them in order, so a later
     // stage computes one chunk while the stages before it compute the next ones
     int n_chunks = 0;
@@ -2647,6 +3375,19 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
         if (!j.error.empty() && error.empty()) {
             error = j.error;
         }
+        if (drafter_ && error.empty()) {
+            // the draft block reads the chunk right away, so only one chunk's rows are held at a time
+            try {
+                const int end = (int) j.n_past + (int) j.tokens.size();
+                hidden_add((int) j.n_past, j.tokens, j.hidden);
+                draft_read(std::vector<int32_t>(seen_.begin(), seen_.begin() + end), end);
+                // (the stages free memory on their devices as the next chunks pass: as for the kept graph
+                // of a few tokens, a llama.cpp rpc-server then no longer has the block's graph)
+                drafter_->forget();
+            } catch (const std::exception & e) {
+                error = e.what();
+            }
+        }
         if (all_logits) {
             out.insert(out.end(), j.act.begin(), j.act.end());
         } else if (c == n_chunks - 1) {
@@ -2660,7 +3401,80 @@ std::vector<float> pipeline::decode(const std::vector<int32_t> & tokens, int chu
     if (gen_) {
         gen_->home_rows = n_past_;
     }
+    if (back) {
+        back_at_ = n_past_ - 1;
+        back_n_  = std::min(n - 1, state_back_);
+    }
     return out;
+}
+
+// Whether the graphs of a chunk of `count` tokens at position `at` get their memory on every device.
+// Nothing is computed, and the memory stays with each device's scheduler.
+bool pipeline::fits(int count, int64_t at, bool last_only) {
+    job j;
+    j.tokens.assign((size_t) count, 0);
+    j.n_past = at;
+    std::vector<float> none, hid;
+    for (auto & stage_ptr : stages_) {
+        stage & s = *stage_ptr;
+        if (streams(s, j)) {
+            continue;  // (layer by layer with the experts from the ring's slots: sized when the ring was made)
+        }
+        kv_view kv;
+        kv.k = &k_;
+        kv.v = &v_;
+        kv.x = &x_;
+        kv.n_past = at;
+        kv.flash = flash_;
+        kv.seen = &seen_;
+        kv.back = backs_ && count >= 2 && count <= 3;
+        for (int il = s.r.l0; il < s.r.l1; il++) {
+            if (m_.hp.recr(il) || m_.hp.qsa_ratio > 0) continue;
+            ggml_tensor *& kept = m_.hp.is_swa[il] ? kv.mask_swa : kv.mask_full;
+            if (kept == nullptr) {
+                kept = s.sh->mask(m_.hp, at, count, keys_of(m_.hp, kv, count), m_.hp.is_swa[il], flash_);
+            }
+        }
+        try {
+            computing_lock computing(*s.sh);
+            run(m_, s.sh->sched, j.tokens, none, kv, last_only, s.r, nullptr, &s.sh->io, nullptr, drafter_ ? &hid : nullptr, count);
+        } catch (const no_room &) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The chunk to read n tokens in from here: `chunk`, or the largest half, quarter, ... of it whose graphs
+// get their memory on every device.
+//
+// A chunk's graph takes memory on its device with the chunk's size and with the keys it attends over,
+// so the last chunk of a long prompt takes the most, and a device that had room for the first chunks may
+// have none for it. Found out in the middle of the prompt, that ended the request: the layers before
+// had moved their states on by then (two 8 GB cards, a 12000-token prompt in chunks of 1024 at context
+// 16384, experiment 114; llama.cpp read it). So the last chunk's graphs are given their memory first, on
+// every device, before anything is computed; the chunks before it need no more and find it there. When a
+// device has no room, the prompt is read in smaller chunks: slower (under --min-batch the experts in RAM
+// are computed by the CPU), but read. GPUE_NO_CHUNK_FIT=1 turns this off.
+int pipeline::fitting_chunk(int n, int chunk, bool all_logits) {
+    if (getenv("GPUE_NO_CHUNK_FIT") != nullptr) {
+        return chunk;
+    }
+    static const int least = 32;
+    for (int c = std::min(chunk, n);; c /= 2) {
+        // as many tokens as a whole chunk, ending where the prompt ends: no chunk has more tokens or more keys
+        if (fits(c, (int64_t) n_past_ + n - c, !all_logits)) {
+            if (c < std::min(chunk, n)) {
+                fprintf(stderr, "gpue: a chunk of %d tokens at position %d does not fit on a device; reading %d at a time\n",
+                        std::min(chunk, n), n_past_ + n - std::min(chunk, n), c);
+                return c;
+            }
+            return chunk;
+        }
+        if (c / 2 < least) {
+            throw no_room("gpue: cannot allocate the graph");
+        }
+    }
 }
 
 int pipeline::can_rewind(int n_past) const {
@@ -2679,13 +3493,498 @@ void pipeline::remember() {
         states_->run(true);
         kept_at_ = n_past_;
     }
+    if (drafter_ && m_.hp.recurrent() && n_past_ > 0) {
+        // The block reads up to here now, so that its cache holds this position too. It otherwise reads a
+        // prompt of a few tokens only when the first guess is asked for, and a request that asks for no
+        // guess (one token: a warm-up) left it behind: every later answer that went on from this position
+        // was then made without guesses, since the rows the block had not read were gone (seen through
+        // `up`, whose warm-up reads the start of the chat template; experiment 110).
+        draft_read(std::vector<int32_t>(seen_.begin(), seen_.begin() + n_past_), n_past_);
+        kept_h_ = hidden_row(n_past_ - 1);
+    }
+}
+
+// ---- the draft block in the pipeline ----
+//
+// The pipeline keeps the rows the block has yet to read (h_rows_: the hidden rows of positions h_base_ on,
+// each with the token of its position; position -1 is a row of zeros) and the tokens of the positions the
+// block's cache holds (draft_seen_). A position of the cache is good for a sequence of tokens when the
+// tokens up to it are the same, so going back needs no bookkeeping: draft_read writes the positions from
+// the first that differs.
+
+void pipeline::enable_draft() {
+    if (!m_.has_draft()) {
+        throw std::runtime_error("gpue: the model has no draft block");
+    }
+    if (gen_) {
+        throw std::runtime_error("gpue: the draft block is not used together with generation on one device");
+    }
+    if (drafter_) {
+        return;
+    }
+    if (n_past_ != 0) {
+        throw std::runtime_error("gpue: enable the draft block before the first token is read");
+    }
+    if (backs_) {
+        throw std::runtime_error("gpue: enable the draft block before the steps alone");
+    }
+    drafter_.reset(new drafter(m_, n_ctx_, n_threads_, devices_, draft_f16_));
+    if (getenv("GPUE_DRAFT_STEP") != nullptr) {
+        draft_step_ = std::max(4, atoi(getenv("GPUE_DRAFT_STEP")));
+    }
+    enable_steps();
+    hidden_zero();
+}
+
+void pipeline::enable_steps() {
+    if (backs_) {
+        return;
+    }
+    if (gen_) {
+        throw std::runtime_error("gpue: steps of several tokens are not used together with generation on one device");
+    }
+    if (n_past_ != 0) {
+        throw std::runtime_error("gpue: enable the steps before the first token is read");
+    }
+    // for step_back: the recurrent states' second rows become the states
+    backs_.reset(new state_backs);
+    for (auto & s : stages_) {
+        std::vector<int> layers;
+        for (int il = s->r.l0; il < s->r.l1; il++) {
+            layers.push_back(il);
+        }
+        if (!layers.empty()) {
+            backs_->add(m_.hp, layers, s->sh->device ? s->sh->device : s->sh->cpu, k_, v_);
+        }
+    }
+    const bool rows = drafter_ != nullptr;  // (the rows the block reads: only with it)
+    small_->want_h = rows;
+    small_->forget();
+    const auto all = [this] {
+        small_->forget();
+        for (auto & more : small_more_) more->forget();
+        if (drafter_) drafter_->forget();
+    };
+    small_->before_rebuild = all;
+    if (drafter_) drafter_->before_rebuild = all;
+    for (int i = 0; i < 2; i++) {
+        small_more_.emplace_back(new direct(m_, n_threads_, devices_, op_offload_, k_, v_));
+        direct & d = *small_more_.back();
+        d.before_rebuild = all;
+        d.x = &x_;
+        d.want_h = rows;
+        d.back = true;
+        for (auto & s : stages_) {
+            if (s->device >= 0) {
+                d.places.at((size_t) s->device).io = &s->sh->io;
+            }
+        }
+    }
+}
+
+void pipeline::hidden_zero() {
+    h_base_ = -1;
+    h_tok_.assign(1, 0);
+    h_rows_.assign((size_t) m_.hp.n_act(), 0.0f);
+    h_lost_ = false;
+}
+
+// the rows of `tokens` read at position `at`: whatever the window held from there on is replaced
+void pipeline::hidden_add(int at, const std::vector<int32_t> & tokens, const std::vector<float> & rows) {
+    const size_t n_act = (size_t) m_.hp.n_act();
+    const int keep = at - h_base_;
+    if (h_lost_ || keep < 1 || keep > (int) h_tok_.size() || rows.size() != tokens.size() * n_act) {
+        h_lost_ = true;  // (the row before `at` is not there: the block cannot go on from here)
+        return;
+    }
+    h_tok_.resize((size_t) keep);
+    h_rows_.resize((size_t) keep * n_act);
+    h_tok_.insert(h_tok_.end(), tokens.begin(), tokens.end());
+    h_rows_.insert(h_rows_.end(), rows.begin(), rows.end());
+    if (h_tok_.size() > 8192 + tokens.size()) {
+        // (nobody asks the block: the rows are not kept for ever)
+        h_lost_ = true;
+        h_tok_.clear();
+        h_rows_.clear();
+        h_rows_.shrink_to_fit();
+    }
+}
+
+std::vector<float> pipeline::hidden_row(int at) const {
+    const size_t n_act = (size_t) m_.hp.n_act();
+    const int i = at - h_base_;
+    if (h_lost_ || i < 0 || i >= (int) h_tok_.size()) {
+        return {};
+    }
+    return std::vector<float>(h_rows_.begin() + (ptrdiff_t) ((size_t) i * n_act), h_rows_.begin() + (ptrdiff_t) ((size_t) (i + 1) * n_act));
+}
+
+// Makes the block's cache hold the positions of `all` (every token from position 0) and returns the logits
+// of its last position: of the token after the one that follows `all`. Empty when a row it needs is not
+// there. `read`: how many of the tokens the model itself is sure to keep (rows before them are let go).
+std::vector<float> pipeline::draft_read(const std::vector<int32_t> & all, int read, bool more) {
+    const size_t n_act = (size_t) m_.hp.n_act();
+    const int n = (int) all.size();
+    chain_at_ = -1;
+    if (h_lost_ || n == 0) {
+        return {};
+    }
+    int from = 0;
+    while (from < n - 1 && from < (int) draft_seen_.size() && draft_seen_[(size_t) from] == all[(size_t) from]) {
+        from++;
+    }
+    // position p reads the row of position p - 1: rows from - 1 .. n - 2, each made from these very tokens
+    if (from - 1 < h_base_ || n - 2 - h_base_ >= (int) h_tok_.size()) {
+        return {};
+    }
+    for (int p = std::max(h_base_, 0); p <= n - 2; p++) {
+        if (h_tok_[(size_t) (p - h_base_)] != all[(size_t) p]) {
+            return {};
+        }
+    }
+    std::vector<float> out;
+    {
+        std::vector<std::unique_ptr<computing_lock>> held;
+        for (share * sh : shares_of(stages_)) {
+            held.emplace_back(new computing_lock(*sh));
+        }
+        drafter_->gen_threads = gen_threads_;
+        for (int at = from; at < n;) {
+            const int count = std::min(draft_step_, n - at);
+            const std::vector<int32_t> part(all.begin() + at, all.begin() + at + count);
+            const float * first = h_rows_.data() + (size_t) (at - 1 - h_base_) * n_act;
+            try {
+                out = drafter_->decode(part, std::vector<float>(first, first + (size_t) count * n_act), at, true, flash_,
+                        more && at + count == n ? &chain_h_ : nullptr);
+                at += count;
+            } catch (const no_room &) {
+                // The block's device has no room for the graph of that many positions (the block keeps no
+                // state but its keys and values, and nothing was computed): fewer at a time from now on.
+                // With no room for a few positions either, the model goes on without guesses.
+                if (count <= 4) {
+                    fprintf(stderr, "gpue: the draft block's graph does not fit on its device; going on without guesses\n");
+                    h_lost_ = true;
+                    return {};
+                }
+                draft_step_ = std::max(4, count / 2);
+                fprintf(stderr, "gpue: the draft block's graph for %d positions does not fit on its device; reading %d at a time\n",
+                        count, draft_step_);
+            }
+        }
+    }
+    draft_seen_.resize((size_t) from);
+    draft_seen_.insert(draft_seen_.end(), all.begin() + from, all.end());
+    // rows no one reads again: before the last one the block and the model are both past
+    const int need = std::min(read, n) - 1;
+    const int drop = need - h_base_;
+    if (drop > 0 && drop < (int) h_tok_.size()) {
+        h_tok_.erase(h_tok_.begin(), h_tok_.begin() + drop);
+        h_rows_.erase(h_rows_.begin(), h_rows_.begin() + (ptrdiff_t) ((size_t) drop * n_act));
+        h_base_ += drop;
+    }
+    if (more && !out.empty()) {
+        chain_at_ = n;
+    }
+    return out;
+}
+
+std::vector<float> pipeline::draft_more(int32_t guess) {
+    if (!drafter_ || chain_at_ < 0 || chain_at_ >= n_ctx_ || chain_h_.size() != (size_t) m_.hp.n_act()) {
+        return {};
+    }
+    check_tokens(m_.hp, { guess });
+    std::vector<std::unique_ptr<computing_lock>> held;
+    for (share * sh : shares_of(stages_)) {
+        held.emplace_back(new computing_lock(*sh));
+    }
+    drafter_->gen_threads = gen_threads_;
+    // (the position is not added to draft_seen_: the row the block read there is its own, not the model's,
+    // so draft_read writes the position again)
+    try {
+        std::vector<float> h;
+        std::vector<float> out = drafter_->decode({ guess }, chain_h_, chain_at_, true, flash_, &h);
+        chain_h_ = std::move(h);
+        chain_at_++;
+        return out;
+    } catch (const no_room &) {
+        chain_at_ = -1;
+        return {};
+    }
+}
+
+std::vector<float> pipeline::draft(const std::vector<int32_t> & pending, bool more) {
+    if (!drafter_) {
+        throw std::runtime_error("gpue: enable_draft was not called");
+    }
+    if (pending.empty() || n_past_ + (int) pending.size() > n_ctx_) {
+        return {};
+    }
+    check_tokens(m_.hp, pending);
+    std::vector<int32_t> all(seen_.begin(), seen_.begin() + n_past_);
+    all.insert(all.end(), pending.begin(), pending.end());
+    return draft_read(all, n_past_, more);
+}
+
+void pipeline::draft_times(int64_t & in_ns, int64_t & run_ns, int64_t & n_read) const {
+    in_ns  = drafter_ ? drafter_->in_ns : 0;
+    run_ns = drafter_ ? drafter_->run_ns : 0;
+    n_read = drafter_ ? drafter_->n_read : 0;
+}
+
+// ---- the state of a conversation as a file ----
+//
+// What a later request needs to go on from a position without reading the tokens before it again: the
+// tokens, the keys and values of their positions, the recurrent layers' states, and with the draft block
+// its cache and the row it reads next. The position is the remembered one for a model with recurrent
+// layers (the only one it can go back to) and the current one otherwise.
+
+namespace {
+
+struct state_head {
+    char     magic[8];
+    uint64_t tag;
+    int32_t  n_layer, n_act, kv_type, kv_dim, n_tokens, has_draft;
+};
+const char STATE_MAGIC[8] = { 'G', 'P', 'U', 'E', 'K', 'V', '0', '1' };
+
+bool put_bytes(FILE * f, const void * p, size_t n) { return n == 0 || fwrite(p, 1, n, f) == n; }
+bool get_bytes(FILE * f, void * p, size_t n) { return n == 0 || fread(p, 1, n, f) == n; }
+
+// the first n rows of a tensor, as they are on its device
+bool put_rows(FILE * f, ggml_tensor * t, int64_t n, std::vector<char> & buf) {
+    const uint64_t size = t == nullptr ? 0 : (uint64_t) n * ggml_row_size(t->type, t->ne[0]);
+    buf.resize((size_t) size);
+    if (size > 0) ggml_backend_tensor_get(t, buf.data(), 0, (size_t) size);
+    return put_bytes(f, &size, sizeof(size)) && put_bytes(f, buf.data(), (size_t) size);
+}
+
+// reads what put_rows wrote; into the tensor when `to` is set (the sizes must agree)
+bool get_rows(FILE * f, ggml_tensor * t, int64_t n, std::vector<char> & buf, bool to) {
+    uint64_t size = 0;
+    if (!get_bytes(f, &size, sizeof(size))) return false;
+    const uint64_t want = t == nullptr ? 0 : (uint64_t) n * ggml_row_size(t->type, t->ne[0]);
+    if (size > ((uint64_t) 1 << 40) || (to && size != want)) return false;
+    buf.resize((size_t) size);
+    if (!get_bytes(f, buf.data(), (size_t) size)) return false;
+    if (to && size > 0) ggml_backend_tensor_set(t, buf.data(), 0, (size_t) size);
+    return true;
+}
+
+ggml_tensor * first_kv(const hparams & hp, const std::vector<ggml_tensor *> & k) {
+    for (int il = 0; il < hp.n_layer; il++) {
+        if (!hp.recr(il) && k[(size_t) il] != nullptr) return k[(size_t) il];
+    }
+    return nullptr;
+}
+
+} // namespace
+
+int pipeline::state_position() const {
+    return m_.hp.recurrent() ? kept_at_ : n_past_;
+}
+
+bool pipeline::save_state(const std::string & path, uint64_t tag, int at) {
+    const hparams & hp = m_.hp;
+    if (at < 0) {
+        at = state_position();
+    }
+    if (at <= 0 || at > n_past_ || (int) seen_.size() < at || (hp.recurrent() && at != kept_at_)) {
+        return false;
+    }
+    kv_home();  // (rows written on the generation device go where the layers are first)
+    std::vector<std::unique_ptr<computing_lock>> held;
+    for (share * sh : shares_of(stages_)) {
+        held.emplace_back(new computing_lock(*sh));
+    }
+    // the block's part: its cache up to the position and the row it reads there
+    const std::vector<float> h = !drafter_ ? std::vector<float>() : hp.recurrent() ? kept_h_ : hidden_row(at - 1);
+    const bool with_draft = drafter_ && h.size() == (size_t) hp.n_act() && (int) draft_seen_.size() >= at &&
+                            std::equal(seen_.begin(), seen_.begin() + at, draft_seen_.begin());
+    const std::string part = path + ".part";
+    FILE * f = fopen(part.c_str(), "wb");
+    if (f == nullptr) {
+        return false;
+    }
+    const ggml_tensor * kv = first_kv(hp, k_);
+    state_head head = {};
+    memcpy(head.magic, STATE_MAGIC, sizeof(head.magic));
+    head.tag = tag;
+    head.n_layer = hp.n_layer;
+    head.n_act = (int32_t) hp.n_act();
+    head.kv_type = kv ? (int32_t) kv->type : -1;
+    head.kv_dim = kv ? (int32_t) kv->ne[0] : 0;
+    head.n_tokens = at;
+    head.has_draft = with_draft ? 1 : 0;
+    std::vector<char> buf;
+    bool ok = put_bytes(f, &head, sizeof(head)) && put_bytes(f, seen_.data(), (size_t) at * sizeof(int32_t));
+    for (int il = 0; ok && il < hp.n_layer; il++) {
+        if (hp.recr(il)) {
+            for (ggml_tensor * t : { k_[(size_t) il], v_[(size_t) il] }) {
+                const uint64_t size = ggml_row_size(t->type, t->ne[0]);
+                ok = ok && states_ && states_->read_copy(t, buf) && buf.size() == size && put_bytes(f, &size, sizeof(size)) &&
+                     put_bytes(f, buf.data(), buf.size());
+            }
+            continue;
+        }
+        ok = put_rows(f, k_[(size_t) il], at, buf) && put_rows(f, v_[(size_t) il], at, buf) && put_rows(f, x_[(size_t) il], at, buf);
+    }
+    if (ok && with_draft) {
+        const size_t il = (size_t) hp.n_layer;
+        ok = put_rows(f, drafter_->k[il], at, buf) && put_rows(f, drafter_->v[il], at, buf) && put_rows(f, drafter_->x[il], at, buf) &&
+             put_bytes(f, h.data(), h.size() * sizeof(float));
+    }
+    ok = (fclose(f) == 0) && ok;
+    if (ok) {
+        remove(path.c_str());
+        ok = rename(part.c_str(), path.c_str()) == 0;
+    }
+    if (!ok) {
+        remove(part.c_str());
+    }
+    return ok;
+}
+
+std::vector<int32_t> state_file_tokens(const std::string & path, uint64_t tag) {
+    std::vector<int32_t> tokens;
+    FILE * f = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return tokens;
+    }
+    state_head head = {};
+    if (get_bytes(f, &head, sizeof(head)) && memcmp(head.magic, STATE_MAGIC, sizeof(head.magic)) == 0 && head.tag == tag &&
+        head.n_tokens > 0 && head.n_tokens < (1 << 24)) {
+        tokens.resize((size_t) head.n_tokens);
+        if (!get_bytes(f, tokens.data(), tokens.size() * sizeof(int32_t))) {
+            tokens.clear();
+        }
+    }
+    fclose(f);
+    return tokens;
+}
+
+int pipeline::load_state(const std::string & path, uint64_t tag, const std::vector<int32_t> & prompt) {
+    const hparams & hp = m_.hp;
+    FILE * f = fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return -1;
+    }
+    state_head head = {};
+    const ggml_tensor * kv = first_kv(hp, k_);
+    std::vector<int32_t> tokens;
+    bool fits = get_bytes(f, &head, sizeof(head)) && memcmp(head.magic, STATE_MAGIC, sizeof(head.magic)) == 0 && head.tag == tag &&
+                head.n_layer == hp.n_layer && head.n_act == (int32_t) hp.n_act() && head.kv_type == (kv ? (int32_t) kv->type : -1) &&
+                head.kv_dim == (kv ? (int32_t) kv->ne[0] : 0) && head.n_tokens > 0 && head.n_tokens <= n_ctx_ &&
+                head.n_tokens < (int) prompt.size();
+    if (fits) {
+        tokens.resize((size_t) head.n_tokens);
+        fits = get_bytes(f, tokens.data(), tokens.size() * sizeof(int32_t)) && std::equal(tokens.begin(), tokens.end(), prompt.begin());
+    }
+    // (saved without the block's part: the block could not go on from there and the answers after it would be
+    // made without guesses, so the tokens are read again instead)
+    fits = fits && !(drafter_ && !head.has_draft);
+    if (!fits) {
+        fclose(f);
+        return -1;  // (another model or another text: nothing was touched)
+    }
+    const int at = head.n_tokens;
+    std::vector<std::unique_ptr<computing_lock>> held;
+    for (share * sh : shares_of(stages_)) {
+        held.emplace_back(new computing_lock(*sh));
+    }
+    std::vector<char> buf;
+    bool ok = true;
+    for (int il = 0; ok && il < hp.n_layer; il++) {
+        if (hp.recr(il)) {
+            ok = get_rows(f, k_[(size_t) il], 1, buf, true) && get_rows(f, v_[(size_t) il], 1, buf, true);
+            continue;
+        }
+        ok = get_rows(f, k_[(size_t) il], at, buf, true) && get_rows(f, v_[(size_t) il], at, buf, true) &&
+             get_rows(f, x_[(size_t) il], at, buf, true);
+    }
+    std::vector<float> h;
+    if (ok && head.has_draft) {
+        const size_t il = (size_t) hp.n_layer;
+        const bool to = drafter_ != nullptr;
+        ok = get_rows(f, to ? drafter_->k[il] : nullptr, at, buf, to) && get_rows(f, to ? drafter_->v[il] : nullptr, at, buf, to) &&
+             get_rows(f, to ? drafter_->x[il] : nullptr, at, buf, to);
+        h.resize((size_t) hp.n_act());
+        ok = ok && get_bytes(f, h.data(), h.size() * sizeof(float));
+    }
+    fclose(f);
+    n_past_ = at;
+    seen_ = tokens;
+    back_at_ = -1;
+    last_token_ns_ = 0;
+    kept_at_ = -1;
+    kept_h_.clear();
+    if (gen_) {
+        gen_->twin_rows = 0;  // (all of it is where the layers are; the generation device takes its copy when used next)
+        gen_->home_rows = at;
+    }
+    if (!ok) {
+        // a file cut short: some rows and states are from it and some are not, so nothing counts as read
+        held.clear();
+        rewind(0);
+        return 0;
+    }
+    if (hp.recurrent()) {
+        states_->run(true);
+        kept_at_ = at;
+    }
+    if (drafter_) {
+        draft_seen_ = tokens;
+        h_base_ = at - 1;
+        h_tok_.assign(1, tokens[(size_t) at - 1]);
+        h_rows_ = h;
+        kept_h_ = h;
+        h_lost_ = false;
+    }
+    return at;
+}
+
+std::vector<float> pipeline::state_now(int il) {
+    if (il < 0 || il >= m_.hp.n_layer || !m_.hp.recr(il) || k_[(size_t) il] == nullptr) {
+        return {};
+    }
+    std::vector<std::unique_ptr<computing_lock>> held;
+    for (share * sh : shares_of(stages_)) {
+        held.emplace_back(new computing_lock(*sh));
+    }
+    const size_t conv = (size_t) m_.hp.conv_state_size(il), net = (size_t) m_.hp.net_state_size();
+    std::vector<float> out(conv + net);
+    ggml_backend_tensor_get(k_[(size_t) il], out.data(), 0, conv * sizeof(float));
+    ggml_backend_tensor_get(v_[(size_t) il], out.data() + conv, 0, net * sizeof(float));
+    return out;
+}
+
+bool pipeline::can_step_back(int n) const {
+    return backs_ && back_at_ >= 0 && back_at_ == n_past_ - 1 && n >= 1 && n <= back_n_;
+}
+
+void pipeline::step_back(int n) {
+    if (!can_step_back(n)) {
+        throw std::runtime_error("gpue: the state that many tokens back was not kept");
+    }
+    if (m_.hp.recurrent()) {
+        std::vector<std::unique_ptr<computing_lock>> held;  // (as in remember)
+        for (share * sh : shares_of(stages_)) {
+            held.emplace_back(new computing_lock(*sh));
+        }
+        backs_->run(n);
+    }
+    n_past_ -= n;
+    back_at_ = -1;
+    last_token_ns_ = 0;
 }
 
 void pipeline::rewind(int n_past) {
     if (n_past < 0 || n_past > n_past_ || can_rewind(n_past) != n_past) {
         throw std::runtime_error("gpue: cannot rewind to a position that was not read (or, with recurrent layers, not remembered)");
     }
-    if (m_.hp.recurrent() && n_past < n_past_) {
+    // (back to the start also when nothing counts as read: a chunk that failed part way, one device without
+    // the memory for its graph, has moved the states of the layers before it, and what is read next would
+    // start from them. Seen as another answer to the same question after a long prompt was refused.)
+    if (m_.hp.recurrent() && (n_past < n_past_ || n_past == 0)) {
         std::vector<std::unique_ptr<computing_lock>> held;  // (as in remember)
         for (share * sh : shares_of(stages_)) {
             held.emplace_back(new computing_lock(*sh));
@@ -2696,8 +3995,23 @@ void pipeline::rewind(int n_past) {
             states_->run(false);
         }
     }
+    if (drafter_ && (n_past < n_past_ || n_past == 0)) {
+        // the row before the position gone back to: zeros at the start, the one remember() kept, or one the window still has
+        if (n_past == 0) {
+            hidden_zero();
+        } else if (n_past == kept_at_ && !kept_h_.empty()) {
+            h_base_ = n_past - 1;
+            h_tok_.assign(1, seen_[(size_t) n_past - 1]);
+            h_rows_ = kept_h_;
+            h_lost_ = false;
+        } else if (hidden_row(n_past - 1).empty()) {
+            h_lost_ = true;
+        }
+    }
+    back_at_ = -1;
     if (kept_at_ > n_past) {
         kept_at_ = -1;
+        kept_h_.clear();
     }
     n_past_ = n_past;
     last_token_ns_ = 0;  // what comes next is a new run
@@ -2735,6 +4049,7 @@ bool pipeline::generate_on(int device) {
     }
     parked_.clear();
     small_->park(nullptr);
+    for (auto & more : small_more_) more->park(nullptr);
     if (device < 0) {
         return true;
     }
@@ -2875,6 +4190,7 @@ void pipeline::park() {
                 which.empty() ? "-" : which.c_str(), loaded);
         parked_ = std::move(now);
         small_->park(parked_.empty() ? nullptr : &parked_);
+        for (auto & more : small_more_) more->park(parked_.empty() ? nullptr : &parked_);
     }
 }
 
@@ -2950,6 +4266,272 @@ void pipeline::kv_home() {
         held.emplace_back(new computing_lock(*sh));
     }
     sync_kv(false);
+}
+
+static int64_t spec_now() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// a run of this many tokens is looked up by its hash; copy_min below it counts as this
+static const int COPY_KEY = 3;
+
+static uint64_t run_hash(const int32_t * last) {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    for (int i = 1 - COPY_KEY; i <= 0; i++) {
+        h = (h ^ (uint64_t) (uint32_t) last[i]) * 0x100000001B3ull;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+void speculation::text_add(int32_t token) {
+    // (the run that ends before this token gets its place first: a run is only ever found at an earlier place)
+    const int n = (int) text_.size();
+    if (n >= COPY_KEY) {
+        ends_[run_hash(text_.data() + n - 1)] = n - 1;
+    }
+    text_.push_back(token);
+}
+
+// the token that followed the latest earlier place of the text's last tokens, or -1; copy_guess2_ takes the
+// one after it (were the first the next token: a run that reaches the end of the text goes on with it)
+int32_t speculation::copy_find() {
+    const int n = (int) text_.size(), need = std::max(copy_min, COPY_KEY);
+    copy_guess2_ = -1;
+    if (copy_min <= 0 || n < need + 1) {
+        return -1;
+    }
+    const auto found = ends_.find(run_hash(text_.data() + n - 1));
+    if (found == ends_.end()) {
+        return -1;
+    }
+    const int at = found->second;  // the earlier run ends here; the guess is the token after it
+    int same = 0;
+    while (same < need && at - same >= 0 && text_[(size_t) (at - same)] == text_[(size_t) (n - 1 - same)]) {
+        same++;
+    }
+    if (same < need) {
+        return -1;
+    }
+    copy_guess2_ = at + 2 < n ? text_[(size_t) at + 2] : text_[(size_t) at + 1];
+    return text_[(size_t) at + 1];
+}
+
+void speculation::start(std::vector<float> logits) {
+    cur_ = std::move(logits);
+    pending_.clear();
+    state_ = HAVE;
+    guess_ = -1;
+    guess2_ = -1;
+    second_ = false;
+    copy_two_ = false;
+    copy_guess_ = -1;
+    copy_guess2_ = -1;
+    copy_read_ = false;
+    text_.clear();
+    ends_.clear();
+    if (copy_min > 0) {
+        const std::vector<int32_t> & read = p_.tokens();
+        const int n = std::min((int) read.size(), p_.n_past());
+        text_.reserve((size_t) n + 1024);
+        for (int i = 0; i < n; i++) {
+            text_add(read[(size_t) i]);
+        }
+        copy_guess_ = copy_find();
+    }
+}
+
+// the share of the most likely token (at `top`) among n logits
+static float top_share(const float * l, int n, int top) {
+    const float most = l[top];
+    double sum = 0;
+    for (int i = 0; i < n; i++) {
+        if (l[i] > most - 20.0f) {
+            sum += exp((double) (l[i] - most));
+        }
+    }
+    return (float) (1.0 / sum);
+}
+
+void speculation::accept(int32_t token) {
+    const int32_t guessed = guess_;
+    guess_ = -1;
+    if (guessed >= 0 && seen) {
+        seen(guess_p_, token == guessed, state_ == WAIT);
+    }
+    if (copy_min > 0) {
+        if (copy_guess_ >= 0) {
+            // every copied guess is scored, read or not: whether to read the next ones follows from it
+            const bool right = token == copy_guess_;
+            copy_found++;
+            copy_found_right += right ? 1 : 0;
+            copy_share += ((right ? 1.0f : 0.0f) - copy_share) / 8.0f;
+        }
+        if (copy_read_ && state_ == WAIT) {
+            copied_right += token == guessed ? 1 : 0;
+        }
+        text_add(token);
+        copy_guess_ = copy_find();
+        copy_read_ = false;
+    }
+    if (state_ == WAIT) {
+        pending_.clear();  // (the model has read them)
+        if (token == guessed) {
+            // and the guess with them
+            accepted++;
+            two_right += second_ ? 1 : 0;
+            second_ = false;
+            cur_ = std::move(next_);
+            if (guess2_ >= 0) {
+                // the model has read a second guess behind it: that one stands for the next token now
+                guess_ = guess2_;
+                guess_p_ = guess2_p_;
+                guess2_ = -1;
+                next_ = std::move(next2_);
+                second_ = true;
+                copy_read_ = copy_two_;
+                return;
+            }
+            state_ = HAVE;
+            return;
+        }
+        // the guess was read for nothing (and a second one behind it): the model goes back to before it
+        const int back = guess2_ >= 0 ? 2 : 1;
+        guess2_ = -1;
+        second_ = false;
+        const int64_t t0 = spec_now();
+        p_.step_back(back);
+        back_ns += spec_now() - t0;
+    }
+    pending_.push_back(token);
+    state_ = NEED;
+}
+
+const std::vector<float> & speculation::logits() {
+    if (state_ != NEED) {
+        return cur_;
+    }
+    // (two tokens and the guess are the most a step reads: pipeline::step_back)
+    const bool room = p_.has_steps() && pending_.size() <= 2 && p_.n_past() + (int) pending_.size() + 1 <= p_.n_ctx();
+    // a second guess behind the first: one pending token, so that the step reads three, and a pipeline
+    // that keeps its states two tokens back
+    const bool room2 = room && two_min > 0 && pending_.size() == 1 && p_.state_back() >= 2 &&
+                       p_.n_past() + 3 <= p_.n_ctx();
+    std::vector<int32_t> read = pending_;
+    guess_ = -1;
+    guess2_ = -1;
+    second_ = false;
+    copy_two_ = false;
+    asked = 0;
+    // a guess copied from the text, while such guesses are right often enough: the block is not asked
+    bool copy = room && copy_guess_ >= 0 && copy_share >= copy_need;
+    std::vector<float> d;
+    if (room && !copy && p_.has_draft()) {
+        const int64_t t0 = spec_now();
+        d = p_.draft(pending_, room2);
+        draft_ns += spec_now() - t0;
+    }
+    if (!d.empty()) {
+        const float * l = d.data() + (d.size() - (size_t) n_vocab_);
+        guess_ = (int32_t) (std::max_element(l, l + n_vocab_) - l);
+        if (p_min > 0 || seen || room2) {
+            guess_p_ = top_share(l, n_vocab_, guess_);
+        }
+        if (guess) {
+            guess_ = guess(pending_, guess_);
+        }
+        if (p_min > 0 && guess_p_ < p_min) {
+            // the block is not sure enough: the model reads the pending tokens alone (the guess is kept
+            // to tell `seen` whether it would have been right)
+            skipped++;
+            d.clear();
+        } else {
+            read.push_back(guess_);
+            if (room2 && guess_p_ >= two_min) {
+                // the block is sure of its guess: it is asked for the token after it as well, and that
+                // one is read too when the block is as sure of it
+                const int64_t t0 = spec_now();
+                const std::vector<float> d2 = p_.draft_more(guess_);
+                draft_ns += spec_now() - t0;
+                if (!d2.empty()) {
+                    const float * l2 = d2.data() + (d2.size() - (size_t) n_vocab_);
+                    int32_t g2 = (int32_t) (std::max_element(l2, l2 + n_vocab_) - l2);
+                    guess2_p_ = top_share(l2, n_vocab_, g2);
+                    if (guess) {
+                        asked = 1;
+                        g2 = guess(pending_, g2);
+                        asked = 0;
+                    }
+                    if (guess2_p_ >= two_min) {
+                        guess2_ = g2;
+                        read.push_back(g2);
+                    }
+                }
+            }
+        }
+    } else if (copy) {
+        guess_ = copy_guess_;
+        guess_p_ = copy_share;
+        read.push_back(guess_);
+        copy_read_ = true;
+        copied++;
+        if (room2 && copy_share >= two_min && copy_guess2_ >= 0) {
+            guess2_ = copy_guess2_;
+            guess2_p_ = copy_share;
+            read.push_back(guess2_);
+            copy_two_ = true;
+            copied++;
+        }
+    } else if (room && guess && !p_.has_draft()) {
+        // (for tests of a model without the block: the hook alone may give a guess)
+        const int32_t g = guess(pending_, -1);
+        if (g >= 0) {
+            guess_ = g;
+            guess_p_ = 0;
+            read.push_back(g);
+            copy = true;
+        }
+    }
+    const bool guessed = !d.empty() || copy;
+    const int64_t t0 = spec_now();
+    // (two or three tokens: with all logits, also without a guess, so that their kept graph serves)
+    std::vector<float> out = p_.decode(read, 0, read.size() >= 2);
+    decode_ns += spec_now() - t0;
+    steps++;
+    step_tokens += (int64_t) read.size();
+    if (guessed && !p_.can_step_back(guess2_ >= 0 ? 2 : 1)) {
+        // (every way the pipeline reads two or three tokens keeps the state before the last one, or two)
+        throw std::runtime_error("gpue: a step with a guess left no way back");
+    }
+    if (!guessed) {
+        cur_.assign(out.end() - n_vocab_, out.end());
+        pending_.clear();
+        state_ = HAVE;
+        return cur_;
+    }
+    const size_t at = (pending_.size() - 1) * (size_t) n_vocab_;
+    cur_.assign(out.begin() + (ptrdiff_t) at, out.begin() + (ptrdiff_t) (at + (size_t) n_vocab_));
+    next_.assign(out.begin() + (ptrdiff_t) (at + (size_t) n_vocab_), out.begin() + (ptrdiff_t) (at + 2 * (size_t) n_vocab_));
+    drafted++;
+    if (guess2_ >= 0) {
+        next2_.assign(out.begin() + (ptrdiff_t) (at + 2 * (size_t) n_vocab_), out.begin() + (ptrdiff_t) (at + 3 * (size_t) n_vocab_));
+        drafted++;
+        two++;
+    }
+    state_ = WAIT;
+    return cur_;
+}
+
+void speculation::finish() {
+    if (state_ == WAIT) {
+        // the guess was read and no token came for it: the model has read the pending tokens, not the guess
+        // (nor a second one behind it)
+        p_.step_back(guess2_ >= 0 ? 2 : 1);
+        guess2_ = -1;
+        second_ = false;
+        pending_.clear();
+        state_ = HAVE;
+    }
 }
 
 } // namespace gpue
