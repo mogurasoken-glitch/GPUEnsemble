@@ -195,7 +195,7 @@ class ResponderTest(unittest.TestCase):
 
         def serve() -> None:
             try:
-                for _ in range(2):
+                for _ in range(3):
                     data, peer = far.recvfrom(8192)
                     got.append(data)
                 far.sendto(answers.answer(data, peer[0]), peer)
@@ -203,11 +203,11 @@ class ResponderTest(unittest.TestCase):
                 pass
 
         threading.Thread(target=serve, daemon=True).start()
-        with mock.patch.object(discovery, "VPN_TIMEOUT", 1.5), mock.patch.object(discovery, "VPN_ASK_AGAIN", 0.1), \
+        with mock.patch.object(discovery, "VPN_TIMEOUT", 1.5), mock.patch.object(discovery, "VPN_ASK_AGAIN", (0.1, 0.3)), \
                 mock.patch.object(discovery, "broadcast_targets", return_value=[]):
             [w] = find_workers(port=port, timeout=0.2, also=["127.0.0.1", "127.0.0.1"])
         self.assertEqual((w.name, w.address), ("pc4090", "127.0.0.1"))
-        self.assertEqual(len(got), 2)  # asked once at the start and once again, not once per mention
+        self.assertEqual(len(got), 3)  # asked at the start and again at each VPN_ASK_AGAIN, not once per mention
 
     def test_one_address_each(self) -> None:
         lan = Found("192.168.10.2", 50052, "pc2", True, True, GPUS)
@@ -594,6 +594,11 @@ class CliAutoTest(unittest.TestCase):
         # No tailnet, whatever the PC that runs the tests is signed in to.
         patch = mock.patch.object(cli.tailscale, "read_status", return_value=None)
         self.tailnet = patch.start()
+        self.addCleanup(patch.stop)
+        # The workers here say no version, as those before 0.1.6 did: this PC runs the llama.cpp of that time
+        # too (one on another RPC version is left out: test_llama_move).
+        patch = mock.patch.object(cli, "running_tag", return_value="b12375")
+        patch.start()
         self.addCleanup(patch.stop)
 
     def test_tailnet_pcs_are_asked_too(self) -> None:

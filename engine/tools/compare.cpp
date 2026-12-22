@@ -56,6 +56,31 @@ static void sched_timing(bool on) {
 #endif
 }
 
+// --llama-env NAME=VALUE (a measurement): the variable is set while llama.cpp runs and gone again when the
+// engine runs. For a switch a backend reads at every graph (not once), so one process compares llama.cpp
+// with the switch against the engine without it.
+static std::vector<std::pair<std::string, std::string>> llama_env;
+
+struct llama_env_scope {
+    static void put(const std::string & name, const char * value) {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), value ? value : "");  // (an empty value removes it)
+#else
+        if (value) {
+            setenv(name.c_str(), value, 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+#endif
+    }
+    llama_env_scope() {
+        for (const auto & e : llama_env) put(e.first, e.second.c_str());
+    }
+    ~llama_env_scope() {
+        for (const auto & e : llama_env) put(e.first, nullptr);
+    }
+};
+
 static std::vector<std::string> pieces(const std::string & text, char sep) {
     std::vector<std::string> out;
     size_t from = 0;
@@ -114,6 +139,7 @@ static void print_trace(int n_layer) {
 
 static std::vector<float> llama_logits(const std::string & path, const std::vector<int32_t> & tokens, int n_threads, bool flash,
         const split & sp, int chunk, bool last_only, int profile_tokens = 0, int gen_tokens = 0) {
+    const llama_env_scope env_scope;
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
     std::vector<ggml_backend_dev_t> devs = sp.devices;
@@ -279,6 +305,7 @@ static std::vector<float> llama_logits(const std::string & path, const std::vect
 // `hidden` gets what the model left for each token (n_act numbers).
 static std::vector<float> llama_draft(const std::string & path, const std::vector<int32_t> & tokens, int n_threads, bool flash,
         const split & sp, int chunk, std::vector<float> & hidden, std::vector<float> * chained = nullptr) {
+    const llama_env_scope env_scope;
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
     mp.load_mtp = true;
@@ -596,6 +623,15 @@ int main(int argc, char ** argv) {
         else if (a == "--gen-sweep") gen_sweep = next();
         else if (a == "--again") again = atoi(next());
         else if (a == "--profile") profile = true;
+        else if (a == "--llama-env") {
+            const std::string kv = next();
+            const size_t eq = kv.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                fprintf(stderr, "--llama-env: NAME=VALUE\n");
+                return 2;
+            }
+            llama_env.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+        }
         else if (a == "--mtp") mtp = true;
         else if (a == "--mtp-host-experts") mtp_host_experts = true;
         else if (a == "--mtp-right") mtp_right = atoi(next());
@@ -629,6 +665,7 @@ int main(int argc, char ** argv) {
                         "                     block must be the tokens made without it; PCT percent of the guesses are\n"
                         "                     replaced by the right token, since a test model's block guesses at random)\n"
                         "       [--ram] (the engine reads the weights left on the host into RAM instead of mapping the file)\n"
+                        "       [--llama-env NAME=VALUE] (the variable is set while llama.cpp runs and gone when the engine runs)\n"
                         "       [--text FILE [--vocab other.gguf]] (the tokens of that text instead of random ones)\n"
                         "       [--tail-rank R] (GPUE_TAIL_RANK: experts in RAM a generated token picked R-th or later are left out)\n"
                         "       [--pipeline --tail-check R[,R...] [--tail-prompt P]] (the engine alone: the first P tokens as a\n"

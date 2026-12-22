@@ -166,7 +166,7 @@ namespace GPUEnsembleApp
             }
             var mine = cards.TryGetValue(key, out var cc) ? cc : new CardChoice();
             // while the engine checks the last change, the lists would show the old team: wait for it
-            var busy = reading;
+            var busy = ReadingAsked;
             var head = Label(T("担当", "Role"), Small, Muted);
             head.Margin = new Padding(0, Px(6), 0, Px(2));
             c.Controls.Add(head);

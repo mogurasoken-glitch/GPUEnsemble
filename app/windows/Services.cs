@@ -16,6 +16,8 @@ namespace GPUEnsembleApp
         ChildProcess? child;
         readonly List<string> log = new List<string>();
         public event Action? Changed;
+        /// <summary>The last run ended by itself with exit code 0 (not stopped by the user, not failed).</summary>
+        public bool Succeeded { get; private set; }
         /// <summary>Only the download progress moved: the window updates its bar and text, nothing else.</summary>
         public event Action? Progressed;
         public event Action<string>? LogLine;
@@ -37,7 +39,7 @@ namespace GPUEnsembleApp
         public void Start()
         {
             if (Running) return;
-            Done = Total = 0; MinutesLeft = 0; LastError = "";
+            Done = Total = 0; MinutesLeft = 0; LastError = ""; Succeeded = false;
             OnStart();
             var p = new ChildProcess(Engine.StartInfo(Args()));
             p.Output += Line;
@@ -45,6 +47,7 @@ namespace GPUEnsembleApp
             p.Exited += code =>
             {
                 if (!ReferenceEquals(child, p)) return;
+                Succeeded = code == 0 && State != RunState.Stopped;
                 State = code == 0 || State == RunState.Stopped ? RunState.Stopped : RunState.Failed;
                 child = null;
                 Changed?.Invoke();
@@ -127,6 +130,8 @@ namespace GPUEnsembleApp
                 // the team is picked from the cards and the catalog; boost is for a model split over the cards
                 yield return "--mode";
                 yield return "conductor";
+                // the members GPUEnsemble's own engine takes run on it, on this PC and the others (2026-12-17)
+                if (ownEngineAsked) { yield return "--engine"; yield return "auto"; }
                 // the longest clip the video member makes (the user's 10 or 15 s; none: the model's own, MiniMax H3 5 s)
                 if (videoSecondsAsked != null) { yield return "--video-seconds"; yield return videoSecondsAsked.Value.ToString(); }
                 if (teamAsked != null) { yield return "--team"; yield return teamAsked; yield break; }  // chosen card by card
@@ -198,7 +203,7 @@ namespace GPUEnsembleApp
             seeAsked = Settings.See && Sees && !Conductor && !Fortissimo;
             boostAsked = Settings.Boost && !Conductor && !Fortissimo;  // (its Home card has no boost choice)
             contextAsked = Conductor ? null : Settings.Context;
-            ownEngineAsked = Settings.OwnEngine && !Conductor && !Fortissimo;  // (Fortissimo runs on llama.cpp)
+            ownEngineAsked = Settings.OwnEngine && !Fortissimo;  // (Fortissimo runs on llama.cpp)
             videoAsked = Conductor && Settings.Video;
             imageAsked = Conductor && Settings.Image;
             videoSecondsAsked = Conductor ? Settings.VideoSeconds : null;

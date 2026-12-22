@@ -37,6 +37,27 @@ struct no_room : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// After a graph did not get its memory, ggml's allocator still holds the plan it made for that graph, with
+// no buffer behind it on the device that had no room. A next graph of the same shape with smaller tensors,
+// which is what the same chunk at half the size is, then passes for one that needs no new plan and is
+// given addresses in the buffer that is not there: gpue-server ended inside ggml_gallocr_alloc_graph when
+// a 4251-token chunk of one layer did not fit on a card and the 2125-token one was tried (two 8 GB cards,
+// experiment 143). So the allocator is given a plan that no chunk's graph matches, for one small
+// operation: the next graph is then planned from the start, and its buffers are asked for anew.
+static void forget_plan(ggml_backend_sched_t sched) {
+    const size_t nodes = 8;
+    ggml_init_params ip = { ggml_tensor_overhead() * nodes + ggml_graph_overhead_custom(nodes, false), nullptr, /*.no_alloc =*/ true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, nodes, false);
+    ggml_tensor * one = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    ggml_set_input(one);
+    ggml_build_forward_expand(gf, ggml_scale(ctx, one, 1.0f));
+    ggml_backend_sched_reset(sched);
+    ggml_backend_sched_reserve(sched, gf);
+    ggml_backend_sched_reset(sched);
+    ggml_free(ctx);
+}
+
 // Gives a graph its memory on the devices. false: one of them has no room.
 // GPUE_GRAPH_STATS=1 prints what each graph takes on each device (stderr): the memory of a chunk's graph
 // grows with the chunk and with the keys it attends over, and this is how to see by how much on a given
@@ -47,6 +68,9 @@ bool give_memory(ggml_backend_sched_t sched, ggml_cgraph * gf, const char * what
         const char * limit_env) {
     static const bool stats = getenv("GPUE_GRAPH_STATS") != nullptr && atoi(getenv("GPUE_GRAPH_STATS")) > 0;
     bool fits = ggml_backend_sched_alloc_graph(sched, gf);
+    if (!fits) {
+        forget_plan(sched);
+    }
     const char * limit = getenv(limit_env);
     if (!stats && limit == nullptr) {
         return fits;
@@ -1134,7 +1158,10 @@ void upload_mask(ggml_tensor * t, pinned_io & io, std::vector<char> & scratch, c
 namespace {
 std::atomic<bool> profiling{false};
 std::mutex        profile_mutex;
-std::map<std::string, std::pair<int64_t, int64_t>> profile;  // name -> (ns, runs)
+struct profile_row {
+    int64_t ns = 0, runs = 0, bytes = 0;  // bytes: of the weights a matrix product read (0 for the rest)
+};
+std::map<std::string, profile_row> profile;  // by kind of operation
 thread_local int64_t profile_t0 = 0;
 bool op_profile_on() { return profiling.load(); }
 static ggml_backend_sched_eval_callback eval_callback() {
@@ -1515,26 +1542,89 @@ bool op_profile_node(ggml_tensor * t, bool ask, void *) {
     const ggml_tensor * owner = t->view_src ? t->view_src : t;
     const bool host = owner->buffer == nullptr || ggml_backend_buffer_is_host(owner->buffer);
     std::string name = std::string(host ? "host   " : "device ") + ggml_op_name(t->op);
+    int64_t bytes = 0;
     if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) {
-        name += std::string(" ") + ggml_type_name(t->src[0]->type);
+        // The matrix it reads: all of it, or the chosen experts of it (ids: experts used x tokens). The size
+        // goes into the name as a power of two, so that the 2 MB matrices of a mix and the 26 MB ones of a
+        // layer get rows of their own; a matrix that grows with the conversation (keys times queries) moves
+        // from row to row.
+        const ggml_tensor * w = t->src[0];
+        bytes = (int64_t) ggml_nbytes(w);
+        if (t->op == GGML_OP_MUL_MAT_ID && w->ne[2] > 0 && t->src[2] != nullptr) {
+            const int64_t used = std::min<int64_t>(w->ne[2], t->src[2]->ne[0] * std::max<int64_t>(1, t->src[2]->ne[1]));
+            bytes = bytes / w->ne[2] * used;
+        }
+        int64_t mb = 1;
+        while (mb * 1024 * 1024 < bytes) mb *= 2;
+        char size[32];
+        snprintf(size, sizeof size, " <=%lld MB", (long long) mb);
+        name += std::string(" ") + ggml_type_name(w->type) + size;
     }
     std::lock_guard<std::mutex> lock(profile_mutex);
     auto & e = profile[name];
-    e.first += ns;
-    e.second++;
+    e.ns += ns;
+    e.runs++;
+    e.bytes += bytes;
     return true;
 }
 
 void op_profile_print(const char * title) {
     std::lock_guard<std::mutex> lock(profile_mutex);
-    std::vector<std::pair<std::string, std::pair<int64_t, int64_t>>> rows(profile.begin(), profile.end());
-    std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.second.first > b.second.first; });
+    std::vector<std::pair<std::string, profile_row>> rows(profile.begin(), profile.end());
+    std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.second.ns > b.second.ns; });
     int64_t total = 0;
-    for (const auto & r : rows) total += r.second.first;
+    // What one operation costs here when it is waited for and does next to nothing: the floor under every
+    // row. Taken as the middle of the device operations that read no matrix, each counted by its runs (the
+    // quickest row would not do: a FILL or a DUP can end without a kernel).
+    double floor_us = 0;
+    {
+        std::vector<std::pair<double, int64_t>> small;  // (us each, runs)
+        int64_t runs = 0;
+        for (const auto & r : rows) {
+            total += r.second.ns;
+            const bool no_kernel = r.first.find("RESHAPE") != std::string::npos || r.first.find("VIEW") != std::string::npos ||
+                                   r.first.find("PERMUTE") != std::string::npos || r.first.find("TRANSPOSE") != std::string::npos;
+            if (r.first.compare(0, 7, "device ") == 0 && !no_kernel && r.second.bytes == 0) {
+                small.push_back({ r.second.ns / 1e3 / (double) r.second.runs, r.second.runs });
+                runs += r.second.runs;
+            }
+        }
+        std::sort(small.begin(), small.end());
+        int64_t seen = 0;
+        for (const auto & e : small) {
+            seen += e.second;
+            if (seen * 2 >= runs) {
+                floor_us = e.first;
+                break;
+            }
+        }
+    }
     printf("%s: operations, %.2f s in all\n", title, total / 1e9);
     for (const auto & r : rows) {
-        printf("  %-28s %8lld runs %8.3f s %7.1f us each\n", r.first.c_str(), (long long) r.second.second,
-                r.second.first / 1e9, r.second.first / 1e3 / (double) r.second.second);
+        const double each = r.second.ns / 1e3 / (double) r.second.runs;
+        printf("  %-36s %8lld runs %8.3f s %7.1f us each", r.first.c_str(), (long long) r.second.runs, r.second.ns / 1e9, each);
+        if (r.second.bytes > 0) {
+            // what the matrix products read, and how fast above the floor (a card's memory gives a few
+            // hundred GB a second: a row far below that is not held back by reading)
+            const double mb   = r.second.bytes / 1048576.0 / (double) r.second.runs;
+            const double over = each - floor_us;
+            printf("  %7.2f MB each", mb);
+            if (over > 0.5) {
+                printf(" %6.0f GB/s", mb / 1024.0 / (over / 1e6));
+            }
+        }
+        printf("\n");
+    }
+    if (floor_us > 0) {
+        double above = 0;
+        for (const auto & r : rows) {
+            const double each = r.second.ns / 1e3 / (double) r.second.runs;
+            if (r.first.compare(0, 7, "device ") == 0 && each > floor_us) {
+                above += r.second.ns / 1e3 - floor_us * (double) r.second.runs;
+            }
+        }
+        printf("  floor: %.1f us an operation on a device (the middle of those that read no matrix); device time above the floor %.3f s\n",
+                floor_us, above / 1e6);
     }
     profile.clear();
 }
@@ -3417,9 +3507,6 @@ bool pipeline::fits(int count, int64_t at, bool last_only) {
     std::vector<float> none, hid;
     for (auto & stage_ptr : stages_) {
         stage & s = *stage_ptr;
-        if (streams(s, j)) {
-            continue;  // (layer by layer with the experts from the ring's slots: sized when the ring was made)
-        }
         kv_view kv;
         kv.k = &k_;
         kv.v = &v_;
@@ -3435,11 +3522,60 @@ bool pipeline::fits(int count, int64_t at, bool last_only) {
                 kept = s.sh->mask(m_.hp, at, count, keys_of(m_.hp, kv, count), m_.hp.is_swa[il], flash_);
             }
         }
-        try {
-            computing_lock computing(*s.sh);
-            run(m_, s.sh->sched, j.tokens, none, kv, last_only, s.r, nullptr, &s.sh->io, nullptr, drafter_ ? &hid : nullptr, count);
-        } catch (const no_room &) {
-            return false;
+        if (!streams(s, j)) {
+            try {
+                computing_lock computing(*s.sh);
+                run(m_, s.sh->sched, j.tokens, none, kv, last_only, s.r, nullptr, &s.sh->io, nullptr, drafter_ ? &hid : nullptr, count);
+            } catch (const no_room &) {
+                return false;
+            }
+            continue;
+        }
+        // Layer by layer, as the stage's thread computes such a chunk. The ring's slots have their memory
+        // since the ring was made, but the graph of each layer takes its own with the chunk and the keys,
+        // like any other: a 4251-token prompt in one chunk at context 32768 asked a card for 1251 MiB
+        // that it did not have, and the request ended there (two 8 GB cards, 43 layers' experts in RAM,
+        // experiment 141). The experts of a streamed layer stand in a slot for the probe: tensors of the
+        // layer's own type over a slot's memory, which is not read or written (the loader may be filling
+        // that slot meanwhile, and gives the slot's own tensors the type of what it loads).
+        ggml_init_params ip = { ggml_tensor_overhead() * 6, nullptr, /*.no_alloc =*/ true };
+        for (int il = s.r.l0; il < s.r.l1; il++) {
+            range one;
+            one.l0 = il;
+            one.l1 = il + 1;
+            one.embd = s.r.embd && il == s.r.l0;
+            one.head = s.r.head && il == s.r.l1 - 1;
+            layer l = m_.layers[il];
+            ggml_context * stand_ins = nullptr;
+            if (s.streams(il) && !s.sh->slots.empty()) {
+                stand_ins = ggml_init(ip);
+                for (int t = 0; t < 6; t++) {
+                    ggml_tensor ** own = expert_tensors(l, t);
+                    const ggml_tensor * in_slot = s.sh->slots[0].t[t];
+                    if (*own == nullptr || in_slot == nullptr) {
+                        continue;
+                    }
+                    ggml_tensor * stand_in = ggml_dup_tensor(stand_ins, *own);
+                    stand_in->buffer = in_slot->buffer;
+                    stand_in->data = in_slot->data;
+                    *own = stand_in;
+                }
+            }
+            bool room = true;
+            try {
+                computing_lock computing(*s.sh);
+                run(m_, s.sh->sched, j.tokens, none, kv, last_only, one, stand_ins ? &l : nullptr, &s.sh->io, nullptr,
+                        drafter_ ? &hid : nullptr, count);
+            } catch (const no_room &) {
+                room = false;
+            } catch (...) {
+                if (stand_ins) ggml_free(stand_ins);
+                throw;
+            }
+            if (stand_ins) ggml_free(stand_ins);
+            if (!room) {
+                return false;
+            }
         }
     }
     return true;

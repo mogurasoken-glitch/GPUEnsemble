@@ -8,6 +8,7 @@ from unittest import mock
 
 from gpuensemble_planner import cli, devices, hub, preview
 from gpuensemble_planner.discovery import Found
+from gpuensemble_planner.llamabin import DEFAULT_TAG
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
 RIG = os.path.join(EXAMPLES, "rig-e5-turing.json")
@@ -187,7 +188,7 @@ class StateTest(unittest.TestCase):
             self.assertEqual(m["placement"].split(",")[0], "CPU only")
 
     def test_workers_are_listed_and_their_gpus_named_after_their_pc(self) -> None:
-        lends = Found("192.168.10.2", 50052, "pc4090", True, False, WORKER_GPUS)
+        lends = Found("192.168.10.2", 50052, "pc4090", True, False, WORKER_GPUS, app="0.1.7", llama=DEFAULT_TAG)
         waits = Found("192.168.10.3", 50052, "i7", False, asking=True)
         with mock.patch.object(cli, "_find", return_value=[lends, waits]), \
                 mock.patch.object(cli, "measure_rtt", return_value=0.0005), \

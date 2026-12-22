@@ -313,7 +313,7 @@ class UpTest(UpCase):
                     mock.patch.object(cli.sys, "stdin", stdin), contextlib.redirect_stderr(io.StringIO()):
                 code = cli.main(["up", "--rig", RIG, *local] + (["--yes"] if yes else []))
             self.assertEqual(code, 0)
-            found.assert_called_once_with("auto", wait)
+            found.assert_called_once_with("auto", wait, remember=False)  # (a rig file: no real PCs to remember)
 
     def test_local_file_needs_no_download(self) -> None:
         code, err = self.up("--model", "C:/models/Qwen3-32B-Q4_K_M.gguf", "--exe", "llama-server")
@@ -372,13 +372,15 @@ class ThereTest(UpCase):
         self.relays: list[FakeRelay] = []
         self.refusal: OSError | None = None
         self.asked: list[tuple] = []
+        self.sources: list = []
 
         def relay(listen, target, log):
             self.relays.append(FakeRelay(listen, target, log))
             return self.relays[-1]
 
-        def ask(address, port, model_id, ctx, on_log):
+        def ask(address, port, model_id, ctx, on_log, source=None):
             self.asked.append((address, port, model_id, ctx))
+            self.sources.append(source)
             on_log("loaded in 14 s")
             if self.refusal is not None:
                 raise self.refusal
@@ -404,6 +406,9 @@ class ThereTest(UpCase):
         self.assertEqual(code, 0, err)
         # Asked on the worker's request port, for the catalog id and the context and nothing else.
         self.assertEqual(self.asked, [("100.64.0.2", 50053, "qwen3-32b", 8192)])
+        # with where the model comes from, for a worker whose own list lacks it
+        [source] = self.sources
+        self.assertEqual((source["hf_repo"].lower().endswith("-gguf"), bool(source["hf_quant"])), (True, True))
         # This PC downloads nothing, installs nothing and starts nothing.
         self.assertEqual(self.pulled, [])
         cli.setup.assert_not_called()
@@ -471,7 +476,7 @@ class ThereTest(UpCase):
         answers = [OSError("Qwen3.8-27B does not fit on this PC's GPUs alone right now (2 layers would run on "
                            "its CPU)"), None]
 
-        def ask(address, port, model_id, ctx, on_log):
+        def ask(address, port, model_id, ctx, on_log, source=None):
             self.asked.append((address, port, model_id, ctx))
             refusal = answers.pop(0)
             if refusal is not None:

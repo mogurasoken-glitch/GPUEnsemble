@@ -1,0 +1,452 @@
+[
+ {
+  "id": "e01",
+  "level": "easy",
+  "question": "17 + 25 はいくつ？",
+  "kind": "num",
+  "answer": "42"
+ },
+ {
+  "id": "e02",
+  "level": "easy",
+  "question": "日本の首都はどこ？",
+  "kind": "text",
+  "answer": [
+   "東京",
+   "Tokyo"
+  ]
+ },
+ {
+  "id": "e03",
+  "level": "easy",
+  "question": "1週間は何時間？",
+  "kind": "num",
+  "answer": "168"
+ },
+ {
+  "id": "e04",
+  "level": "easy",
+  "question": "英語の apple を日本語にすると？",
+  "kind": "text",
+  "answer": [
+   "りんご",
+   "リンゴ",
+   "林檎"
+  ]
+ },
+ {
+  "id": "e05",
+  "level": "easy",
+  "question": "水の化学式は？",
+  "kind": "text",
+  "answer": [
+   "H2O",
+   "H₂O"
+  ]
+ },
+ {
+  "id": "e06",
+  "level": "easy",
+  "question": "12 × 12 は？",
+  "kind": "num",
+  "answer": "144"
+ },
+ {
+  "id": "e07",
+  "level": "easy",
+  "question": "富士山の標高は何メートル？（整数で）",
+  "kind": "num",
+  "answer": "3776"
+ },
+ {
+  "id": "e08",
+  "level": "easy",
+  "question": "光の三原色は赤、緑と、あと一つは何色？",
+  "kind": "text",
+  "answer": [
+   "青",
+   "blue"
+  ]
+ },
+ {
+  "id": "e09",
+  "level": "easy",
+  "question": "100 を 4 で割るといくつ？",
+  "kind": "num",
+  "answer": "25"
+ },
+ {
+  "id": "e10",
+  "level": "easy",
+  "question": "「おはよう」を英語で言うと？",
+  "kind": "text",
+  "answer": [
+   "good morning"
+  ]
+ },
+ {
+  "id": "e11",
+  "level": "easy",
+  "question": "1年は何か月？",
+  "kind": "num",
+  "answer": "12"
+ },
+ {
+  "id": "e12",
+  "level": "easy",
+  "question": "三角形の内角の和は何度？",
+  "kind": "num",
+  "answer": "180"
+ },
+ {
+  "id": "e13",
+  "level": "easy",
+  "question": "英語の cat の意味は？",
+  "kind": "text",
+  "answer": [
+   "猫",
+   "ねこ",
+   "ネコ"
+  ]
+ },
+ {
+  "id": "e14",
+  "level": "easy",
+  "question": "2 の 10 乗は？",
+  "kind": "num",
+  "answer": "1024"
+ },
+ {
+  "id": "e15",
+  "level": "easy",
+  "question": "太陽系で一番大きい惑星は？",
+  "kind": "text",
+  "answer": [
+   "木星",
+   "Jupiter"
+  ]
+ },
+ {
+  "id": "m01",
+  "level": "medium",
+  "question": "1個80円のりんごを7個と、1個45円のみかんを4個買い、1000円出しました。おつりはいくら？",
+  "kind": "num",
+  "answer": "260"
+ },
+ {
+  "id": "m02",
+  "level": "medium",
+  "question": "時速60kmで2時間30分走ると何km進む？",
+  "kind": "num",
+  "answer": "150"
+ },
+ {
+  "id": "m03",
+  "level": "medium",
+  "question": "ある数に3を足して2倍すると26になります。ある数は？",
+  "kind": "num",
+  "answer": "10"
+ },
+ {
+  "id": "m04",
+  "level": "medium",
+  "question": "1 から 100 までの整数の和は？",
+  "kind": "num",
+  "answer": "5050"
+ },
+ {
+  "id": "m05",
+  "level": "medium",
+  "question": "次の Python は何を表示する？\nprint(len(\"hello world\".split()))",
+  "kind": "num",
+  "answer": "2"
+ },
+ {
+  "id": "m06",
+  "level": "medium",
+  "question": "次の Python は何を表示する？\nx = [1, 2, 3]\ny = x\ny.append(4)\nprint(len(x))",
+  "kind": "num",
+  "answer": "4"
+ },
+ {
+  "id": "m07",
+  "level": "medium",
+  "question": "定価2000円の品物を30%引きにし、さらにその値段から10%引きにしました。いくら？",
+  "kind": "num",
+  "answer": "1260"
+ },
+ {
+  "id": "m08",
+  "level": "medium",
+  "question": "3人で6日かかる仕事を、同じ能率の4人でやると何日かかる？",
+  "kind": "num",
+  "answer": "4.5"
+ },
+ {
+  "id": "m09",
+  "level": "medium",
+  "question": "2進数の 101101 を10進数にすると？",
+  "kind": "num",
+  "answer": "45"
+ },
+ {
+  "id": "m10",
+  "level": "medium",
+  "question": "1 から 50 までの整数のうち、3 の倍数はいくつ？",
+  "kind": "num",
+  "answer": "16"
+ },
+ {
+  "id": "m11",
+  "level": "medium",
+  "question": "太郎は花子より5歳年上で、2人の年齢の和は37です。太郎は何歳？",
+  "kind": "num",
+  "answer": "21"
+ },
+ {
+  "id": "m12",
+  "level": "medium",
+  "question": "次の Python は何を表示する？\nprint(sum(i * i for i in range(5)))",
+  "kind": "num",
+  "answer": "30"
+ },
+ {
+  "id": "m13",
+  "level": "medium",
+  "question": "正方形の対角線の長さが10cmのとき、面積は何平方センチメートル？",
+  "kind": "num",
+  "answer": "50"
+ },
+ {
+  "id": "m14",
+  "level": "medium",
+  "question": "今日が水曜日なら、100日後は何曜日？",
+  "kind": "text",
+  "answer": [
+   "金曜",
+   "Friday"
+  ]
+ },
+ {
+  "id": "m15",
+  "level": "medium",
+  "question": "次の JavaScript は何を表示する？\nconsole.log([1, 2, 3].map(x => x * 2).reduce((a, b) => a + b))",
+  "kind": "num",
+  "answer": "12"
+ },
+ {
+  "id": "m16",
+  "level": "medium",
+  "question": "10円玉と50円玉が合わせて12枚あり、合計は360円です。50円玉は何枚？",
+  "kind": "num",
+  "answer": "6"
+ },
+ {
+  "id": "m17",
+  "level": "medium",
+  "question": "1分間に72回脈を打つ心臓は、1日に何回打つ？",
+  "kind": "num",
+  "answer": "103680"
+ },
+ {
+  "id": "m18",
+  "level": "medium",
+  "question": "次の Python は何を表示する？\nprint(\"abc\" * 2 + \"d\")",
+  "kind": "text",
+  "answer": [
+   "abcabcd"
+  ]
+ },
+ {
+  "id": "m19",
+  "level": "medium",
+  "question": "濃度10%の食塩水200gに水を50g加えると、濃度は何%？",
+  "kind": "num",
+  "answer": "8"
+ },
+ {
+  "id": "m20",
+  "level": "medium",
+  "question": "数列 2, 6, 12, 20, 30, ... の次の数は？",
+  "kind": "num",
+  "answer": "42"
+ },
+ {
+  "id": "h01",
+  "level": "hard",
+  "question": "1 から 1000 までの整数のうち、3 でも 5 でも割り切れないものはいくつ？",
+  "kind": "num",
+  "answer": "533"
+ },
+ {
+  "id": "h02",
+  "level": "hard",
+  "question": "6人を2人ずつの3組に分ける方法は何通り？（組に区別はない）",
+  "kind": "num",
+  "answer": "15"
+ },
+ {
+  "id": "h03",
+  "level": "hard",
+  "question": "サイコロを3個同時に投げたとき、出た目の和が10になる確率を既約分数で答えて。",
+  "kind": "num",
+  "answer": "1/8"
+ },
+ {
+  "id": "h04",
+  "level": "hard",
+  "question": "2 の 100 乗を 7 で割った余りは？",
+  "kind": "num",
+  "answer": "2"
+ },
+ {
+  "id": "h05",
+  "level": "hard",
+  "question": "1000! を10進数で書いたとき、末尾に0はいくつ並ぶ？",
+  "kind": "num",
+  "answer": "249"
+ },
+ {
+  "id": "h06",
+  "level": "hard",
+  "question": "1 から 2024 までの整数のうち、各桁の数字の和が10になるものはいくつ？",
+  "kind": "num",
+  "answer": "120"
+ },
+ {
+  "id": "h07",
+  "level": "hard",
+  "question": "次の Python は何を表示する？\ndef f(n, memo={}):\n    if n in memo:\n        return memo[n]\n    if n < 2:\n        return n\n    memo[n] = f(n - 1) + f(n - 2)\n    return memo[n]\nprint(f(30))",
+  "kind": "num",
+  "answer": "832040"
+ },
+ {
+  "id": "h08",
+  "level": "hard",
+  "question": "次の Python は何を表示する？\nfs = [lambda: i for i in range(3)]\nprint(sum(f() for f in fs))",
+  "kind": "num",
+  "answer": "6"
+ },
+ {
+  "id": "h09",
+  "level": "hard",
+  "question": "赤玉4個と白玉3個が入った袋から同時に3個取り出すとき、赤玉がちょうど2個である確率を既約分数で答えて。",
+  "kind": "num",
+  "answer": "18/35"
+ },
+ {
+  "id": "h10",
+  "level": "hard",
+  "question": "フィボナッチ数列（F1 = F2 = 1）の第50項 F50 は？",
+  "kind": "num",
+  "answer": "12586269025"
+ },
+ {
+  "id": "h11",
+  "level": "hard",
+  "question": "各位の数字の積が24になる3桁の正の整数はいくつある？",
+  "kind": "num",
+  "answer": "21"
+ },
+ {
+  "id": "h12",
+  "level": "hard",
+  "question": "10段の階段を、1段または2段ずつ上るとき、上り方は何通り？",
+  "kind": "num",
+  "answer": "89"
+ },
+ {
+  "id": "h13",
+  "level": "hard",
+  "question": "7 の 2024 乗の下2桁は？（2桁の数で）",
+  "kind": "num",
+  "answer": "1"
+ },
+ {
+  "id": "h14",
+  "level": "hard",
+  "question": "6桁の回文数（123321 のように前から読んでも後ろから読んでも同じ数）のうち、11 で割り切れるものはいくつ？",
+  "kind": "num",
+  "answer": "900"
+ },
+ {
+  "id": "h15",
+  "level": "hard",
+  "question": "3辺の長さがすべて整数で、斜辺が65の直角三角形は何種類ある？（2辺を入れ替えたものは同じとみなす）",
+  "kind": "num",
+  "answer": "4"
+ },
+ {
+  "id": "h16",
+  "level": "hard",
+  "question": "文字 A, A, B, B, C の5文字を1列に並べる並べ方は何通り？",
+  "kind": "num",
+  "answer": "30"
+ },
+ {
+  "id": "h17",
+  "level": "hard",
+  "question": "正十二角形の対角線は何本？",
+  "kind": "num",
+  "answer": "54"
+ },
+ {
+  "id": "h18",
+  "level": "hard",
+  "question": "3桁の正の整数のうち、7で割ると3余り、11で割ると5余るものはいくつ？",
+  "kind": "num",
+  "answer": "12"
+ },
+ {
+  "id": "h19",
+  "level": "hard",
+  "question": "0 から 9 の数字を1回ずつすべて使って作る10桁の整数（先頭は0でない）のうち、偶数はいくつ？",
+  "kind": "num",
+  "answer": "1653120"
+ },
+ {
+  "id": "h20",
+  "level": "hard",
+  "question": "定積分 ∫_0^1 x e^x dx の値は？",
+  "kind": "num",
+  "answer": "1"
+ },
+ {
+  "id": "h21",
+  "level": "hard",
+  "question": "1/(1×2) + 1/(2×3) + ... + 1/(99×100) を既約分数で答えて。",
+  "kind": "num",
+  "answer": "99/100"
+ },
+ {
+  "id": "h22",
+  "level": "hard",
+  "question": "次の Python は何を表示する？\ns = 0\nfor i in range(1, 101):\n    if i % 3 == 0 and i % 5 != 0:\n        s += i\nprint(s)",
+  "kind": "num",
+  "answer": "1368"
+ },
+ {
+  "id": "h23",
+  "level": "hard",
+  "question": "100 以下の素数の和は？",
+  "kind": "num",
+  "answer": "1060"
+ },
+ {
+  "id": "h24",
+  "level": "hard",
+  "question": "次の Python は何を表示する？\nprint(sorted([3, 1, 2], key=lambda x: -x)[1:])",
+  "kind": "text",
+  "answer": [
+   "[2, 1]",
+   "[2,1]"
+  ]
+ },
+ {
+  "id": "h25",
+  "level": "hard",
+  "question": "1071 と 462 の最大公約数は？",
+  "kind": "num",
+  "answer": "21"
+ }
+]

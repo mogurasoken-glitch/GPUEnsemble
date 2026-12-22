@@ -49,8 +49,10 @@ ALL_LAYERS = 999
 # 32 GB development PC, kept 4.2 GiB or more free while it answered.
 WORKING_SET_MARGIN = 2 * GIB
 
-# Pre-tokenizer names that newer files carry and the llama.cpp GPUEnsemble installs (llamabin.DEFAULT_TAG,
-# b12375) does not know yet, with the name it knows that splits text the same way. Qwen4-35B-A3B (2026-12-04)
+# Pre-tokenizer names that newer files carry and an older llama.cpp does not know yet, with the name it knows
+# that splits text the same way. Written for b12375 (GPUEnsemble's llama.cpp until 0.1.6); b13263, the one it
+# installs now, knows "qwen4" itself, and the alias stays for an install that could not be updated (it gave
+# the same tokens there too). Qwen4-35B-A3B (2026-12-04)
 # says "qwen4": llama.cpp added that name in b12969 (ggml-org/llama.cpp#33626) as the "qwen35" rule plus
 # ignore_merges, and its vocabulary is the one Qwen3.8-Flash-Next carries with "qwen35". Checked on the E5 rig
 # with the ggml-org Q4_K_M file's own vocabulary: b12375 with "qwen35" gave the same tokens as b12969 with

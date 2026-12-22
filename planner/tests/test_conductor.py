@@ -1019,6 +1019,8 @@ class PickTeamTest(unittest.TestCase):
         self.assertEqual(len(seated[1].plan.cards if hasattr(seated[1].plan, "cards") else seated[1].plan.stages), 2)
         info = conductor.run_info(seated, "127.0.0.1", 8080)
         self.assertEqual([(s["index"], s["member"]) for s in info["stages"] if s["here"]], [(0, "code"), (1, "code")])
+        # the app names the role by its key (the label 「コード」 is for the chat pages)
+        self.assertIn(("コード", "code"), [(m["role"], m["role_key"]) for m in info["members"]])
         self.assertIn("CUDA0+CUDA1", conductor.format_team(seated))
 
     def test_a_downloaded_model_on_joined_cards_before_downloads(self):

@@ -59,7 +59,7 @@ private:
 
     int per_, n_groups_, n_, spin_us_, first_cpu_;
     std::vector<std::thread> threads_;
-    std::mutex m_;
+    std::mutex m_, run_m_;
     std::condition_variable cv_;
     std::atomic<uint64_t> gen_{0};
     std::atomic<int> left_{0};
@@ -70,7 +70,8 @@ private:
 // GPUE_SPLIT: "auto" (the PC's NUMA nodes; nothing happens with fewer than two) or the groups of
 // logical processors, "0-15;16-31". Empty: not asked for, or one node. GPUE_SPLIT_THREADS: threads a
 // group (default: its cores). GPUE_SPLIT_SPIN_US: how long a thread looks for more work before it sleeps
-// (default 20000: awake through an answer).
+// (default 20000: awake through an answer). GPUE_SPLIT_ROWS: rows a thread takes at a time (default: by
+// the size of the operation, split.cpp).
 const std::vector<std::vector<int>> & split_groups();
 bool split_on();
 

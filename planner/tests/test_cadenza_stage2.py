@@ -176,6 +176,33 @@ class Today(Stage2):
         self.assertIn('"speak"', judging[-1]["content"])
 
 
+class Memory(Stage2):
+    def test_long_messages_are_marked_as_cut(self):
+        c = self.make2()
+        c.report({"chat": "x", "messages": [{"role": "assistant", "content": "あ" * 1600}]})
+        text = c.context.messages[0]["content"]
+        self.assertTrue(text.endswith(cadenza.CUT))
+        self.assertEqual(len(text), cadenza.CONTEXT_CHARS + len(cadenza.CUT))
+
+    def test_one_memory_line_per_thing_the_user_said(self):
+        c = self.make2()
+        self.talked(c)
+        self.model.verdict = {"speak": False, "topic": "", "remember": "3 枚目も 2080 SUPER にするか考えている"}
+        self.later(11)
+        c.step()
+        self.model.verdict["remember"] = "3枚目のカードも同じ 2080 SUPER で 1000W 電源で足りるか気にしている"
+        self.later(11)
+        c.step()
+        self.assertEqual(len([ln for ln in c.memory().splitlines() if ln.strip()]), 1)
+        c.report({"chat": "20261211-130000-0000abcd", "messages": [
+            {"role": "user", "content": "GPU を足したら速くなる？"}, {"role": "assistant", "content": "なります。"},
+            {"role": "user", "content": "動画は 4090 PC で作ってるよ"}]})
+        self.model.verdict["remember"] = "動画は 4090 PC で作っている"
+        self.later(11)
+        c.step()
+        self.assertIn("4090 PC", c.memory())
+
+
 class Log(Stage2):
     def test_newest_first(self):
         c = self.make2()

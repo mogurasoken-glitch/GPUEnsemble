@@ -939,6 +939,14 @@ std::vector<std::string> read_stops(const json & body) {
     return stops;
 }
 
+static bool part_is_input(const common_chat_prompt_part & part) {
+#ifdef GPUE_CHAT_PART_FN
+    return part.is_input();  // (llama.cpp after the tag the engine is released with)
+#else
+    return part.is_input;
+#endif
+}
+
 // The tokens of a chat prompt. The template's own text and what the request brought (messages, tool
 // descriptions, the reasoning effort) are tokenized as one text, as llama-server does it: pieces that
 // meet inside a line join into the tokens the model knows ("Reasoning: " and "low" give ": low", not
@@ -947,7 +955,7 @@ std::vector<std::string> read_stops(const json & body) {
 std::vector<int32_t> prompt_tokens(const llama_vocab * vocab, const common_chat_prompt & prompt) {
     bool spells_special = false;
     for (const common_chat_prompt_part & part : prompt.parts) {
-        if (part.is_input && common_tokenize(vocab, part.text, false, true) != common_tokenize(vocab, part.text, false, false)) {
+        if (part_is_input(part) && common_tokenize(vocab, part.text, false, true) != common_tokenize(vocab, part.text, false, false)) {
             spells_special = true;
             break;
         }
@@ -957,7 +965,7 @@ std::vector<int32_t> prompt_tokens(const llama_vocab * vocab, const common_chat_
         toks = common_tokenize(vocab, prompt.str(), true, true);
     } else {
         for (const common_chat_prompt_part & part : prompt.parts) {
-            const std::vector<llama_token> more = common_tokenize(vocab, part.text, toks.empty(), !part.is_input);
+            const std::vector<llama_token> more = common_tokenize(vocab, part.text, toks.empty(), !part_is_input(part));
             toks.insert(toks.end(), more.begin(), more.end());
         }
     }
@@ -991,7 +999,12 @@ common_chat_templates_inputs read_chat(const engine & e, const json & body) {
         if (body.contains("tools") && body.at("tools").is_array()) {
             in.tools = common_chat_tools_parse_oaicompat(body.at("tools"));
         }
+#ifdef GPUE_CHAT_CHOICE_JSON
+        in.tool_choice = common_chat_tool_choice_parse_oaicompat(
+                body.contains("tool_choice") ? body.at("tool_choice") : json("auto"), in.tools);
+#else
         in.tool_choice = common_chat_tool_choice_parse_oaicompat(text("tool_choice", "auto"));
+#endif
         const json caps = common_chat_templates_get_caps(e.tmpls.get());
         in.parallel_tool_calls = body.contains("parallel_tool_calls") && body.at("parallel_tool_calls").is_boolean()
                 ? body.at("parallel_tool_calls").get<bool>()

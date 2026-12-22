@@ -15,7 +15,7 @@ so it can be opened again, also after another model was started. Long chats are
 carried on by the proxy's handoff, whose notes arrive as part of the answer.
 """
 
-from . import cadenza, chatpage, chatstore, web
+from . import cadenza, chatpage, chatstore, voice, web
 
 STYLE = chatpage._PAGE.split("<style>", 1)[1].split("</style>", 1)[0]
 
@@ -62,7 +62,7 @@ const OWN = __OWN__;
 const SEE = __SEE__;
 const MAX_SIDE = __MAX_SIDE__;
 const L = JA ? {
-  mode: OWN ? "独自エンジン（ベータ）" : "アンサンブル", send: "送信", stop: "止める", clear: "新しい会話",
+  mode: OWN ? "Legato エンジン（ベータ）" : "アンサンブル", send: "送信", stop: "止める", clear: "新しい会話",
   hint: "Enter で送信、Shift+Enter で改行。会話はこの PC に保存され、左の一覧から開けます。長い会話は、古い部分を要約して引き継ぎます。",
   placeholder: "質問や頼みたいことを書いてください", thinking: "考えていること", failed: "答えられませんでした",
   speed: "トークン/秒", read: "読み込み", tokens: "トークン", picturesNote: "枚の画像",
@@ -71,7 +71,7 @@ const L = JA ? {
   think: {normal: "考える: ふつう", low: "考える: 短め", off: "考える: オフ"},
   thinkTitle: "答える前に考える長さ。押すたびに ふつう → 短め → オフ。短めは長い質問で答えが早く出ます。オフは考えずにすぐ答えます（難しい問題では間違えやすくなります）。",
 } : {
-  mode: OWN ? "own engine (beta)" : "Ensemble", send: "Send", stop: "Stop", clear: "New chat",
+  mode: OWN ? "Legato engine (beta)" : "Ensemble", send: "Send", stop: "Stop", clear: "New chat",
   hint: "Enter sends, Shift+Enter adds a line. Chats are saved on this PC and listed at the side. "
         + "A long chat goes on: its older part is summarized.",
   placeholder: "Ask anything", thinking: "Thinking", failed: "No answer",
@@ -145,7 +145,7 @@ function outgoing() {
   if (SEE) history.forEach((m, i) => { if (m.role === "user" && (m.pictures || []).length) last = i; });
   return history.map((m, i) => {
     const pics = (m.pictures || []).filter(url => /^data:image\//.test(url));
-    const text = m.content || "";
+    const text = Voice.said(m);
     if (i === last && pics.length)
       return {role: m.role, content: [{type: "text", text}, ...pics.map(url => ({type: "image_url", image_url: {url}}))]};
     const n = (m.pictures || []).length;
@@ -245,7 +245,7 @@ function showBot(m) {
 
 async function ask(text, pics) {
   pics = pics || [];
-  history.push(Object.assign({role: "user", content: text}, pics.length ? {pictures: pics} : {}));
+  history.push(Object.assign({role: "user", content: text}, pics.length ? {pictures: pics} : {}, Voice.heard()));
   const userDiv = showUser(history[history.length - 1]);
   const bot = add("bot", "");
   const think = document.createElement("details");
@@ -390,6 +390,7 @@ Chats.init({
   },
 });
 Web.init();
+Voice.init({state: () => ({chat: Chats.id(), busy: controller !== null})});
 Cadenza.init({
   state: () => ({chat: Chats.id(), messages: history, busy: controller !== null}),
   receive: m => {
@@ -415,7 +416,7 @@ def page(own: bool, see: bool = False) -> str:
     html = _PAGE.replace("__STYLE__", STYLE).replace("__PROSE__", chatpage.PROSE) \
         .replace("__OWN__", "true" if own else "false").replace("__SEE__", "true" if see and not own else "false") \
         .replace("__MAX_SIDE__", str(chatpage.MAX_SIDE))
-    return cadenza.into(web.into(chatstore.into(html)))
+    return voice.into(cadenza.into(web.into(chatstore.into(html))))
 
 
 _PAGE = PAGE

@@ -172,7 +172,9 @@ namespace GPUEnsembleApp
         /// </summary>
         public static string? StateFile { get; set; }
 
-        public static Task<StateResult> ReadState(bool askOtherPcs)
+        /// <param name="onLine">Each line the engine writes on stderr, as it comes (finding the other PCs, notes): the
+        /// Log page shows them while the reading runs, which took minutes on some PCs with nothing to show for it.</param>
+        public static Task<StateResult> ReadState(bool askOtherPcs, Action<string>? onLine = null)
         {
             return Task.Run(() =>
             {
@@ -200,7 +202,7 @@ namespace GPUEnsembleApp
                 var output = new StringBuilder();
                 var errors = new StringBuilder();
                 p.Output += line => { lock (output) output.AppendLine(line); };
-                p.Error += line => { lock (errors) errors.AppendLine(line); };
+                p.Error += line => { lock (errors) errors.AppendLine(line); onLine?.Invoke(line); };
                 p.Start();
                 p.StandardInput.Close();
                 // Planning every model of the list for this PC's cards and other PCs' takes a while on an old

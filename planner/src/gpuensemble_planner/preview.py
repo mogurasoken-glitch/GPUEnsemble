@@ -10,3 +10,7 @@ CONCERTO = True
 FORTISSIMO = True
 # Cadenza (Aria speaks first in the chat pages). Off: no Cadenza object, so the page hides its button.
 CADENZA = False
+# Voice chat in the chat pages (``voice``: hearing with Whisper on this PC, reading with VOICEVOX). Off: 404.
+VOICE = True
+# The router prototype (``route``: easy turns to a small model, hard ones to a large one). Off: no command.
+ROUTE = False

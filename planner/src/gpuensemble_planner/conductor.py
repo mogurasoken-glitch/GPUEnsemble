@@ -35,7 +35,7 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import cadenza as cadenza_mod, catalogs, debate, runaway, thinking, web
+from . import cadenza as cadenza_mod, catalogs, debate, runaway, thinking, voice, web
 from .devices import GIB, Device, Host
 from .imagegen import SIZES, VIDEO_SHAPES
 
@@ -1634,8 +1634,25 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
             self._send(*cadenza_mod.handle(cadenza, self.command, path, body, self.client_address[0]))
             return True
 
+        def _voice(self) -> bool:
+            """A request for voice chat (hearing on this PC, reading aloud), answered here: True."""
+            path = self.path.split("?")[0]
+            if path != voice.PREFIX and not path.startswith(voice.PREFIX + "/"):
+                return False
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if 0 < length <= voice.MAX_AUDIO + 4096 else None
+            if length > voice.MAX_AUDIO + 4096:
+                self.close_connection = True  # the body is left unread
+            code, kind, data = voice.handle(voice.service(home), self.command, path, body, self.client_address[0])
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return True
+
         def do_PUT(self):  # noqa: N802
-            if not self._chats() and not self._web() and not self._cadenza():
+            if not self._chats() and not self._web() and not self._cadenza() and not self._voice():
                 self._proxy("PUT")
 
         do_PATCH = do_PUT
@@ -1645,7 +1662,7 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
                 self._proxy("DELETE")
 
         def do_GET(self):  # noqa: N802
-            if self._chats() or self._web() or self._cadenza():
+            if self._chats() or self._web() or self._cadenza() or self._voice():
                 return
             if self.path == "/health":
                 ok = ready()
@@ -1716,7 +1733,11 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
             self.wfile.write(body)
 
         def do_POST(self):  # noqa: N802
-            if self._web() or self._cadenza():
+            if self._web() or self._cadenza() or self._voice():
+                return
+            if self.path.split("?")[0] == debate.SAY_PATH:  # the user joins a live chat that is running
+                length = int(self.headers.get("Content-Length") or 0)
+                self._send(*debate.handle_say(self.rfile.read(length) if length else None, self.client_address[0]))
                 return
             if self.path not in ("/v1/chat/completions", "/chat/completions"):
                 self._proxy("POST")
@@ -1801,7 +1822,7 @@ def make_gateway(orchestra: Orchestra, host: str, port: int, ready: Callable[[],
                                     lang=lang_of(request.get("messages") or []))
                 try:
                     if debate.wanted(request):
-                        completion = debate.run(orchestra, request, on_text=on_text)
+                        completion = debate.run(orchestra, request, on_text=on_text, keepalive=keepalive)
                     else:
                         completion = orchestra.answer(request, on_text=on_text, web_turn=turn)
                     self._said(completion)
@@ -2227,8 +2248,8 @@ def run_info(seats: list[Seat], host: str, port: int) -> dict:
     members, stages = [], []
     for s in seats:
         m = s.member
-        members.append({"name": m.name, "role": m.label, "model": m.model, "gpu": m.gpu, "port": m.port,
-                        "conductor": m.conductor, "here": not s.remote})
+        members.append({"name": m.name, "role": m.label, "role_key": m.role or "", "model": m.model, "gpu": m.gpu,
+                        "port": m.port, "conductor": m.conductor, "here": not s.remote})
         for d in (s.devices if not s.remote else s.devices[:1]):
             stages.append({
                 "gpu": d.name, "here": not s.remote,

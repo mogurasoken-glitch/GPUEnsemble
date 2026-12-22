@@ -58,7 +58,7 @@ adds what each member is doing, read from its own llama-server and from the
 gateway's ``/conductor/status``::
 
     "mode": "conductor",
-    "members": [{"name", "role", "model", "gpu", "port", "conductor", "here",
+    "members": [{"name", "role", "role_key", "model", "gpu", "port", "conductor", "here",
                  "ready", "busy", "speed": 31.2 | null, "tokens", "task": "..." | null}],
     "done": [{"agent", "task", "seconds", "error"}]
 
@@ -674,8 +674,8 @@ def format_text(snap: dict) -> str:
         else:
             now = f"idle; the last answers ran at {snap['speed']:g} tokens/s"
         own = snap.get("engine") == "own"
-        about = (("GPUEnsemble's own engine, no estimate" if snap["estimate"] is None else
-                  f"GPUEnsemble's own engine, estimate {_v(snap['estimate'], '{:g}')}") if own
+        about = (("Legato engine, no estimate" if snap["estimate"] is None else
+                  f"Legato engine, estimate {_v(snap['estimate'], '{:g}')}") if own
                  else f"estimate {_v(snap['estimate'], '{:g}')}")
         lines.append(f"{snap['model']} at {snap['api']}: {now} ({about})")
         if snap["slowest"]:

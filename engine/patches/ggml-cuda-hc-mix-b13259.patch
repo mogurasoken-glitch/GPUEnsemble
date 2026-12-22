@@ -1,0 +1,549 @@
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 0961add..6e8c570 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -4,6 +4,7 @@
+ #include "dsv4-hc.cuh"
+ #include "fp8.cuh"
+ #include "gated_delta_net.cuh"
++#include "gpue-hc-mix.cuh"
+ #include "inkling2.cuh"
+ #include "mmq.cuh"
+ #include "mmq-few.cuh"
+@@ -2646,6 +2647,223 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
+     return idxs[3] - i;
+ }
+ 
++// ---- GPUEnsemble: the hyper-connection mix of qwen4exp (see gpue-hc-mix.cuh) ----
++// GPUE_CUDA_NO_HC_MIX=1 leaves the nodes to the single kernels (to compare). Read each time a graph is
++// looked at, not once: gpue-compare --llama-env sets it for llama.cpp's run only.
++// "down" / "up" leave only that one of the two kernels out (to time them one by one).
++enum ggml_cuda_gpue_hc_mix_off { GPUE_HC_MIX_ON = 0, GPUE_HC_MIX_OFF = 1, GPUE_HC_MIX_NO_DOWN = 2, GPUE_HC_MIX_NO_UP = 3 };
++
++static ggml_cuda_gpue_hc_mix_off ggml_cuda_gpue_hc_mix_state() {
++    const char * off = getenv("GPUE_CUDA_NO_HC_MIX");
++    if (off == nullptr || off[0] == '\0' || off[0] == '0') {
++        return GPUE_HC_MIX_ON;
++    }
++    if (strcmp(off, "down") == 0) {
++        return GPUE_HC_MIX_NO_DOWN;
++    }
++    if (strcmp(off, "up") == 0) {
++        return GPUE_HC_MIX_NO_UP;
++    }
++    return GPUE_HC_MIX_OFF;
++}
++
++static int ggml_cuda_gpue_next_real(const ggml_cgraph * cgraph, int j) {
++    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
++        ++j;
++    }
++    return j;
++}
++
++struct ggml_cuda_gpue_hc_down_match {
++    int                 last = 0;  // index of the UNARY
++    const ggml_tensor * w    = nullptr;
++    const ggml_tensor * x    = nullptr;
++    ggml_tensor *       both = nullptr;
++    ggml_tensor *       act  = nullptr;
++};
++
++// MUL_MAT(w, x) -> SCALE -> [views] -> SILU of the SCALE's first rows. Nothing here depends on the number of tokens.
++static bool ggml_cuda_gpue_match_hc_down(const ggml_cgraph * cgraph, int i, ggml_cuda_gpue_hc_down_match & m) {
++    const ggml_tensor * mm = cgraph->nodes[i];
++    if (mm->op != GGML_OP_MUL_MAT) {
++        return false;
++    }
++    const int is = ggml_cuda_gpue_next_real(cgraph, i + 1);
++    if (is >= cgraph->n_nodes || cgraph->nodes[is]->op != GGML_OP_SCALE || cgraph->nodes[is]->src[0] != mm) {
++        return false;
++    }
++    const int iu = ggml_cuda_gpue_next_real(cgraph, is + 1);
++    if (iu >= cgraph->n_nodes || cgraph->nodes[iu]->op != GGML_OP_UNARY || ggml_get_unary_op(cgraph->nodes[iu]) != GGML_UNARY_OP_SILU) {
++        return false;
++    }
++    ggml_tensor *       scale = cgraph->nodes[is];
++    ggml_tensor *       unary = cgraph->nodes[iu];
++    const ggml_tensor * lo    = unary->src[0];
++    if (lo != scale && !(lo->op == GGML_OP_VIEW && lo->view_src == scale && lo->view_offs == 0 && lo->nb[1] == scale->nb[1])) {
++        return false;
++    }
++
++    const int     idxs[3] = { i, is, iu };
++    const ggml_op ops[3]  = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
++    const int     outs[2] = { is, iu };
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 2)) {
++        return false;
++    }
++
++    const ggml_tensor * w = mm->src[0];
++    const ggml_tensor * x = mm->src[1];
++    if (!ggml_cuda_gpue_hc_weight_supported(w) || w->ne[2] != 1 || w->ne[3] != 1 || w->ne[0] % 32 != 0 ||
++        w->nb[1] != ggml_row_size(w->type, w->ne[0]) || ggml_get_src_scale(mm, 0) != nullptr ||
++        x->type != GGML_TYPE_F32 || x->ne[0] != w->ne[0] || x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
++        mm->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 || unary->type != GGML_TYPE_F32 ||
++        scale->ne[0] != w->ne[1] || scale->nb[0] != sizeof(float) || unary->nb[0] != sizeof(float) ||
++        lo->ne[0] > scale->ne[0] || lo->ne[1] != scale->ne[1] || lo->ne[2] != 1 || lo->ne[3] != 1 ||
++        ggml_get_op_params_f32(scale, 1) != 0.0f) {
++        return false;
++    }
++
++    m.last = iu;
++    m.w    = w;
++    m.x    = x;
++    m.both = scale;
++    m.act  = unary;
++    return true;
++}
++
++struct ggml_cuda_gpue_hc_up_match {
++    int                 last = 0;  // index of the DSV4_HC_PRE
++    const ggml_tensor * w    = nullptr;
++    const ggml_tensor * act  = nullptr;
++    const ggml_tensor * x    = nullptr;
++    ggml_tensor *       dst  = nullptr;
++};
++
++// MUL_MAT(w, act) -> [its reshape] -> gated DSV4_HC_PRE. Nothing here depends on the number of tokens.
++static bool ggml_cuda_gpue_match_hc_up(const ggml_cgraph * cgraph, int i, ggml_cuda_gpue_hc_up_match & m) {
++    const ggml_tensor * mm = cgraph->nodes[i];
++    if (mm->op != GGML_OP_MUL_MAT) {
++        return false;
++    }
++    const int ip = ggml_cuda_gpue_next_real(cgraph, i + 1);
++    if (ip >= cgraph->n_nodes || ip > i + 2 || cgraph->nodes[ip]->op != GGML_OP_DSV4_HC_PRE ||
++        ggml_get_op_params_i32(cgraph->nodes[ip], 1) == 0) {
++        return false;
++    }
++    ggml_tensor *       pre  = cgraph->nodes[ip];
++    const ggml_tensor * gate = pre->src[1];
++
++    int     idxs[3];
++    ggml_op ops[3];
++    int     n = 0;
++    idxs[n]  = i;
++    ops[n++] = GGML_OP_MUL_MAT;
++    if (gate != mm) {
++        // the gate as [n_embd, hc, n_tokens]: one reshape of the MUL_MAT, the node between the two
++        if (ip != i + 2 || cgraph->nodes[i + 1] != gate || gate->op != GGML_OP_RESHAPE || gate->src[0] != mm) {
++            return false;
++        }
++        idxs[n]  = i + 1;
++        ops[n++] = GGML_OP_RESHAPE;
++    } else if (ip != i + 1) {
++        return false;
++    }
++    idxs[n]  = ip;
++    ops[n++] = GGML_OP_DSV4_HC_PRE;
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, &ip, 1)) {
++        return false;
++    }
++
++    const ggml_tensor * w   = mm->src[0];
++    const ggml_tensor * act = mm->src[1];
++    const ggml_tensor * x   = pre->src[0];
++    if (!ggml_cuda_gpue_hc_weight_supported(w) || w->ne[2] != 1 || w->ne[3] != 1 ||
++        w->nb[1] != ggml_row_size(w->type, w->ne[0]) || ggml_get_src_scale(mm, 0) != nullptr ||
++        act->type != GGML_TYPE_F32 || act->ne[0] != w->ne[0] || act->ne[2] != 1 || act->ne[3] != 1 || act->nb[0] != sizeof(float) ||
++        mm->type != GGML_TYPE_F32 || pre->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
++        x->nb[0] != sizeof(float) || pre->nb[0] != sizeof(float) || x->ne[3] != 1 ||
++        w->ne[1] != x->ne[0] * x->ne[1] || pre->ne[0] != x->ne[0] || w->ne[0] % 4 != 0 || x->ne[1] > 32 ||
++        gate->ne[0] != x->ne[0] || gate->ne[1] != x->ne[1]) {
++        return false;
++    }
++
++    m.last = ip;
++    m.w    = w;
++    m.act  = act;
++    m.x    = x;
++    m.dst  = pre;
++    return true;
++}
++
++// (as the kernels that read one vector at a time: a few tokens only)
++static constexpr int64_t GGML_CUDA_GPUE_HC_MAX_TOKENS = 4;
++
++static int ggml_cuda_try_fuse_gpue_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    const ggml_cuda_gpue_hc_mix_off off = ggml_cuda_gpue_hc_mix_state();
++    if (off == GPUE_HC_MIX_OFF || !cuda_ctx->stream_context().concurrent_events.empty()) {
++        return 0;
++    }
++
++    ggml_cuda_gpue_hc_down_match down;
++    if (off != GPUE_HC_MIX_NO_DOWN && ggml_cuda_gpue_match_hc_down(cgraph, i, down)) {
++        const int64_t n_tokens = down.x->ne[1];
++        if (n_tokens > GGML_CUDA_GPUE_HC_MAX_TOKENS || down.both->ne[1] != n_tokens || down.act->ne[1] != n_tokens ||
++            down.w->data == nullptr || down.x->data == nullptr || down.both->data == nullptr || down.act->data == nullptr) {
++            return 0;
++        }
++        // the activation on the SCALE's own rows is fine (the same places); any other overlap is not
++        const bool same = down.act->data == down.both->data && down.act->ne[0] == down.both->ne[0] && down.act->nb[1] == down.both->nb[1];
++        if ((!same && ggml_cuda_tensors_overlap(down.act, down.both)) ||
++            ggml_cuda_tensors_overlap(down.x, down.both) || ggml_cuda_tensors_overlap(down.x, down.act) ||
++            ggml_cuda_tensors_overlap(down.w, down.both) || ggml_cuda_tensors_overlap(down.w, down.act)) {
++            return 0;
++        }
++        ggml_cuda_op_gpue_hc_down(*cuda_ctx, down.w, down.x, down.both, down.act, ggml_get_op_params_f32(down.both, 0));
++        return down.last - i;
++    }
++
++    ggml_cuda_gpue_hc_up_match up;
++    if (off != GPUE_HC_MIX_NO_UP && ggml_cuda_gpue_match_hc_up(cgraph, i, up)) {
++        const int64_t n_tokens = up.x->ne[2];
++        if (n_tokens > GGML_CUDA_GPUE_HC_MAX_TOKENS || up.act->ne[1] != n_tokens || up.dst->ne[1] != n_tokens ||
++            up.w->data == nullptr || up.act->data == nullptr || up.x->data == nullptr || up.dst->data == nullptr) {
++            return 0;
++        }
++        if (ggml_cuda_tensors_overlap(up.act, up.dst) || ggml_cuda_tensors_overlap(up.x, up.dst) ||
++            ggml_cuda_tensors_overlap(up.w, up.dst)) {
++            return 0;
++        }
++        ggml_cuda_op_gpue_hc_up_pre(*cuda_ctx, up.w, up.act, up.x, up.dst, ggml_get_op_params_f32(up.dst, 0));
++        return up.last - i;
++    }
++
++    return 0;
++}
++
++// what the two kernels read stays in place until their last node (called from graph_optimize)
++static void ggml_cuda_gpue_hc_mix_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
++    const ggml_cuda_gpue_hc_mix_off off = ggml_cuda_gpue_hc_mix_state();
++    if (off == GPUE_HC_MIX_OFF) {
++        return;
++    }
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
++            continue;
++        }
++        ggml_cuda_gpue_hc_down_match down;
++        if (off != GPUE_HC_MIX_NO_DOWN && ggml_cuda_gpue_match_hc_down(cgraph, i, down)) {
++            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(down.x), down.act);
++            // (the SCALE's rows are written by the kernel that stands for the MUL_MAT: not on its inputs)
++            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(down.x), down.both);
++            continue;
++        }
++        ggml_cuda_gpue_hc_up_match up;
++        if (off != GPUE_HC_MIX_NO_UP && ggml_cuda_gpue_match_hc_up(cgraph, i, up)) {
++            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(up.act), up.dst);
++        }
++    }
++}
++
++
+ // try and fuse nodes and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+@@ -2672,6 +2890,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         }
+     }
+ 
++    if (node->op == GGML_OP_MUL_MAT) {
++        if (int n = ggml_cuda_try_fuse_gpue_hc_mix(cuda_ctx, cgraph, i)) {
++            return n;
++        }
++    }
++
+     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
+     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
+ 
+@@ -3227,6 +3451,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
+         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+     }
++    ggml_cuda_gpue_hc_mix_add_alloc_deps(cgraph, params);
+     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
+         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
+             continue;
+diff --git a/ggml/src/ggml-cuda/gpue-hc-mix.cu b/ggml/src/ggml-cuda/gpue-hc-mix.cu
+new file mode 100644
+index 0000000..ed53631
+--- /dev/null
++++ b/ggml/src/ggml-cuda/gpue-hc-mix.cu
+@@ -0,0 +1,258 @@
++#include "gpue-hc-mix.cuh"
++
++// (as GGML_CUDA_GPUE_HC_MAX_TOKENS in fusion.cu: the tokens of one step, their sums kept side by side)
++#define GPUE_HC_MAX_TOKENS 4
++
++// Four values of a weight row from column j (a multiple of 4).
++//
++// The threads of a warp take columns next to each other, so that one warp reads one stretch of the row at
++// a time. (A thread that reads a stretch of its own makes the warp ask for 32 places at every step: on a
++// card that was twice as slow as the single kernels.) A row is read once for all the tokens of the step.
++struct gpue_w4 {
++    float v0, v1, v2, v3;
++    __device__ __forceinline__ float dot(const float * x) const {
++        return v0*x[0] + v1*x[1] + v2*x[2] + v3*x[3];
++    }
++};
++
++struct gpue_w_f32 {
++    static __device__ __forceinline__ gpue_w4 get4(const char * row, int j) {
++        const float * w = (const float *) row + j;
++        return { w[0], w[1], w[2], w[3] };
++    }
++};
++
++struct gpue_w_f16 {
++    static __device__ __forceinline__ gpue_w4 get4(const char * row, int j) {
++        const half * w = (const half *) row + j;
++        return { __half2float(w[0]), __half2float(w[1]), __half2float(w[2]), __half2float(w[3]) };
++    }
++};
++
++struct gpue_w_bf16 {
++    // (the 16 bits are the upper half of the float)
++    static __device__ __forceinline__ float value(uint16_t bits) {
++        return __uint_as_float((uint32_t) bits << 16);
++    }
++    static __device__ __forceinline__ gpue_w4 get4(const char * row, int j) {
++        const uint16_t * w = (const uint16_t *) row + j;
++        return { value(w[0]), value(w[1]), value(w[2]), value(w[3]) };
++    }
++};
++
++struct gpue_w_q8 {
++    static __device__ __forceinline__ gpue_w4 get4(const char * row, int j) {
++        const block_q8_0 * b = (const block_q8_0 *) row + j/QK8_0;
++        const int8_t     * q = b->qs + j % QK8_0;
++        const float        d = __half2float(b->d);
++        return { d * (float) q[0], d * (float) q[1], d * (float) q[2], d * (float) q[3] };
++    }
++};
++
++// One block per output row, for all the tokens of the step.
++template <typename W>
++static __global__ void gpue_hc_down(
++        const char  * w,
++        const float * x,
++        float       * both,
++        float       * act,
++        const int     n_in,       // a multiple of 4
++        const int     n_lo,
++        const int     n_tokens,   // at most GPUE_HC_MAX_TOKENS
++        const int64_t row_bytes,
++        const int64_t sx,         // floats from one token of x to the next
++        const int64_t sb,
++        const int64_t sa,
++        const float   scale) {
++    ggml_cuda_pdl_lc();
++    const int row = blockIdx.x;
++    ggml_cuda_pdl_sync();
++
++    const char * wr = w + (int64_t) row * row_bytes;
++
++    float sum[GPUE_HC_MAX_TOKENS] = { 0.0f, 0.0f, 0.0f, 0.0f };
++    for (int j = 4*threadIdx.x; j < n_in; j += 4*blockDim.x) {
++        const gpue_w4 w4 = W::get4(wr, j);
++        for (int it = 0; it < n_tokens; ++it) {
++            sum[it] += w4.dot(x + (int64_t) it * sx + j);
++        }
++    }
++
++    __shared__ float part[GPUE_HC_MAX_TOKENS][32];
++    for (int it = 0; it < n_tokens; ++it) {
++        const float s = warp_reduce_sum(sum[it]);
++        if (threadIdx.x % WARP_SIZE == 0) {
++            part[it][threadIdx.x / WARP_SIZE] = s;
++        }
++    }
++    __syncthreads();
++    // (thread `it` finishes token `it`)
++    const int it = threadIdx.x;
++    if (it >= n_tokens) {
++        return;
++    }
++    const int n_warps = blockDim.x / WARP_SIZE;
++    float total = 0.0f;
++    for (int i = 0; i < n_warps; ++i) {
++        total += part[it][i];
++    }
++
++    const float v = scale * total;
++    if (both != nullptr) {
++        both[row + (int64_t) it * sb] = v;
++    }
++    if (row < n_lo) {
++        act[row + (int64_t) it * sa] = v / (1.0f + expf(-v));
++    }
++}
++
++// One block per output value, one warp per stream, for all the tokens of the step: the stream's gates, then
++// the gated streams' sum.
++template <typename W>
++static __global__ void gpue_hc_up_pre(
++        const char  * w,
++        const float * act,
++        const float * x,
++        float       * dst,
++        const int     n_embd,
++        const int     n_lo,       // a multiple of 4
++        const int     n_tokens,   // at most GPUE_HC_MAX_TOKENS
++        const int64_t row_bytes,
++        const int64_t sa,
++        const int64_t sx1,
++        const int64_t sx2,
++        const int64_t sd,
++        const float   scale) {
++    ggml_cuda_pdl_lc();
++    const int lane = threadIdx.x % WARP_SIZE;
++    const int c    = threadIdx.x / WARP_SIZE;
++    const int e    = blockIdx.x;
++    ggml_cuda_pdl_sync();
++
++    const char * wr = w + ((int64_t) e + (int64_t) c * n_embd) * row_bytes;
++
++    float gate[GPUE_HC_MAX_TOKENS] = { 0.0f, 0.0f, 0.0f, 0.0f };
++    for (int j = 4*lane; j < n_lo; j += 4*WARP_SIZE) {
++        const gpue_w4 w4 = W::get4(wr, j);
++        for (int it = 0; it < n_tokens; ++it) {
++            gate[it] += w4.dot(act + (int64_t) it * sa + j);
++        }
++    }
++
++    __shared__ float part[GPUE_HC_MAX_TOKENS][32];
++    for (int it = 0; it < n_tokens; ++it) {
++        const float g = warp_reduce_sum(gate[it]);
++        if (lane == 0) {
++            part[it][c] = x[e + (int64_t) c * sx1 + (int64_t) it * sx2] / (1.0f + expf(-g));
++        }
++    }
++    __syncthreads();
++    // (thread `it` finishes token `it`)
++    const int it = threadIdx.x;
++    if (it >= n_tokens) {
++        return;
++    }
++    const int hc = blockDim.x / WARP_SIZE;
++    float acc = 0.0f;
++    for (int i = 0; i < hc; ++i) {
++        acc += part[it][i];
++    }
++    dst[e + (int64_t) it * sd] = scale * acc;
++}
++
++bool ggml_cuda_gpue_hc_weight_supported(const ggml_tensor * w) {
++    switch (w->type) {
++        case GGML_TYPE_F32:
++        case GGML_TYPE_F16:
++        case GGML_TYPE_BF16:
++            return true;
++        case GGML_TYPE_Q8_0:
++            return w->ne[0] % QK8_0 == 0;
++        default:
++            return false;
++    }
++}
++
++void ggml_cuda_op_gpue_hc_down(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
++        ggml_tensor * both, ggml_tensor * act, float scale) {
++    const int64_t n_in     = w->ne[0];
++    const int64_t n_out    = w->ne[1];
++    const int64_t n_tokens = x->ne[1];
++    const int64_t n_lo     = act->ne[0];
++
++    GGML_ASSERT(n_in % 4 == 0 && x->ne[0] == n_in && n_lo <= n_out && n_tokens >= 1 && n_tokens <= GPUE_HC_MAX_TOKENS);
++
++    const bool act_is_both = act->data == both->data;
++
++    const dim3 block_dims(256, 1, 1);
++    const dim3 grid_dims(n_out, 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    const char  * wd = (const char *) w->data;
++    const float * xd = (const float *) x->data;
++    float       * bd = act_is_both ? nullptr : (float *) both->data;
++    float       * ad = (float *) act->data;
++    const int64_t row_bytes = (int64_t) w->nb[1];
++    const int64_t sx = (int64_t) (x->nb[1] / sizeof(float));
++    const int64_t sb = (int64_t) (both->nb[1] / sizeof(float));
++    const int64_t sa = (int64_t) (act->nb[1] / sizeof(float));
++
++    switch (w->type) {
++        case GGML_TYPE_F32:
++            ggml_cuda_kernel_launch(gpue_hc_down<gpue_w_f32>, launch_params, wd, xd, bd, ad, (int) n_in, (int) n_lo, (int) n_tokens, row_bytes, sx, sb, sa, scale);
++            break;
++        case GGML_TYPE_F16:
++            ggml_cuda_kernel_launch(gpue_hc_down<gpue_w_f16>, launch_params, wd, xd, bd, ad, (int) n_in, (int) n_lo, (int) n_tokens, row_bytes, sx, sb, sa, scale);
++            break;
++        case GGML_TYPE_BF16:
++            ggml_cuda_kernel_launch(gpue_hc_down<gpue_w_bf16>, launch_params, wd, xd, bd, ad, (int) n_in, (int) n_lo, (int) n_tokens, row_bytes, sx, sb, sa, scale);
++            break;
++        case GGML_TYPE_Q8_0:
++            ggml_cuda_kernel_launch(gpue_hc_down<gpue_w_q8>, launch_params, wd, xd, bd, ad, (int) n_in, (int) n_lo, (int) n_tokens, row_bytes, sx, sb, sa, scale);
++            break;
++        default:
++            GGML_ABORT("unsupported type: %s", ggml_type_name(w->type));
++    }
++}
++
++void ggml_cuda_op_gpue_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * act,
++        const ggml_tensor * x, ggml_tensor * dst, float scale) {
++    const int64_t n_lo     = w->ne[0];
++    const int64_t n_embd   = x->ne[0];
++    const int64_t hc       = x->ne[1];
++    const int64_t n_tokens = x->ne[2];
++
++    GGML_ASSERT(w->ne[1] == n_embd * hc && act->ne[0] == n_lo && act->ne[1] == n_tokens);
++    GGML_ASSERT(n_lo % 4 == 0 && hc >= 1 && hc <= 32 && n_tokens >= 1 && n_tokens <= GPUE_HC_MAX_TOKENS);
++
++    const dim3 block_dims(hc * WARP_SIZE, 1, 1);
++    const dim3 grid_dims(n_embd, 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    const char  * wd = (const char *) w->data;
++    const float * ad = (const float *) act->data;
++    const float * xd = (const float *) x->data;
++    float       * dd = (float *) dst->data;
++    const int64_t row_bytes = (int64_t) w->nb[1];
++    const int64_t sa  = (int64_t) (act->nb[1] / sizeof(float));
++    const int64_t sx1 = (int64_t) (x->nb[1] / sizeof(float));
++    const int64_t sx2 = (int64_t) (x->nb[2] / sizeof(float));
++    const int64_t sd  = (int64_t) (dst->nb[1] / sizeof(float));
++
++    switch (w->type) {
++        case GGML_TYPE_F32:
++            ggml_cuda_kernel_launch(gpue_hc_up_pre<gpue_w_f32>, launch_params, wd, ad, xd, dd, (int) n_embd, (int) n_lo, (int) n_tokens, row_bytes, sa, sx1, sx2, sd, scale);
++            break;
++        case GGML_TYPE_F16:
++            ggml_cuda_kernel_launch(gpue_hc_up_pre<gpue_w_f16>, launch_params, wd, ad, xd, dd, (int) n_embd, (int) n_lo, (int) n_tokens, row_bytes, sa, sx1, sx2, sd, scale);
++            break;
++        case GGML_TYPE_BF16:
++            ggml_cuda_kernel_launch(gpue_hc_up_pre<gpue_w_bf16>, launch_params, wd, ad, xd, dd, (int) n_embd, (int) n_lo, (int) n_tokens, row_bytes, sa, sx1, sx2, sd, scale);
++            break;
++        case GGML_TYPE_Q8_0:
++            ggml_cuda_kernel_launch(gpue_hc_up_pre<gpue_w_q8>, launch_params, wd, ad, xd, dd, (int) n_embd, (int) n_lo, (int) n_tokens, row_bytes, sa, sx1, sx2, sd, scale);
++            break;
++        default:
++            GGML_ABORT("unsupported type: %s", ggml_type_name(w->type));
++    }
++}
+diff --git a/ggml/src/ggml-cuda/gpue-hc-mix.cuh b/ggml/src/ggml-cuda/gpue-hc-mix.cuh
+new file mode 100644
+index 0000000..e822909
+--- /dev/null
++++ b/ggml/src/ggml-cuda/gpue-hc-mix.cuh
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include "common.cuh"
++#include "ggml.h"
++
++// GPUEnsemble: the hyper-connection mix of qwen4exp in two kernels where six ran.
++//
++//   down:   both = scale * (W_down * xn)            the MUL_MAT and the SCALE
++//           act  = silu(both[0 .. n_lo))            the UNARY behind them
++//   up/pre: gate = W_up * act                       the second MUL_MAT (never stored)
++//           dst  = scale * sum over the streams of x * sigmoid(gate)     the gated DSV4_HC_PRE
++//
++// The weights are F32, F16, BF16 or Q8_0; every other tensor is F32. `act_is_both`: the UNARY was placed
++// on the SCALE's own rows, so only the activation is kept.
++
++bool ggml_cuda_gpue_hc_weight_supported(const ggml_tensor * w);
++
++void ggml_cuda_op_gpue_hc_down(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
++        ggml_tensor * both, ggml_tensor * act, float scale);
++
++void ggml_cuda_op_gpue_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * act,
++        const ggml_tensor * x, ggml_tensor * dst, float scale);

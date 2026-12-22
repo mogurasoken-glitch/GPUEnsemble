@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 
-from . import cadenza as cadenza_mod, chatstore, gate, preview, runaway, thinking, web
+from . import cadenza as cadenza_mod, chatstore, gate, preview, runaway, thinking, voice, web
 
 CHAT_PATHS = ("/v1/chat/completions", "/chat/completions")
 PAGE_PATHS = ("/", "/index.html")  # the page here only when the server behind has none (``root``)
@@ -805,6 +805,15 @@ class _Handler(BaseHTTPRequestHandler):
             if answer is not None:
                 self._json(*answer)
                 return
+        if path == voice.PREFIX or path.startswith(voice.PREFIX + "/"):
+            code, kind, data = voice.handle(voice.service(front.home), self.command, path, self._body(),
+                                            self.client_address[0])
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path == chatstore.PREFIX or path.startswith(chatstore.PREFIX + "/"):
             answer = chatstore.handle(front.chats, self.command, path, self._body(), self.client_address[0])
             if answer is not None:

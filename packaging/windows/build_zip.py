@@ -205,23 +205,24 @@ def fetch_python(cache: str) -> str:
 
 # What README.txt says about the engine folder, when the zip has one.
 README_ENGINE = """
-独自エンジン（ベータ）
---------------------
-engine フォルダは GPUEnsemble の独自エンジン（gpue-server）です。gpt-oss のモデルを
-NVIDIA のカードで動かし、エキスパートの多くを RAM に置くときに長いプロンプトを
-llama.cpp より速く読みます。アプリでは、gpt-oss のモデルを選ぶとホームに「エンジン」の
-切り替えが出ます（最初は独自エンジン。動かせなかったときは自動で llama.cpp で起動します）。
-コマンドでは
-  gpuensemble.cmd up --model gpt-oss-120b --engine auto
+Legato エンジン（ベータ）
+------------------------
+engine フォルダは GPUEnsemble の独自エンジン「Legato エンジン」（gpue-server）です。
+NVIDIA のカードで、gpt-oss、Qwen3.5 / 3.6、Qwen4-35B-A3B などのモデルを動かします。
+開発機（8 GB のカード 2 枚）では、測ったモデルすべてで llama.cpp より速く答えました。
+アプリでは、動かせるモデルを選ぶとホームに「エンジン」の切り替えが出ます（最初は
+Legato エンジン。動かせなかったときは自動で llama.cpp で起動します）。コマンドでは
+  gpuensemble.cmd up --model gpt-oss-20b --engine auto
 と起動します（動かせないモデルや PC では、いつもの llama.cpp で起動します）。チャット画面と
 長い会話の引き継ぎも使えます。Start GPUEnsemble.cmd は今までどおり llama.cpp で動かします。
 
-Our own engine (beta): the engine folder holds gpue-server, which runs gpt-oss models on NVIDIA
-cards and reads long prompts faster than llama.cpp when most experts stay in RAM. In the app, Home
-shows an Engine choice for gpt-oss models (the own engine at first; llama.cpp takes over when it
-does not start). On the command line: gpuensemble.cmd up --model gpt-oss-120b --engine auto
-(other models and PCs fall back to llama.cpp). It has a chat page, and long chats are carried on.
-Start GPUEnsemble.cmd keeps using llama.cpp.
+Legato engine (beta): the engine folder holds gpue-server, GPUEnsemble's own engine. It runs
+gpt-oss, Qwen3.5 / 3.6, Qwen4-35B-A3B and other models on NVIDIA cards; on the development PC
+(two 8 GB cards) it answered faster than llama.cpp on every model measured. In the app, Home
+shows an Engine choice for the models it can run (the Legato engine at first; llama.cpp takes
+over when it does not start). On the command line: gpuensemble.cmd up --model gpt-oss-20b
+--engine auto (other models and PCs fall back to llama.cpp). It has a chat page, and long chats
+are carried on. Start GPUEnsemble.cmd keeps using llama.cpp.
 
 """
 

@@ -229,11 +229,12 @@ class DebateTest(unittest.TestCase):
         self.assertEqual(debate.model_name("/m/x/gpt-oss-20b-MXFP4.gguf"), "gpt-oss-20b-MXFP4")
         self.assertEqual(debate.model_name("qwen3.5-9b"), "qwen3.5-9b")
 
-    def live(self, lines, reactions, speeds, n_lines=3, t=None):
+    def live(self, lines, reactions, speeds, n_lines=3, t=None, live_kw=None, on_text=None):
         """A live chat over fake streaming servers: ``lines[port]`` its lines in order, ``reactions[port]`` its
         reactions in order, ``speeds[port]`` seconds per piece (2 characters)."""
         import time as _t
         calls = []
+        self.systems = []
         lock = threading.Lock()
         it = {p: iter(v) for p, v in lines.items()}
         rt = {p: iter(reactions.get(p, [])) for p in lines}
@@ -242,6 +243,7 @@ class DebateTest(unittest.TestCase):
             react = body["max_tokens"] == debate.REACT_TOKENS
             with lock:
                 calls.append((port, react, body["messages"][1]["content"]))
+                self.systems.append((port, body["messages"][0]["content"]))
                 text = next(rt[port], "PASS") if react else next(it[port], "うん。")
             for i in range(0, len(text), 2):
                 _t.sleep(0.0 if react else speeds[port])
@@ -262,9 +264,9 @@ class DebateTest(unittest.TestCase):
         o = conductor.Orchestra(t or team(), post=lambda port, body: {}, post_stream=post_stream)
         streamed = []
         with mock.patch.object(debate, "LAST_SPEAKER_WAIT", 0.5), mock.patch.object(debate, "PER_LINE_WAIT", 0.0):
-            out = debate.Live(o, rng=Zero()).run(
+            out = debate.Live(o, rng=Zero(), **(live_kw or {})).run(
                 {"messages": [{"role": "user", "content": "最近ハマってることある？"}], "lines": n_lines},
-                on_text=streamed.append)
+                on_text=on_text(streamed) if on_text else streamed.append)
         return out, "".join(streamed), calls
 
     def test_live_overlap_the_fast_one_talks_and_the_slow_one_gives_way(self):
@@ -306,6 +308,183 @@ class DebateTest(unittest.TestCase):
             reactions={}, speeds={9000: 0.005, 9001: 1.0, 9002: 1.0}, n_lines=3)
         self.assertIn("俺は鍋派だな。寒い日は最高。", text)
         self.assertNotIn("味噌鍋", text)
+
+    def test_live_user_joins_in_while_a_model_talks(self):
+        timer = threading.Timer(0.4, lambda: debate.INBOX.put("ちょっと待って、俺は寿司派だよ"))
+        timer.start()
+        try:
+            out, text, calls = self.live(
+                lines={9000: ["私は鍋が好きなんだ。冬はやっぱり鍋で、毎週末みんなで囲んでいるよ、本当に長い話になるけどね。"] * 9,
+                       9001: ["いいね。"] * 9, 9002: ["へえ。"] * 9},
+                reactions={}, speeds={9000: 0.03, 9001: 1.0, 9002: 1.0}, n_lines=3)
+        finally:
+            timer.cancel()
+        # the line stopped where the user came in
+        first = text.index("**🙋 あなた**")
+        self.assertEqual(text[first - 3:first], "—\n\n")
+        self.assertNotIn("本当に長い話", text[:first])
+        self.assertIn("**🙋 あなた**\nちょっと待って、俺は寿司派だよ\n", text)
+        after = [c for p, react, c in calls if not react and "The user just joined in" in c]
+        self.assertTrue(after and "寿司派" in after[0])
+        info = out["x_conductor"]["chat"]
+        self.assertEqual(info["user_joined"], 1)
+        self.assertEqual(info["lines"], 3 + debate.USER_EXTRA_LINES)  # the chat goes on after the user
+        self.assertFalse(debate.INBOX.put("もう終わった"))  # closed when the chat ends
+
+    def test_endless_chat_turns_to_the_user_and_closes_when_nobody_joins(self):
+        lines = {9000: ["俺は鍋派だ。"] * 30, 9001: ["いいね。"] * 30, 9002: ["へえ。"] * 30}
+        with mock.patch.object(debate, "USER_TURN_EVERY", 2), mock.patch.object(debate, "USER_TURN_WAIT", 0.2), \
+                mock.patch.object(debate, "ENDLESS_QUIET_LINES", 6), mock.patch.object(debate, "PACE_GAP", 0.0), \
+                mock.patch.object(debate, "READ_CHARS_PER_SECOND", 1000.0):
+            out, text, calls = self.live(lines=lines, reactions={}, speeds={9000: 0.005, 9001: 0.01, 9002: 0.02},
+                                         n_lines=3, live_kw={"endless": True, "pace": True})
+        info = out["x_conductor"]["chat"]
+        self.assertTrue(info["endless"])
+        self.assertEqual(info["lines"], 7)  # 6 quiet lines, then the conductor closes
+        self.assertGreaterEqual(info["turns_to_user"], 2)
+        self.assertIn("（あなたの番です。だまっていると続きます）", text)
+        self.assertTrue(any("short question to the user" in c for p, react, c in calls if not react))
+        self.assertTrue(text.rstrip().endswith("俺は鍋派だ。"))
+
+    def test_a_model_asks_another_by_name_and_that_one_answers_next(self):
+        # by its nickname (クー for the conductor qwen3.5-9b), not its model name
+        lines = {9000: ["寒いね。"] * 9, 9001: ["鍋がいいな。クーはどう？"] * 9, 9002: ["俺は寄せ鍋。"] * 9}
+        with mock.patch.object(debate, "NAME_PASS_SHARE", 1.0):
+            out, text, calls = self.live(lines=lines, reactions={}, speeds={9000: 0.05, 9001: 0.005, 9002: 0.03},
+                                         n_lines=5)
+        asks = [c for p, react, c in calls if not react and "short question to クー" in c]
+        self.assertTrue(asks)
+        # gpt-oss-20b (fastest) asked the conductor (slowest) by name: the next line is the conductor's
+        self.assertIn("クーはどう？\n\n**💬 qwen3.5-9b**", text)
+        self.assertTrue(any("just asked you by name" in c for p, react, c in calls if p == 9000 and not react))
+
+    def test_nicknames_instead_of_model_names(self):
+        # 2026-12-21: 「毎回モデル名を読み上げるのが気になるのであだ名を勝手につける」
+        names = ["qwen4-35b-a3b", "muse-glimmer-1.5-30b-chips-abliterated-ud-q4-k-xl", "qwen3.5-9b",
+                 "gpt-oss-20b", "qwen3.8-27b", "some-model"]
+        nick = debate.nicknames(names)
+        self.assertEqual([nick[n] for n in names[:4]], ["クーヨン", "ミュー", "クー", "ジピ"])
+        self.assertEqual(len(set(nick.values())), len(names))  # the second Qwen and the unknown one: from the pool
+        self.assertEqual(nick, debate.nicknames(names))  # the same team, the same names
+        self.assertEqual(debate.nicknames(["gpt-oss-20b"], ja=False), {"gpt-oss-20b": "Gippy"})
+        lines = {9000: ["寒いね。"] * 4, 9001: ["鍋がいいな。"] * 4, 9002: ["俺は寄せ鍋。"] * 4}
+        out, text, calls = self.live(lines=lines, reactions={}, speeds={9000: 0.05, 9001: 0.005, 9002: 0.03},
+                                     n_lines=3)
+        prompts = [c for p, react, c in calls if not react]
+        self.assertTrue(prompts)
+        for c in prompts:  # the others see each speaker by nickname only
+            self.assertNotIn("gpt-oss-20b:", c)
+        self.assertTrue(any("ジピ: " in c for c in prompts))
+
+    def test_the_user_turn_note_changes(self):
+        self.assertGreater(len(set(debate.USER_TURN_NOTES)), 3)
+        self.assertGreater(len(set(debate.USER_ASKS)), 3)
+
+    def test_each_model_calls_itself_as_its_voicevox_character(self):
+        voices = {"qwen3-8b": "ずんだもん（ノーマル）", "gpt-oss-20b": "四国めたん（あまあま）"}
+        out, text, calls = self.live(lines={9000: ["寒いね。"] * 3, 9001: ["鍋。"] * 3, 9002: ["へえ。"] * 3},
+                                     reactions={}, speeds={9000: 0.005, 9001: 0.01, 9002: 0.02}, n_lines=2,
+                                     live_kw={"voices": voices})
+        system = dict(self.systems)
+        self.assertIn("「ボク」", system[9002])
+        self.assertIn("のだ", system[9002])
+        self.assertNotIn("ずんだもん", system[9002])  # the character's name is not given: models said it aloud
+        self.assertIn("「わたくし」", system[9001])
+        self.assertIn("俺 or 私", system[9000])  # no voice given: as before
+        self.assertEqual(debate.character_of("ずんだもん（ノーマル）"), "ずんだもん")
+        self.assertEqual(debate.voices_of({"a": "x", "b": 3}), {"a": "x"})
+        self.assertEqual(debate.voices_of("x"), {})
+
+    def test_leaked_english_reasoning_is_cut_in_a_japanese_chat(self):
+        self.assertEqual(debate.drop_notes("いいね、鍋だ。We are ChatGPT, etc.. The conversation: x", True), "いいね、鍋だ。")
+        self.assertEqual(debate.drop_notes("Need reply to user asking if fun. Provide opinion.", True), "")
+        self.assertEqual(debate.drop_notes("それな。The user wants more.", True), "それな。")
+        self.assertEqual(debate.drop_notes("GPU の話なら RTX がいいよ。", True), "GPU の話なら RTX がいいよ。")
+        self.assertEqual(debate.drop_notes("The user is right.", False), "The user is right.")  # English chats keep it
+
+    def test_voices_can_change_while_the_chat_runs(self):
+        box = debate.Inbox()
+        self.assertEqual(debate.handle_say(b'{"voices": {"a": "x"}}', "127.0.0.1", box)[0], 409)
+        box.open()
+        self.assertEqual(debate.handle_say(b'{"voices": {"a": "x"}}', "127.0.0.1", box), (200, {"ok": True}))
+        self.assertEqual(box.voices, {"a": "x"})
+        self.assertEqual(box.take(), [])
+
+    def test_endless_chat_stops_when_the_page_goes(self):
+        def failing(streamed):
+            def write(t):
+                if len(streamed) > 20:
+                    raise BrokenPipeError("the page closed")
+                streamed.append(t)
+            return write
+        lines = {9000: ["俺は鍋派だ。"] * 50, 9001: ["いいね。"] * 50, 9002: ["へえ。"] * 50}
+        out, text, calls = self.live(lines=lines, reactions={}, speeds={9000: 0.005, 9001: 0.01, 9002: 0.02},
+                                     live_kw={"endless": True}, on_text=failing)
+        info = out["x_conductor"]["chat"]
+        self.assertTrue(info["stopped_by_page"])
+        self.assertLess(info["lines"], 20)
+
+    def test_a_wait_notices_soon_that_the_page_has_gone(self):
+        """The page closes while the chat waits for the user's answer: the keepalive finds out within seconds,
+        not at the next line (E5 check 2026-12-15: up to 30 s late)."""
+        import time as _t
+        closed = threading.Event()
+
+        def keepalive():
+            if closed.is_set():
+                raise BrokenPipeError("the page closed")
+
+        def closing(streamed):
+            def write(t):
+                streamed.append(t)
+                if any(n in t for n in debate.USER_TURN_NOTES):
+                    closed.set()
+            return write
+        lines = {9000: ["俺は鍋派だ。"] * 30, 9001: ["いいね。"] * 30, 9002: ["へえ。"] * 30}
+        started = _t.monotonic()
+        with mock.patch.object(debate, "USER_TURN_EVERY", 2), mock.patch.object(debate, "USER_TURN_WAIT", 20.0), \
+                mock.patch.object(debate, "PROBE_EVERY", 0.2):
+            out, text, calls = self.live(lines=lines, reactions={}, speeds={9000: 0.005, 9001: 0.01, 9002: 0.02},
+                                         live_kw={"endless": True, "keepalive": keepalive}, on_text=closing)
+        self.assertLess(_t.monotonic() - started, 10.0)
+        self.assertTrue(out["x_conductor"]["chat"]["stopped_by_page"])
+        self.assertEqual(out["x_conductor"]["chat"]["turns_to_user"], 1)
+
+    def test_say_endpoint(self):
+        box = debate.Inbox()
+        self.assertEqual(debate.handle_say(b'{"text": "hi"}', "127.0.0.1", box)[0], 409)  # no chat running
+        box.open()
+        self.assertEqual(debate.handle_say(b'{"text": "hi"}', "192.168.1.9", box)[0], 403)
+        self.assertEqual(debate.handle_say(b'{"text": ""}', "127.0.0.1", box)[0], 400)
+        self.assertEqual(debate.handle_say(b'{"text": " hi "}', "::1", box), (200, {"ok": True}))
+        self.assertEqual(box.take(), ["hi"])
+        # the reading speed, alone or with words
+        self.assertEqual(debate.handle_say(b'{"cps": 4}', "127.0.0.1", box), (200, {"ok": True}))
+        self.assertEqual(box.cps, 4.0)
+        self.assertEqual(box.take(), [])
+        self.assertEqual(debate.handle_say(b'{"cps": 100}', "127.0.0.1", box)[0], 200)
+        self.assertEqual(box.cps, 40.0)
+        self.assertEqual(debate.handle_say(b'{"cps": -1}', "127.0.0.1", box)[0], 400)
+        self.assertEqual(debate.handle_say(b'{"cps": 0}', "127.0.0.1", box)[0], 200)
+        self.assertEqual(box.cps, 0.0)
+        box.close()
+        self.assertEqual(debate.handle_say(b'{"cps": 8}', "127.0.0.1", box)[0], 409)
+
+    def test_reading_pause_follows_the_speed(self):
+        long = "冬はやっぱり鍋がいちばんだと思うけど、寿司も捨てがたいし、ラーメンもいいよね。"  # 41 characters
+        lines = {9000: [long] * 9, 9001: [long] * 9, 9002: [long] * 9}
+        import time as _t
+        with mock.patch.object(debate, "PACE_GAP", 0.0):
+            t0 = _t.monotonic()
+            self.live(lines=lines, reactions={}, speeds={9000: 0.0, 9001: 0.0, 9002: 0.0}, n_lines=2,
+                      live_kw={"pace": True, "cps": 40.0})
+            paced = _t.monotonic() - t0
+            t0 = _t.monotonic()
+            self.live(lines=lines, reactions={}, speeds={9000: 0.0, 9001: 0.0, 9002: 0.0}, n_lines=2,
+                      live_kw={"pace": True, "cps": 0.0})
+            unpaced = _t.monotonic() - t0
+        self.assertGreater(paced - unpaced, 0.8)  # one pause of 41 characters at 40 a second (none after the last)
+        self.assertLess(paced - unpaced, 1.8)
 
     def test_live_backchannel_and_cut_in(self):
         out, text, calls = self.live(
@@ -415,7 +594,22 @@ class DebateTest(unittest.TestCase):
         self.assertIn("討論", PAGE)
         self.assertIn("雑談", PAGE)
         self.assertIn("企画会議", PAGE)
+        self.assertIn(debate.SAY_PATH, PAGE)
 
+
+
+class RepeatTest(unittest.TestCase):
+    def test_repeats_own_sentences(self) -> None:
+        own = ["俺もさっきまでただ待ってたんだよね。なんか話題ない？\nでも gpt-oss-20b のその声、実は結構落ち着いてる感じあるな。"]
+        self.assertTrue(debate.repeats("おっす、俺もさっきまでただ待ってて退屈だったんだ。", own))
+        self.assertTrue(debate.repeats("でも gpt のその声、実は結構落ち着いてる感じあるな。", own))
+        self.assertFalse(debate.repeats("仕事ってどんなことやってたの？", own))
+        self.assertFalse(debate.repeats("うん。", own))
+
+    def test_leaked_note_is_dropped(self) -> None:
+        self.assertEqual(debate.drop_notes("おっす！君はどう？\n\n(Note: No greeting repetition, short, ask question.)"),
+                         "おっす！君はどう？")
+        self.assertEqual(debate.drop_notes("ふつうの行。"), "ふつうの行。")
 
 if __name__ == "__main__":
     unittest.main()

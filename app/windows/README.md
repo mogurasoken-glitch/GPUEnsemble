@@ -50,8 +50,8 @@ and starts, stops and links them. The Windows zip carries it next to the launche
   passed as `--ctx N` (capped at the model's own limit). While running, Home shows the context from the
   `-c N` of the engine's `starting:` line. Not offered in Concerto mode.
 - Home has an Engine choice under Start for a model whose state entry says `own_engine` (this PC has a
-  gpue-server and the own engine runs that model: gpt-oss, and Qwen4-35B-A3B where this PC's cards hold most
-  of its experts and the rest stay in RAM): Own engine (the default) passes `--engine auto`,
+  gpue-server and the own engine runs that model: gpt-oss, Qwen3.5-9B and the like, and Qwen4-35B-A3B and
+  Qwen3.6-35B-A3B where this PC's cards hold most of the experts and the rest stay in RAM): Own engine (the default) passes `--engine auto`,
   llama.cpp (`"engine": "llama.cpp"` in `data\app-settings.json`) passes nothing. While running, Home shows
   "Engine: GPUEnsemble's own (beta)" once the engine says `note: beta: GPUEnsemble's own engine runs ...`.
   Not offered in Concerto mode.

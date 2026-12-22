@@ -50,7 +50,16 @@ from . import hub
 
 REPO = "ggml-org/llama.cpp"
 API = "https://api.github.com"
-DEFAULT_TAG = "b12375"  # measured on the development rig (CUDA 12.4, driver 560.94)
+# The release whose programs `setup` downloads. b12375 until 0.1.6. Not every tag of llama.cpp is a release
+# with programs: b13259, which the own engine was first measured on, is not (the releases go from b13171 to
+# b13263, 2026-12-15); b13263 differs from it only in the SYCL and Vulkan backends and a test.
+DEFAULT_TAG = "b13263"  # measured on the development rig (CUDA 12.4, driver 621.40)
+# The version of llama.cpp's RPC (how a main PC talks to the cards of another PC) in the releases GPUEnsemble
+# has pinned. Two PCs whose releases speak different versions cannot link: the main PC's llama.cpp stops with
+# "RPC server version mismatch" and its usage text. A release that is not listed (``setup --tag``): not known.
+RPC_PROTOCOLS = {"b12375": 10, "b13259": 11, "b13263": 11}
+# The release every GPUEnsemble before 0.1.7 installed (those versions do not tell a main PC theirs).
+TAG_BEFORE_0_1_7 = "b12375"
 CUDA_VERSION = "12.4"
 CUDA_MIN_DRIVER = {"win32": (551, 61), "linux": (550, 54)}
 VC_RUNTIME = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
@@ -161,20 +170,28 @@ def _asset_patterns(tag: str, platform: str, backend: str) -> list[str]:
 
 
 def release_assets(tag: str, opener: Callable = urllib.request.urlopen) -> tuple[str, list[Asset]]:
-    """(tag, assets) of a llama.cpp release; ``tag`` may be "latest"."""
-    path = "latest" if tag == "latest" else f"tags/{tag}"
-    req = hub._request(f"{API}/repos/{REPO}/releases/{path}", os.environ.get("GITHUB_TOKEN") or None,
+    """(tag, assets) of a llama.cpp release; ``tag`` may be "latest": the newest release named b<number> that
+    has files. (What GitHub calls the latest release is not one of them: the b releases are marked as
+    pre-releases, and on 2026-12-15 "latest" was v1.1.1 with a single file.)"""
+    path = "?per_page=30" if tag == "latest" else f"/tags/{tag}"
+    req = hub._request(f"{API}/repos/{REPO}/releases{path}", os.environ.get("GITHUB_TOKEN") or None,
                        headers={"Accept": "application/vnd.github+json"})
     try:
         with opener(req, timeout=60) as r:
             data = json.load(r)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            raise LookupError(f"llama.cpp has no release {tag}") from e
+            raise LookupError(f"llama.cpp has no release {tag} (not every tag has one: see its releases page)") from e
         if e.code in (403, 429):
             raise OSError("GitHub refused the request (hourly limit for anonymous use); "
                           "wait an hour or set GITHUB_TOKEN") from e
         raise
+    if tag == "latest":
+        builds = [d for d in data if isinstance(d, dict) and tag_number(str(d.get("tag_name"))) is not None
+                  and d.get("assets")] if isinstance(data, list) else []
+        if not builds:
+            raise LookupError("llama.cpp's newest releases have no build named b<number>")
+        data = max(builds, key=lambda d: tag_number(d["tag_name"]))
     assets = []
     for a in data.get("assets", []):
         digest = a.get("digest") or ""
@@ -321,6 +338,68 @@ def installed(root: str | None = None) -> Install | None:
         return None
     inst = Install(data["tag"], data["backend"], moved_with(data["folder"], root, "llama-server"), data.get("devices", []))
     return inst if os.path.exists(inst.server) else None
+
+
+def tag_number(tag: str) -> int | None:
+    """13263 for "b13263"; None for a name that is not a llama.cpp release number."""
+    m = re.fullmatch(r"b(\d+)", tag or "")
+    return int(m.group(1)) if m else None
+
+
+def outdated(tag: str) -> bool:
+    """Whether ``tag`` is a release older than the one this GPUEnsemble is measured with."""
+    have, want = tag_number(tag), tag_number(DEFAULT_TAG)
+    return have is not None and want is not None and have < want
+
+
+def rpc_protocol(tag: str) -> int | None:
+    """The RPC version llama.cpp ``tag`` speaks, when it is one of the releases GPUEnsemble has pinned."""
+    return RPC_PROTOCOLS.get(tag or "")
+
+
+def links_with(mine: str, theirs: str) -> bool | None:
+    """Whether a main PC on llama.cpp ``mine`` can use the cards of a PC on ``theirs``: False when the two
+    speak different RPC versions, True for the same release or the same known version, None when not known."""
+    if mine and mine == theirs:
+        return True
+    a, b = rpc_protocol(mine), rpc_protocol(theirs)
+    return None if a is None or b is None else a == b
+
+
+def running_tag(inst: "Install | None") -> str:
+    """The release ``current`` runs given what is installed now: ``DEFAULT_TAG`` when nothing is, or an
+    older release that it will replace."""
+    return DEFAULT_TAG if inst is None or outdated(inst.tag) else inst.tag
+
+
+def current(log: Callable[[str], None] | None = None, find: Callable | None = None,
+            install: Callable | None = None) -> "Install":
+    """The llama.cpp to run: the installed one, or a fresh install when there is none.
+
+    An install of an older release than ``DEFAULT_TAG`` (the folder of an earlier GPUEnsemble, carried over by
+    an update) is replaced first, with the same backend: this version's plans, arguments and estimates are
+    measured with ``DEFAULT_TAG``, and the PCs that link must run the same llama.cpp. The old folder stays on
+    the disk. When the download fails (no network), the old one is used and a note says what that means. A
+    newer release that the user chose with ``setup --tag`` is kept."""
+    log = log or (lambda s: print(s, file=sys.stderr, flush=True))
+    inst = (find or installed)()
+    install = install or setup
+    if inst is None:
+        return install(log=log)
+    if not outdated(inst.tag):
+        return inst
+    log(f"llama.cpp {inst.tag} is installed; this version of GPUEnsemble runs on {DEFAULT_TAG}: updating it")
+    try:
+        new = install(backend=inst.backend, log=log)
+        # (development PC, b12375 -> b13263: the first two starts warmed up for 103 s and 123 s instead of 2 s
+        # while the card's programs were built; from the third start it was as before)
+        log("note: the first start with the new llama.cpp takes a few minutes longer than usual (the programs "
+            "for the cards are prepared once)")
+        return new
+    except (OSError, LookupError) as e:
+        log(f"note: llama.cpp could not be updated ({e}); {inst.tag} is used for now. It cannot link with PCs "
+            f"that run {DEFAULT_TAG}, and speeds may differ from the estimates")
+        return inst
 
 
 def setup(tag: str = DEFAULT_TAG, backend: str = "auto", root: str | None = None, force: bool = False,

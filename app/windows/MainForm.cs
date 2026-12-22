@@ -20,6 +20,8 @@ namespace GPUEnsembleApp
 
         State? state;
         bool reading;
+        /// <summary>When the reading that runs began: the first one's line on Home counts the seconds.</summary>
+        DateTime readingSince;
         string readError = "";
 
         Page page = Page.Home;
@@ -199,7 +201,8 @@ namespace GPUEnsembleApp
             captureTimer.Tick += (s, e) => CaptureWhenRunning();
             startTimer.Tick += (s, e) =>
             {
-                if (server.State == RunState.Starting && page != Page.Log) foreach (var update in live.ToArray()) update();
+                if ((server.State == RunState.Starting || (reading && state == null)) && page != Page.Log)
+                    foreach (var update in live.ToArray()) update();
             };
             startTimer.Start();
 
@@ -230,7 +233,7 @@ namespace GPUEnsembleApp
                     Later(() => { if (!server.Running && !worker.Running && Lends && !exiting) worker.Start(); });
             });
             later.Tick += (s, e) => { later.Stop(); var a = laterAction; laterAction = null; a?.Invoke(); };
-            lookAgain.Tick += (s, e) => { if (Visible && !server.Running && !LendOnly && pull?.Running != true) ReadState(); };
+            lookAgain.Tick += (s, e) => { if (Visible && !server.Running && !LendOnly && pull?.Running != true && !reading) ReadState(teamOnly: false, quiet: true); };
             Load += (s, e) => Startup();
         }
 
@@ -554,17 +557,29 @@ namespace GPUEnsembleApp
         /// (<c>team-check</c>, about a second), not the whole state (30 s and more on the E5).</summary>
         void ReadTeam() => ReadState(teamOnly: true);
 
-        async void ReadState(bool teamOnly)
+        /// <summary>The reading that runs is the look every 2 minutes, not one asked for: the page stays as it is
+        /// (the GPU cards' role and model lists stay usable, no 「調べています」 line), as nothing was changed. On the
+        /// E5 (2026-12-15) each such look greyed the lists for about 23 s and moved the page by a line.</summary>
+        bool quietReading;
+
+        /// <summary>A reading the user is waiting for runs (not only the look every 2 minutes).</summary>
+        bool ReadingAsked => reading && (!quietReading || readAgain);
+
+        async void ReadState(bool teamOnly, bool quiet = false)
         {
             if (reading)
             {
                 teamOnlyAgain = readAgain ? teamOnlyAgain && teamOnly : teamOnly;
+                var wasQuiet = !ReadingAsked;
                 readAgain = true;
+                if (wasQuiet && page != Page.Log) Render();  // now the user waits for it: show it as the asked reading
                 return;
             }
             reading = true;
+            readingSince = DateTime.UtcNow;
+            quietReading = quiet;
             readAgain = false;
-            if (page != Page.Log) Render();
+            if (page != Page.Log && !quiet) Render();
             StateResult? r = null;
             if (teamOnly && state != null && Settings.HandTeam)
             {
@@ -573,8 +588,11 @@ namespace GPUEnsembleApp
                 if (team != null) r = StateResult.WithTeam(asked, team, log);
                 else if (log.Trim().Length > 0) AppendLog("[team-check] " + log.Trim().Replace("\n", " "));
             }
-            if (r == null) r = await Engine.ReadState(askOtherPcs: !LendOnly);
+            var streamed = r == null;
+            if (r == null) r = await Engine.ReadState(askOtherPcs: !LendOnly,
+                onLine: line => { if (line.Trim().Length > 0) OnUi(() => AppendLog("[state] " + line.TrimEnd())); });
             reading = false;
+            quietReading = false;
             if (readAgain)
             {
                 // what was read is already out of date: show it only if there is nothing yet, and read again
@@ -593,8 +611,12 @@ namespace GPUEnsembleApp
                 if (worker.Stale && !worker.InUse && afterLending == null) RestartLending();
             }
             else readError = r.Log.Trim();
-            foreach (var line in r.Log.Split('\n'))
-                if (line.Trim().Length > 0) AppendLog("[state] " + line.TrimEnd());
+            // (the engine's lines were shown as they came: only a team check's are left, or why the reading failed)
+            if (!streamed)
+                foreach (var line in r.Log.Split('\n'))
+                    if (line.Trim().Length > 0) AppendLog("[state] " + line.TrimEnd());
+            else if (r.State == null)
+                AppendLog("[state] " + r.Log.Split('\n')[0].TrimEnd());
             UpdateSummary();
             UpdateTray();
             if (page != Page.Log) Render();
@@ -780,9 +802,23 @@ namespace GPUEnsembleApp
         {
             if (pull != null && pull.Running) return;
             pull = new PullService(id);
+            var thisPull = pull;
+            var chosen = false;
             pull.Changed += () => OnUi(() =>
             {
-                if (pull != null && !pull.Running) ReadState();
+                if (pull != null && !pull.Running)
+                {
+                    // A model downloaded from the Models page is the one the user wants: Home's Start runs it from
+                    // now on, as after its Start button. Before, Home stayed on the recommended model and the
+                    // download looked like the end of it (a viewer's report, 2026-12-17).
+                    if (ReferenceEquals(pull, thisPull) && thisPull.Succeeded && !chosen)
+                    {
+                        chosen = true;
+                        try { Settings.HomeModel = id == state?.Best ? null : id; }
+                        catch (Exception e) { AppendLog("[app] could not save the setting: " + e.Message); }
+                    }
+                    ReadState();
+                }
                 Changed();
             });
             pull.Progressed += () => OnUi(Progressed);
@@ -850,6 +886,24 @@ namespace GPUEnsembleApp
             return m != null && State.Flag(m, "fits") ? chosen : state?.Best;
         }
 
+        /// <summary>
+        /// Why Home shows the recommended model although the user chose another one (<see cref="Settings.HomeModel"/>):
+        /// it does not fit now, most often because a PC whose GPUs it needed was not found this time. Home went back
+        /// to the recommended model without a word, which looked as if the choice were ignored (a viewer's report,
+        /// 2026-12-17). Null when the choice runs, or there is none.
+        /// </summary>
+        string? LostChoiceText()
+        {
+            var chosen = Settings.HomeModel;
+            if (chosen == null || state == null || HomeChosen) return null;
+            var m = state.Model(chosen);
+            if (m != null && State.Flag(m, "fits")) return null;
+            var name = m != null ? State.Str(m, "name") : chosen;
+            var why = m != null ? WhyNotFit(m) : T("いまのモデル一覧にありません。", "It is not on the model list now.");
+            return T($"選んだ {name} はいまは動かせないので、おすすめのモデルを出しています。理由: {why.TrimEnd('。')}。ほかの PC の GPU を使うモデルなら、その PC が「つながる PC」に出ているか確かめてください。",
+                     $"{name}, the model you chose, cannot run now, so the recommended model is shown. Why: {why.TrimEnd('.')}. If it needs another PC's GPUs, check that the PC shows on Other PCs.");
+        }
+
         /// <summary>Home's Start runs a model the user chose, not the recommended one.</summary>
         bool HomeChosen => state != null && HomeId() is string h && h != state.Best;
 
@@ -905,15 +959,23 @@ namespace GPUEnsembleApp
             }
         }
 
+        /// <summary>The page drawn last, to tell a new page from the same one drawn again.</summary>
+        Page? renderedPage;
+
         void RenderPage()
         {
             content.SuspendLayout();
-            var scroll = content.AutoScrollPosition;
+            // The same page keeps where it was scrolled to; another page starts at the top. (The Models page's
+            // scroll position was carried to Home, and the new page, placed while the panel was still scrolled,
+            // stood that far down: a large empty area above Home, the E5, 2026-12-15.)
+            var scroll = page == renderedPage ? content.AutoScrollPosition : Point.Empty;
+            renderedPage = page;
             // The log box lives on across pages: take it out before its card is thrown away with the page.
             logBox.Parent?.Controls.Remove(logBox);
             foreach (Control c in content.Controls.Cast<Control>().ToArray())
                 c.Dispose();
             content.Controls.Clear();
+            content.AutoScrollPosition = Point.Empty;  // the new page is placed from the top, then scrolled back
             if (page == Page.Log)
             {
                 var box = Card();
@@ -964,8 +1026,19 @@ namespace GPUEnsembleApp
 
         void Reading(Control col)
         {
-            if (reading)
-                col.Controls.Add(Label(T("この PC とつながる PC を調べています…", "Looking at this PC and the PCs it can use…"), Body, Muted));
+            // Only before the first reading: a reading again (every 2 minutes, or 「もう一度調べる」) shows on that
+            // button instead, so the page does not move up and down by a line each time (the E5, 2026-12-15).
+            if (reading && state == null)
+            {
+                var line = Wrap(FirstReadingText(), Width0, Body, Muted);
+                col.Controls.Add(line);
+                live.Add(() =>
+                {
+                    if (line.IsDisposed) return;
+                    var t = FirstReadingText();
+                    if (line.Text != t) line.Text = t;
+                });
+            }
             else if (state == null && readError.Length > 0)
             {
                 var card = Card(Notice, NoticeLine);
@@ -974,6 +1047,29 @@ namespace GPUEnsembleApp
                 card.Controls.Add(Row(Button(T("もう一度", "Try again"), false, (s, e) => ReadState())));
                 col.Controls.Add(card);
             }
+        }
+
+        /// <summary>
+        /// The first reading's line, with the seconds it has taken. It can take minutes (another PC that answers
+        /// slowly, many models to plan on an old CPU), and a line that never changed looked like a hung app (a
+        /// viewer's report, 2026-12-17: 「止まっています」「この PC とつながる PC を調べています」 after a restart).
+        /// </summary>
+        string FirstReadingText()
+        {
+            var secs = (int)(DateTime.UtcNow - readingSince).TotalSeconds;
+            var text = T($"この PC とつながる PC を調べています…（{secs} 秒）", $"Looking at this PC and the PCs it can use… ({secs} s)");
+            if (secs >= 30)
+                text += T("\nほかの PC の返事や、モデルごとの見積もりに時間がかかっています。5 分たっても終わらないときは打ち切って理由を出します。途中経過は「ログ」に出ています。",
+                          "\nOther PCs' answers or the estimates for each model take a while. If it is not done in 5 minutes it stops and says why. The Log page shows how far it got.");
+            return text;
+        }
+
+        /// <summary>「もう一度調べる」, or 「調べています…」 (not pressable) while a reading runs: same place, same size.</summary>
+        Control LookAgainButton()
+        {
+            var b = Button(ReadingAsked ? T("調べています…", "Looking…") : T("もう一度調べる", "Look again"), false, (s, e) => ReadState());
+            b.Enabled = !ReadingAsked;
+            return b;
         }
 
         /// <summary>
@@ -1078,12 +1174,12 @@ namespace GPUEnsembleApp
                     if (server.Context != null)
                         card.Controls.Add(Label(T($"コンテキスト: {server.Context:N0} トークン", $"Context: {server.Context:N0} tokens"), Small, Muted));
                     if (server.OwnEngine)
-                        card.Controls.Add(Label(T("エンジン: GPUEnsemble の独自エンジン（ベータ）", "Engine: GPUEnsemble's own (beta)"), Small, Muted));
+                        card.Controls.Add(Label(T("エンジン: Legato エンジン（ベータ）", "Engine: Legato engine (beta)"), Small, Muted));
                     else if (server.OwnEngineFellBack != null)
                     {
                         // (the switch to llama.cpp was said in the log only)
                         var why = CauseText(server.OwnEngineFellBack);
-                        card.Controls.Add(Wrap(T("エンジン: llama.cpp（独自エンジンは起動できなかったので切り替えました）", "Engine: llama.cpp (the own engine did not start, so llama.cpp took over)")
+                        card.Controls.Add(Wrap(T("エンジン: llama.cpp（Legato エンジンは起動できなかったので切り替えました）", "Engine: llama.cpp (the Legato engine did not start, so llama.cpp took over)")
                                                + (why != null ? " " + why : ""), inner, Small, Muted));
                     }
                     // (whether the model reads pictures, and where its reader runs, was said in the log only)
@@ -1197,6 +1293,8 @@ namespace GPUEnsembleApp
                         // A model started from the Models page stays here; one click goes back to the recommended one.
                         var best = chosen && state?.Best != null ? state.Model(state.Best) : null;
                         if (best != null) card.Controls.Add(BackToRecommended(State.Str(best, "name")));
+                        var lost = LostChoiceText();
+                        if (lost != null) card.Controls.Add(Wrap(lost, inner, Small, Bad));
                         if (worker.Running)
                             card.Controls.Add(Wrap(T("使っていない間は、この PC の GPU をほかの PC に貸しています。起動を押すと、貸すのをやめてここで動かします。",
                                                      "While no model runs here, this PC lends its GPUs to other PCs. Start stops the lending and runs the model here."), inner, Small, Muted));
@@ -1267,7 +1365,7 @@ namespace GPUEnsembleApp
                 if (ramMany != null) col.Controls.Add(ramMany);
                 foreach (var note in state.Notes)
                     col.Controls.Add(Wrap(NoteText(note), w, Small, Muted));
-                col.Controls.Add(Row(Button(T("もう一度調べる", "Look again"), false, (s, e) => ReadState())));
+                col.Controls.Add(Row(LookAgainButton()));
                 return;
             }
             Section(col, T("使える GPU", "GPUs"));
@@ -1285,7 +1383,7 @@ namespace GPUEnsembleApp
             col.Controls.Add(gpus);
             foreach (var note in state.Notes)
                 col.Controls.Add(Wrap(NoteText(note), w, Small, Muted));
-            col.Controls.Add(Row(Button(T("もう一度調べる", "Look again"), false, (s, e) => ReadState())));
+            col.Controls.Add(Row(LookAgainButton()));
         }
 
         /// <summary>The engine's notes on the GPUs, in Japanese where the app knows them (the E5, 2026-12-14: 「left out by choice: GPU0 …」 on the Japanese page).</summary>
@@ -2524,14 +2622,17 @@ namespace GPUEnsembleApp
         static string RoleName(Dictionary<string, object> m)
         {
             if (State.Flag(m, "conductor")) return T("指揮者", "Conductor");
-            switch (State.Str(m, "role"))
+            // A running team (monitor) gives the role as its label (「一般」) and, since 0.1.7, the key as role_key:
+            // its member name ("general") was shown in English on the running card (the E5, 2026-12-15).
+            var key = State.Str(m, "role_key");
+            switch (key.Length > 0 ? key : State.Str(m, "role"))
             {
-                case "code": return T("コード担当", "Code");
-                case "reasoning": return T("推論・計算担当", "Reasoning");
-                case "general": return T("一般担当", "General");
-                case "drawing": return T("図面担当", "Drawing");
-                case "video": return T("動画係", "Video");
-                case "image": return T("画像係", "Pictures");
+                case "code": case "コード": return T("コード担当", "Code");
+                case "reasoning": case "推論・計算": return T("推論・計算担当", "Reasoning");
+                case "general": case "一般": return T("一般担当", "General");
+                case "drawing": case "図面・図": return T("図面担当", "Drawing");
+                case "video": case "動画": return T("動画係", "Video");
+                case "image": case "画像": return T("画像係", "Pictures");
                 default: return State.Str(m, "name");
             }
         }
@@ -2816,11 +2917,11 @@ namespace GPUEnsembleApp
             var title = Label(T("エンジン", "Engine"), Bold);
             title.Margin = new Padding(0, Px(14), 0, 0);
             card.Controls.Add(title);
-            card.Controls.Add(Wrap(T("このモデルは GPUEnsemble の独自エンジン（ベータ）で動かせます。動かせなかったときは、自動で llama.cpp で起動します。",
-                                     "GPUEnsemble's own engine (beta) can run this model. When it does not start, llama.cpp runs the model instead."),
+            card.Controls.Add(Wrap(T("このモデルは GPUEnsemble の Legato エンジン（ベータ）で動かせます。動かせなかったときは、自動で llama.cpp で起動します。",
+                                     "GPUEnsemble's Legato engine (beta) can run this model. When it does not start, llama.cpp runs the model instead."),
                                    inner, Small, Muted));
             card.Controls.Add(Row(
-                Button(T("独自エンジン", "Own engine"), own, (s, e) => SetOwnEngine(true)),
+                Button(T("Legato エンジン", "Legato engine"), own, (s, e) => SetOwnEngine(true)),
                 Button("llama.cpp", !own, (s, e) => SetOwnEngine(false))));
         }
 
@@ -2844,8 +2945,8 @@ namespace GPUEnsembleApp
             var title = Label(T("画像を読む", "Read pictures"), Bold);
             title.Margin = new Padding(0, Px(14), 0, 0);
             card.Controls.Add(title);
-            card.Controls.Add(Wrap(T("このモデルは画像を読めます。オンにすると、チャット画面で画像を添付できます。画像を読む部品（1 GB 前後）がこの PC にまだなければ、最初にダウンロードします。GPU のメモリに余裕があれば部品も GPU に置きます。余裕がなければ CPU に置きます。答える速さはそのままで、画像を 1 枚読むのに十数秒ほどかかります（CPU の速さによります）。独自エンジンではなく llama.cpp で動かします。",
-                                     "This model can read pictures. When on, pictures can be attached in the chat page. Its picture reader (about 1 GB) is downloaded first when this PC does not have it yet. It goes on the GPU where there is room beside the model; otherwise it runs on the CPU: answers keep their speed, and each picture takes some 15 s to read (it depends on the CPU). llama.cpp runs the model, not the own engine."),
+            card.Controls.Add(Wrap(T("このモデルは画像を読めます。オンにすると、チャット画面で画像を添付できます。画像を読む部品（1 GB 前後）がこの PC にまだなければ、最初にダウンロードします。GPU のメモリに余裕があれば部品も GPU に置きます。余裕がなければ CPU に置きます。答える速さはそのままで、画像を 1 枚読むのに十数秒ほどかかります（CPU の速さによります）。Legato エンジンではなく llama.cpp で動かします。",
+                                     "This model can read pictures. When on, pictures can be attached in the chat page. Its picture reader (about 1 GB) is downloaded first when this PC does not have it yet. It goes on the GPU where there is room beside the model; otherwise it runs on the CPU: answers keep their speed, and each picture takes some 15 s to read (it depends on the CPU). llama.cpp runs the model, not the Legato engine."),
                                    inner, Small, Muted));
             card.Controls.Add(Row(
                 Button(T("オン", "On"), on, (s, e) => SetSee(true)),

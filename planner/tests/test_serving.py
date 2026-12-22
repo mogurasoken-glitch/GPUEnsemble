@@ -14,7 +14,7 @@ from gpuensemble_planner.devices import GIB, Device, Host, load_gpus
 from gpuensemble_planner.discovery import find_workers
 from gpuensemble_planner.fetch import FetchServer, Piece, ask_to_fetch
 from gpuensemble_planner.llamabin import Install
-from gpuensemble_planner.llamacpp import LineLog
+from gpuensemble_planner.llamacpp import LineLog, LlamaCommand
 from gpuensemble_planner.model import ModelProfile
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "..", "examples")
@@ -329,7 +329,7 @@ class LaunchTest(unittest.TestCase):
         return serving.launch(model_id, 8192, 51234, self.log, self.stop, lambda host, port: None,
                               devices=lambda: cards, host_of=lambda ram: Host(int(24 * GIB), 20e9, 17e9, threads=36),
                               install=lambda log: Install("b1", "cuda", "/opt/llama"),
-                              find=lambda entry, base: local, pull=pull, load=load, start=start, **kw)
+                              find=kw.pop("find", lambda entry, base: local), pull=pull, load=load, start=start, **kw)
 
     def test_a_model_that_is_here_starts_on_this_pcs_cards(self) -> None:
         self.assertEqual(self.launch(), 0)
@@ -365,12 +365,69 @@ class LaunchTest(unittest.TestCase):
             self.launch("some-other-model")
         self.assertEqual((self.pulled, self.started), ([], []))
 
+    def test_a_model_only_the_main_pcs_list_has_comes_from_its_source(self) -> None:
+        # 2026-12-21 (「カタログにない拒否も対策したいね」): a model added on the main PC only
+        source = {"hf_repo": "maker/Some-Model-GGUF", "hf_quant": "Q4_K_M", "name": "Some Model Q4_K_M (maker)"}
+        entries = []
+
+        def find(entry, base):
+            entries.append(entry)
+            return None
+
+        self.assertEqual(self.launch("some-other-model", find=find, source=source), 0)
+        self.assertEqual(entries, [{"id": "some-other-model", **source}])
+        self.assertEqual(self.pulled, ["some-other-model"])
+        self.assertIn("taking it from maker/Some-Model-GGUF (Q4_K_M)", self.out.getvalue())
+
+    def test_the_source_never_replaces_this_pcs_own_entry(self) -> None:
+        entries = []
+
+        def find(entry, base):
+            entries.append(entry)
+            return "/models/qwen.gguf"
+
+        self.launch(find=find, source={"hf_repo": "someone/else-GGUF", "hf_quant": "Q2_K", "name": "x"})
+        self.assertNotEqual(entries[0].get("hf_repo"), "someone/else-GGUF")
+        self.assertNotIn("taking it from", self.out.getvalue())
+
     def test_a_model_that_needs_the_cpu_too_is_left_to_the_main_pc(self) -> None:
         # The main PC planned with the room the card had; another program has taken some since.
         small = [Device("RTX 4090", 12 * GIB, 820e9, llama_device="CUDA0")]
         with self.assertRaisesRegex(RuntimeError, "does not fit on this PC"):
             self.launch(cards=small)
         self.assertEqual(self.started, [])
+
+    def test_the_own_engine_runs_a_member_it_takes(self) -> None:
+        # a main PC that runs its team with --engine auto (2026-12-17: 「独自エンジンを使おう」)
+        asked = []
+
+        def own(model, cards, ctx, host, say, llama_cpp):
+            asked.append((model.name, ctx, [c.name for c in cards]))
+            return "/engine/gpue-server", LlamaCommand(["--devices", "CUDA0"], {})
+        self.assertEqual(self.launch(engine="auto", own=own), 0)
+        [(exe, command, path, extra, options)] = self.started
+        self.assertEqual(exe, "/engine/gpue-server")
+        self.assertEqual(command.args, ["--devices", "CUDA0"])
+        # gpue-server refuses --jinja (it always uses the model's own template): the laptop, 2026-12-18
+        self.assertEqual(extra, ["--host", "127.0.0.1", "--port", "51234", "-a", "qwen3-32b", "--metrics"])
+        self.assertEqual(asked, [("Qwen3-32B Q4_K_M", 8192, ["RTX 4090"])])
+
+    def test_llama_cpp_runs_what_the_own_engine_does_not_take(self) -> None:
+        self.assertEqual(self.launch(engine="auto", own=lambda *a: None), 0)
+        self.assertEqual(self.started[0][0], os.path.join("/opt/llama", "llama-server"))
+        # and without --engine auto on the main PC the own engine is not asked
+        self.started.clear()
+        self.assertEqual(self.launch(own=lambda *a: self.fail("asked")), 0)
+        self.assertEqual(self.started[0][0], os.path.join("/opt/llama", "llama-server"))
+
+    def test_own_member_without_an_engine_says_so(self) -> None:
+        said = []
+        with mock.patch.dict(os.environ, {"GPUENSEMBLE_ENGINE_EXE": ""}):
+            got = serving.own_member(QWEN, [Device("RTX 4090", 24 * GIB, 820e9, llama_device="CUDA0")], 8192,
+                                     Host(int(24 * GIB), 20e9, 17e9, threads=36), said.append, None,
+                                     home=os.path.join(os.sep, "nowhere-gpue"))
+        self.assertIsNone(got)
+        self.assertIn("no own engine", said[0])
 
     def test_moe_experts_may_stay_in_this_pcs_ram(self) -> None:
         # a laptop with a 4 GB card and 64 GB of RAM (2026-12-02): experts in RAM, the rest on the card
@@ -589,3 +646,46 @@ class WorkerStartTest(Timed):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SourceTest(unittest.TestCase):
+    """Where a model comes from, as a main PC tells a worker whose list lacks it."""
+
+    def test_source_of_a_catalog_entry(self) -> None:
+        entry = {"id": "m", "name": "M Q4_K_M (maker)", "hf_repo": "maker/M-GGUF", "hf_quant": "Q4_K_M", "rank": 900}
+        self.assertEqual(serving.source_of(entry),
+                         {"hf_repo": "maker/M-GGUF", "hf_quant": "Q4_K_M", "name": "M Q4_K_M (maker)"})
+        # added from this PC's disk: the other PC cannot reach the file
+        self.assertIsNone(serving.source_of({"id": "m", "path": "C:/models/m.gguf"}))
+        self.assertIsNone(serving.source_of(None))
+        self.assertIsNone(serving.source_of({"id": "m", "hf_repo": "../etc", "hf_quant": "Q4_K_M"}))
+
+    def test_only_a_well_formed_source_is_taken(self) -> None:
+        def req(source):
+            return serving.request_source({"source": source})
+
+        self.assertEqual(req({"hf_repo": "a/b", "hf_quant": "Q8_0", "name": "B\nQ8\x07"}),
+                         {"hf_repo": "a/b", "hf_quant": "Q8_0", "name": "BQ8"})
+        self.assertEqual(req({"hf_repo": "a/b", "hf_quant": "Q8_0"})["name"], "b Q8_0")
+        for bad in ("a/b", {"hf_repo": "a/b/c", "hf_quant": "Q8_0"}, {"hf_repo": "../b", "hf_quant": "Q8_0"},
+                    {"hf_repo": "a/b", "hf_quant": "Q8 0"}, {"hf_repo": "a/b"}, {"hf_repo": 1, "hf_quant": "x"},
+                    {"hf_repo": "https://x/a", "hf_quant": "Q8_0"}):
+            self.assertIsNone(req(bad), bad)
+        self.assertIsNone(serving.request_source({}))
+
+    def test_the_request_carries_the_source_to_the_worker(self) -> None:
+        got = []
+
+        def launch(model_id, ctx, port, log, stop, on_ready, source=None) -> int:
+            got.append(source)
+            raise LookupError("stop here")
+
+        worker = Worker(self, launch)
+        source = {"hf_repo": "maker/M-GGUF", "hf_quant": "Q4_K_M", "name": "M"}
+        with self.assertRaises(OSError):
+            serving.ask("127.0.0.1", worker.port, "m", 8192, lambda line: None, source=source)
+        self.assertEqual(got, [source])
+        self.assertTrue(until(lambda: not worker.serving.running))
+        with self.assertRaises(OSError):  # without one, the worker is asked as before
+            serving.ask("127.0.0.1", worker.port, "m", 8192, lambda line: None)
+        self.assertEqual(got, [source, None])

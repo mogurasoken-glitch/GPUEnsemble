@@ -67,11 +67,12 @@ import webbrowser
 
 from .devices import (GIB, Device, Host, available_ram_bytes, detect_gpus, detect_host, is_loopback, leave_out, lent_ram, load_gpus, load_rig, other_cards,
                       ram_for_weights_now)
-from .discovery import discovery_port, find_workers, is_this_pc, measure_rtt, older_version_note, one_address_each
+from .discovery import (cannot_link, discovery_port, find_workers, is_this_pc, measure_rtt, older_version_note,
+                        one_address_each)
 from .fetch import Piece, ask_to_fetch, stage_tensors
 from .gguf import GGUFError, read_model
 from .hub import find_local, home_dir, models_dir, pull, source_url
-from .llamabin import DEFAULT_TAG, installed, setup
+from .llamabin import DEFAULT_TAG, current, installed, running_tag, setup
 from .model import ModelProfile, profile_from_gguf
 from .llamacpp import PRE_TOKENIZER_ALIASES, READY_TIMEOUT, LineLog, llama_command, reader_args, run
 from .ownengine import (Placement, engine_command, engine_features, engine_placement, engine_runtime_folders,
@@ -82,13 +83,14 @@ from .ownengine import ARCHITECTURES as ENGINE_ARCHITECTURES
 from .ownengine import CHECKED_PLACED_ARCHITECTURES as ENGINE_CHECKED_PLACED
 from .ownengine import DRAFT_HOST_FEATURE as ENGINE_DRAFT_HOST
 from .ownengine import PRE_ALIAS_FEATURE as ENGINE_PRE_ALIAS
+from .ownengine import can_copy as engine_can_copy
 from .ownengine import can_draft as engine_can_draft
 from .plan import (AUTO_CONTEXT_BASE, Plan, PlanError, auto_context, fortissimo_note, make_plan, other_pc_cards,
                    remote_load_seconds, serving_pc)
 from .recommend import MIN_SPEED, evaluate, format_table, load_catalog, pick, pick_downloaded_first
 from .remote import profile_of
 from . import __version__
-from . import appstate, boost, cadenza, cardhold, cardkick, catalogs, chatstore, comfyvideo, conductor, debate, diskprobe, enginepage, handoff, homelan, hub, imagegen, monitor, mtp, preview, runaway, serving, tailscale, teamchoice, updates, worker
+from . import appstate, boost, cadenza, cardhold, cardkick, catalogs, chatstore, comfyvideo, conductor, debate, diskprobe, enginepage, handoff, homelan, hub, imagegen, monitor, mtp, preview, route, runaway, serving, tailscale, teamchoice, updates, worker
 
 # How the user starts this program, for the commands it suggests. The Windows
 # zip's launcher sets it to gpuensemble.cmd.
@@ -252,7 +254,7 @@ def _hardware(args: argparse.Namespace, wait: float = 0.0, install: bool = False
     pool = {"pool_ram": True} if getattr(args, "pool_ram", False) else {}
     for path in getattr(args, "remote", None) or []:
         if path == "auto" or path.startswith("auto:"):
-            remote = found_remote(path, wait, **pool)
+            remote = found_remote(path, wait, remember=not args.rig, **pool)
         else:
             remote = load_remote(path, **pool)
             print(f"remote: {sum(1 for d in remote if not d.ram)} GPU(s) from {path}: " +
@@ -285,8 +287,58 @@ def saved_addresses(home: str | None = None) -> list[str]:
     return [str(a).strip() for a in items or [] if isinstance(a, str) and str(a).strip()][:32]
 
 
-def _find(spec: str, port: int = worker.DEFAULT_PORT):
-    """The workers that answer: at the addresses of auto:ADDR,..., else on the LAN and this PC's tailnet."""
+# The PCs that lent their GPUs to this one lately (<home>/seen-pcs.json): asked at their address on each
+# look, and once more with a longer wait when they did not answer. A PC over Tailscale was found on some
+# readings and not on others, and each time it was missed the list of models changed under the user
+# (a viewer's report, 2026-12-17).
+SEEN_FILE = "seen-pcs.json"
+SEEN_DAYS = 14
+SEEN_WAIT = 4.0
+
+
+def seen_pcs(home: str | None = None, now: float | None = None) -> dict[str, dict]:
+    """address -> {"name", "port", "t"} of the workers that answered within ``SEEN_DAYS``."""
+    try:
+        with open(os.path.join(home or home_dir(), SEEN_FILE), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    pcs = data.get("pcs") if isinstance(data, dict) else None
+    if not isinstance(pcs, dict):
+        return {}
+    now = time.time() if now is None else now
+    out = {}
+    for address, item in pcs.items():
+        if isinstance(item, dict) and isinstance(item.get("port"), int) \
+                and now - float(item.get("t") or 0) < SEEN_DAYS * 86400:
+            out[str(address)] = item
+    return dict(list(out.items())[:32])
+
+
+def remember_pcs(workers, home: str | None = None, now: float | None = None) -> None:
+    """Keeps the workers that answered (not this PC's own) in ``SEEN_FILE``."""
+    home = home or home_dir()
+    now = time.time() if now is None else now
+    pcs = seen_pcs(home, now)
+    for w in workers:
+        if not is_this_pc(w):
+            pcs[w.address] = {"name": w.name, "port": w.port, "t": now}
+    try:
+        os.makedirs(home, exist_ok=True)
+        tmp = os.path.join(home, SEEN_FILE + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"pcs": pcs}, f)
+        os.replace(tmp, os.path.join(home, SEEN_FILE))
+    except OSError:
+        pass
+
+
+def _find(spec: str, port: int = worker.DEFAULT_PORT, remember: bool = False):
+    """The workers that answer: at the addresses of auto:ADDR,..., else on the LAN and this PC's tailnet.
+
+    With ``remember`` (the app's readings and `up`), the PCs that answered lately (``seen_pcs``) are asked too,
+    and those that do not answer at once are asked again with a longer wait before they are left out.
+    """
     if ":" in spec:
         # ADDR or ADDR:PORT (a worker started with another --port, e.g. a second one on that PC)
         by_port: dict[int, list[str]] = {}
@@ -305,8 +357,25 @@ def _find(spec: str, port: int = worker.DEFAULT_PORT):
     # A broadcast does not cross Tailscale: ask each PC of the tailnet that is online. A broadcast does not
     # reach another subnet either (a guest Wi-Fi, a second router): the addresses the user typed in the app
     # (<home>/pcs.json) are asked as well.
-    also = [p.address for p in tailscale.peers(tailscale.read_status())] + saved_addresses()
+    seen = seen_pcs() if remember else {}
+    also = [p.address for p in tailscale.peers(tailscale.read_status())] + saved_addresses() + list(seen)
     workers = find_workers(port=discovery_port(port), also=also)
+    if remember:
+        answered = {w.address for w in workers} | {w.name.lower() for w in workers}
+        late: dict[int, list[str]] = {}
+        for address, item in seen.items():
+            if address not in answered and str(item.get("name", "")).lower() not in answered:
+                late.setdefault(discovery_port(item["port"]), []).append(address)
+        for p, at in late.items():
+            again = find_workers(at=at, port=p, timeout=SEEN_WAIT)
+            for w in again:
+                print(f"remote: {w.name} at {w.endpoint} answered late (asked again)", file=sys.stderr)
+            for address in at:
+                if not any(w.address == address for w in again):
+                    print(f"remote: {seen[address].get('name') or address} at {address} lent its GPUs lately "
+                          f"but did not answer now (its worker may be stopped, or the PC is off)", file=sys.stderr)
+            workers += again
+        remember_pcs([w for w in workers if w.allowed])
     return one_address_each(workers, tailscale.is_tailnet_address)
 
 
@@ -342,10 +411,13 @@ FORTISSIMO_MIN_SPEED = 1.0
 APPROVAL_WAIT = 120.0
 
 
-def found_remote(spec: str, wait: float = 0.0, sleep=time.sleep, workers=None, pool_ram: bool = False):
+def found_remote(spec: str, wait: float = 0.0, sleep=time.sleep, workers=None, pool_ram: bool = False,
+                 llama: str | None = None, remember: bool = False):
     """GPUs of the workers that answer on the LAN or the tailnet (--remote auto) and let this PC in.
 
     With ``pool_ram`` (Fortissimo mode), also the RAM of the workers that lend it (``devices.lent_ram``).
+    A worker whose llama.cpp cannot talk to this PC's (``llama``, by default the release `up` runs here;
+    ``discovery.cannot_link``) is left out with a note that says which PC to update.
 
     Asked by broadcast, this PC's own worker answers too; it is left out, as
     its GPUs are used here directly. Named addresses (auto:ADDR) are used as given.
@@ -353,7 +425,7 @@ def found_remote(spec: str, wait: float = 0.0, sleep=time.sleep, workers=None, p
     for up to that many seconds, so that its user can type y there.
     """
     if workers is None:
-        workers = _find(spec)
+        workers = _find(spec, remember=remember)
     used = []
     for w in workers:
         if spec == "auto" and is_this_pc(w):
@@ -364,8 +436,13 @@ def found_remote(spec: str, wait: float = 0.0, sleep=time.sleep, workers=None, p
     if wait > 0 and any(w.asking for w in used):
         used = _wait_for_approval(used, wait, sleep)
     devices = []
+    if llama is None:
+        llama = running_tag(installed())
     for w in used:
-        if w.allowed:
+        problem = cannot_link(w, llama) if w.allowed else None
+        if problem:
+            print(f"remote: {problem}", file=sys.stderr)
+        elif w.allowed:
             far = ""
             if not is_loopback(w.endpoint):
                 # The time per token on that PC depends on it: a few ms on a LAN, far more between sites.
@@ -483,6 +560,34 @@ def _wait_for_approval(workers, wait: float, sleep) -> list:
     except KeyboardInterrupt:
         print("remote: going on without the PCs that have not let this one in", file=sys.stderr, flush=True)
     return workers
+
+
+def _route(args: argparse.Namespace) -> int:
+    """Run the router in front of a small and a large model on the user's own PCs until Ctrl+C."""
+    local = route.Backend("small", args.local, args.local_model or None, args.local_think)
+    strong = route.Backend("large", args.strong, args.strong_model or None, args.strong_think)
+    for b in (local, strong):
+        why = route.local_only(b.base)
+        if why:
+            print(f"error: {why}", file=sys.stderr)
+            return 1
+    router = route.Router(local, strong, threshold=args.threshold, judge=args.judge,
+                          easy_models=tuple(w.strip().lower() for w in args.easy_models.split(",") if w.strip()))
+    stats = route.Stats(args.log)
+    try:
+        front = route.Front((args.host, args.port), router, stats)
+    except OSError as e:
+        print(f"error: cannot listen on {args.host}:{args.port}: {e}", file=sys.stderr)
+        return 1
+    print(f"route: http://{args.host}:{args.port} -> small {local.base} (score <= {args.threshold}) / large {strong.base}; "
+          f"judge {args.judge}; stats at {route.STATS_PATH}", file=sys.stderr, flush=True)
+    try:
+        front.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        front.server_close()
+    return 0
 
 
 def _find_cmd(args: argparse.Namespace) -> int:
@@ -784,7 +889,8 @@ def _start_there(args: argparse.Namespace, entry: dict, devices, host, log, auto
     say = lambda line: log(f"[{address}] {line}")  # noqa: E731
     try:
         try:
-            session = serving.ask(address, discovery_port(rpc_port), entry["id"], ctx, say)
+            session = serving.ask(address, discovery_port(rpc_port), entry["id"], ctx, say,
+                                    source=serving.source_of(entry))
         except OSError as e:
             # planned here from the catalog's description: the other PC, planning from the file, may find
             # that the longer context puts a layer on its CPU, and then runs it with the usual one
@@ -794,7 +900,8 @@ def _start_there(args: argparse.Namespace, entry: dict, devices, host, log, auto
             ctx = args.ctx
             if getattr(front, "handoff", None) is not None:
                 front.handoff.fallback_context = ctx
-            session = serving.ask(address, discovery_port(rpc_port), entry["id"], ctx, say)
+            session = serving.ask(address, discovery_port(rpc_port), entry["id"], ctx, say,
+                                    source=serving.source_of(entry))
     except KeyboardInterrupt:
         give_up()
         log("\nstopped")
@@ -1123,7 +1230,7 @@ def _up(args: argparse.Namespace) -> int:
             # at full clocks (cardhold, boost).
             try:
                 mine = devices
-                runtime = engine_runtime_folders(engine_exe, lambda: installed() or setup(log=log))
+                runtime = engine_runtime_folders(engine_exe, lambda: current(log, installed, setup))
                 if auto and not engine_runs(model.architecture) and model.architecture not in ENGINE_CHECKED_PLACED:
                     raise PlanError(f"it is not checked with {model.architecture} models yet (--engine own tries it)"
                                     if model.architecture in ENGINE_ARCHITECTURES
@@ -1153,15 +1260,18 @@ def _up(args: argparse.Namespace) -> int:
                 asked = getattr(args, "mtp", None)
                 tries = [True, False] if engine_can_draft(model, features) and (
                     asked == "auto" or (asked is None and draft_host)) else [False]
+                # Without the block, guesses copied from the text (a build that can, for the types it is measured
+                # with): an answer that repeats its prompt came out 39 % faster, others 2-6 % (experiment 116).
+                copies = engine_can_copy(model, features)
                 for draft in tries:
                     try:
                         if auto_ctx:
                             # the own engine's longest context with the same placement as AUTO_CONTEXT_BASE tokens
                             placement = engine_auto_context(model, mine, ram_bytes=host.ram_bytes or None, draft=draft,
-                                                            draft_host=draft_host)
+                                                            draft_host=draft_host, copies=copies)
                         else:
                             placement = engine_placement(model, mine, args.ctx, ram_bytes=host.ram_bytes or None,
-                                                         draft=draft, draft_host=draft_host)
+                                                         draft=draft, draft_host=draft_host, copies=copies)
                     except PlanError:
                         if not draft:
                             raise
@@ -1203,7 +1313,7 @@ def _up(args: argparse.Namespace) -> int:
                                               "where its room was kept")
         if not own:
             if exe is None:
-                inst = installed() or setup(log=log)
+                inst = current(log, installed, setup)
                 exe = inst.server
             command = llama_command(plan, model, devices, tool="server", threads=host.threads, ram_bytes=host.ram_bytes)
             if mtp_head is not None:
@@ -1564,6 +1674,13 @@ def _up_conductor(args: argparse.Namespace, log) -> int:
         if getattr(args, "video_seconds", None):
             set_video_seconds(team, args.video_seconds, log)
 
+        def _catalog_entry(model_id: str) -> dict | None:
+            # where a member's model comes from, told to a worker whose own list lacks it (serving.source_of)
+            try:
+                return _find_entry(model_id, args.catalog)
+            except LookupError:
+                return None
+
         def resolve(name: str):
             if name.lower().endswith(".gguf"):
                 return _load_model(name), name
@@ -1592,7 +1709,7 @@ def _up_conductor(args: argparse.Namespace, log) -> int:
         seats = conductor.seat_team(team, devices, host, args.ctx, resolve,
                                     lambda m, d, h, context: make_plan(m, d, h, context=context, kv_type=args.kv),
                                     projector)
-        exe = (args.exe or (installed() or setup(log=log)).server
+        exe = (args.exe or (current(log, installed, setup)).server
                if any(not s.remote and not s.member.is_media for s in seats) else None)
         pictures = _picture_commands(seats, devices, args, log)
     except KeyboardInterrupt:
@@ -1605,6 +1722,8 @@ def _up_conductor(args: argparse.Namespace, log) -> int:
     log(conductor.format_team(seats))
     shared = LineLog()
     stop = threading.Event()
+    # --engine auto/own: the members GPUEnsemble's own engine takes run on it, here and on the other PCs
+    team_engine = args.engine if getattr(args, "engine", "llama.cpp") in ("own", "auto") else None
     ended: list[str] = []
     threads = []
     relays: list = []
@@ -1633,8 +1752,10 @@ def _up_conductor(args: argparse.Namespace, log) -> int:
                 try:
                     kind = ("image" if seat.member.is_image else "video") if seat.member.is_media else None
                     session = serving.ask(address, discovery_port(rpc_port), seat.member.model, args.ctx, say,
+                                          source=None if kind else serving.source_of(_catalog_entry(seat.member.model)),
                                           **({"see": True} if seat.member.see else {}),
-                                          **({"kind": kind} if kind else {}))
+                                          **({"kind": kind} if kind else {}),
+                                          **({"engine": team_engine} if team_engine and not kind else {}))
                 except OSError as e:
                     say(f"error: the other PC did not start it ({e})")
                     ended.append(name)
@@ -1666,6 +1787,13 @@ def _up_conductor(args: argparse.Namespace, log) -> int:
             continue
         command = llama_command(seat.plan, seat.model, seat.devices, tool="server", threads=host.threads,
                                 ram_bytes=host.ram_bytes)
+        member_exe = exe
+        if team_engine and not seat.mmproj:
+            # GPUEnsemble's own engine for the members it takes (--engine auto or own), llama.cpp for the rest
+            mine = serving.own_member(seat.model, seat.devices, args.ctx, host, lambda t, n=m.name: log(f"{n}: {t}"),
+                                      lambda: current(log, installed, setup))
+            if mine is not None:
+                member_exe, command = mine
         for note in command.notes:
             log(f"note: {m.name}: {note}")
         # --jinja: the model's own chat template, which carries tool calls (the conductor's way to ask)
@@ -1673,10 +1801,12 @@ def _up_conductor(args: argparse.Namespace, log) -> int:
         if seat.mmproj:
             # reads the pictures the user attaches
             extra[:0] = reader_args(seat.mmproj, f"{m.name} {m.model} {seat.path}", args.extra)
-        log(f"starting {m.name}: " + command.shell(exe, model=seat.path, extra=extra))
+        if member_exe is not exe:
+            extra = [a for a in extra if a != "--jinja"]  # gpue-server always uses the model's template (and refuses the flag)
+        log(f"starting {m.name}: " + command.shell(member_exe, model=seat.path, extra=extra))
 
-        def member(seat=seat, command=command, extra=extra) -> None:
-            run(exe, command, seat.path, extra, warmup=False, log=_Prefixed(seat.member.name, shared), stop=stop)
+        def member(seat=seat, command=command, extra=extra, member_exe=member_exe) -> None:
+            run(member_exe, command, seat.path, extra, warmup=False, log=_Prefixed(seat.member.name, shared), stop=stop)
             ended.append(seat.member.name)
 
         t = threading.Thread(target=member, daemon=True)
@@ -1801,7 +1931,7 @@ def _worker(args: argparse.Namespace) -> int:
         allow = args.allow.split(",") if args.allow else None
         host = args.host or ("0.0.0.0" if args.lan else "127.0.0.1")
         return worker.start(host, args.port, wanted, args.cache, detect=lambda: local_gpus(log, install=True)[0],
-                            install=lambda: installed() or setup(log=log), exe=args.exe, log=log,
+                            install=lambda: current(log, installed, setup), exe=args.exe, log=log,
                             allow=allow, allow_any=args.allow_any, lan=args.lan,
                             tailnet=None if args.ask_tailscale else tailscale.read_status, serve=args.serve,
                             trust_lan=homelan.HomeLan() if args.trust_lan and args.lan else None,
@@ -1851,7 +1981,7 @@ def _state(args: argparse.Namespace) -> int:
             host = detect_host(args.ram_gib)
         for spec in args.remote or []:
             if spec == "auto" or spec.startswith("auto:"):
-                workers = _find(spec)
+                workers = _find(spec, remember=not args.rig)
                 found += workers
                 devices = devices + found_remote(spec, workers=workers)
             else:
@@ -2431,6 +2561,29 @@ def main(argv: list[str] | None = None) -> int:
     p_work.add_argument("--allow-any", action="store_true",
                         help="let anyone who can reach --host connect (the RPC server has no password)")
 
+    if preview.ROUTE:  # not in the public release yet (preview.py)
+        p_route = sub.add_parser("route", help="prototype: send easy turns to a small fast model and hard ones to a large model, "
+                                               "both on your own PCs (no cloud AI)")
+        p_route.add_argument("--local", default="http://127.0.0.1:8080", help="the small model's llama-server (default http://127.0.0.1:8080); it also rates each turn")
+        p_route.add_argument("--local-model", default=None, help="model name sent to the local side (default: as the client sent it)")
+        p_route.add_argument("--strong", required=True,
+                             help="the large model's llama-server on this PC, the LAN or Tailscale, e.g. http://127.0.0.1:8081 "
+                                  "or http://192.168.10.2:8080 (public addresses are refused)")
+        p_route.add_argument("--strong-model", default=None, help="model name sent to the large side (default: as the client sent it)")
+        p_route.add_argument("--local-think", choices=("off", "low", "medium", "high"), default="off",
+                             help="thinking of the small model when the request does not set it (default off: fast answers)")
+        p_route.add_argument("--strong-think", choices=("off", "low", "medium", "high"), default=None,
+                             help="thinking of the large model when the request does not set it (default: the model's own)")
+        p_route.add_argument("--threshold", type=int, default=route.DEFAULT_THRESHOLD,
+                             help=f"difficulty 1-5 up to which the local model answers (default {route.DEFAULT_THRESHOLD})")
+        p_route.add_argument("--judge", choices=("model", "heuristic"), default="model",
+                             help="who rates a turn: the local model (default) or a word-and-length rule")
+        p_route.add_argument("--easy-models", default=",".join(route.DEFAULT_EASY_MODELS),
+                             help="requests naming one of these models (comma separated) always go to the small model")
+        p_route.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1)")
+        p_route.add_argument("--port", type=int, default=8090, help="port to listen on (default 8090)")
+        p_route.add_argument("--log", default=None, help="append each decision to this JSON Lines file")
+
     args = parser.parse_args(argv)
     if args.command == "gpus":
         from .gpu_table import markdown_table
@@ -2461,6 +2614,8 @@ def main(argv: list[str] | None = None) -> int:
         return _monitor(args)
     if args.command == "find":
         return _find_cmd(args)
+    if args.command == "route":
+        return _route(args)
     try:
         model, path = _named_model(args.model, needs_file=args.command == "run")
         if args.command == "describe":

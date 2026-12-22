@@ -68,6 +68,10 @@ UNANSWERED_SLOW = 2  # after this many messages with no reply, the quiet time do
 UNANSWERED_STOP = 3  # ... and after this many Aria does not speak in that conversation again until the user does
 CONTEXT_MESSAGES = 12  # of the conversation shown to the model
 CONTEXT_CHARS = 1200  # of each of them
+# put where a long message was cut for the model: without it Aria said 「前の返信が途中で切れてしまいました」 about a
+# complete 1,600-character answer (the 4090 PC, 2026-12-15)
+CUT = " …(長いので以下省略。実際のメッセージは最後まで届いています / cut here for length; the message itself was complete)"
+MEMORY_SAME = 0.5  # a memory line this close to one kept already is a rewording (0.7 let three through, 2026-12-15)
 MEMORY_CHARS = 4000  # of the memory file shown to the model
 RECENT_TOPICS = 10  # topics kept to keep Aria from repeating herself
 SAME_TOPIC = 0.7  # share of the shorter topic's character bigrams at which a topic counts as said already
@@ -252,6 +256,10 @@ def parse_judgment(text: str) -> dict:
             "item": item}
 
 
+def cut(text: str) -> str:
+    return text if len(text) <= CONTEXT_CHARS else text[:CONTEXT_CHARS] + CUT
+
+
 def template_words(line: str) -> bool:
     """Whether a judgment's field holds the prompt's own words copied back, not something new."""
     return (line.lower() in ("none", "null", "なし", "-", "empty") or "なければ空" in line or "or empty" in line
@@ -420,6 +428,7 @@ class Cadenza:
         self.fired: set[str] = set()  # "2026-12-11 08:00": time triggers done
         self.generating = 0
         self.last: dict = {}  # the last judgment, for the page's settings
+        self.remembered_for: tuple | None = None  # the user's messages when a memory line was last added
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -450,18 +459,20 @@ class Cadenza:
             f.write(text[:200_000])
         os.replace(p + ".tmp", p)
 
-    def remember(self, line: str, now: float) -> None:
+    def remember(self, line: str, now: float) -> bool:
+        """Adds one line to the memory file; False when it is empty, the template's words or known already."""
         line = " ".join(line.split())
         if not line or not self.memory_path():
-            return
+            return False
         if template_words(line):
-            return  # the template's words copied back
+            return False  # the template's words copied back
         old = self.memory()
         known = [ln.split(": ", 1)[-1] for ln in old.splitlines() if ln.strip()]
-        if line in old or any(similar(line, k) >= SAME_TOPIC for k in known):
-            return
+        if line in old or any(similar(line, k) >= MEMORY_SAME for k in known):
+            return False
         day = self.local_time(now).strftime("%Y-%m-%d")
         self.set_memory((old.rstrip("\n") + "\n" if old.strip() else "") + f"- {day}: {line}\n")
+        return True
 
     # -- goals --------------------------------------------------------------------------------------
     def goals_path(self) -> str | None:
@@ -585,7 +596,7 @@ class Cadenza:
         """The open page's state: ``{"chat", "messages", "typing"}``."""
         now = self.clock()
         chat = data.get("chat") or None
-        msgs = [{"role": m.get("role"), "content": text_of(m.get("content"))[:CONTEXT_CHARS],
+        msgs = [{"role": m.get("role"), "content": cut(text_of(m.get("content"))),
                  **({"cadenza": True} if m.get("cadenza") else {})}
                 for m in (data.get("messages") or [])[-CONTEXT_MESSAGES:]
                 if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
@@ -805,7 +816,12 @@ class Cadenza:
             self.write_log(entry)
             return entry
         if verdict["remember"]:
-            self.remember(verdict["remember"], now)
+            # One line per thing the user said: every later look at the same conversation wrote the same fact
+            # again in other words (4 near-copies in one quiet spell on the 4090 PC, 2026-12-15).
+            with self.lock:
+                said = tuple(m["content"] for m in self.context.messages if m["role"] == "user")
+            if said != self.remembered_for and self.remember(verdict["remember"], now):
+                self.remembered_for = said
         entry.update(topic=verdict["topic"], remember=verdict["remember"])
         if verdict["goal"] and self.add_goal(verdict["goal"], now):
             entry.update(goal=verdict["goal"])

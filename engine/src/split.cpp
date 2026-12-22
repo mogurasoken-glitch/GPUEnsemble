@@ -199,6 +199,11 @@ void teams::run(const std::function<void(int, int)> & job) {
         running() { teams_running.fetch_add(1, std::memory_order_relaxed); }
         ~running() { teams_running.fetch_sub(1, std::memory_order_relaxed); }
     } now_running;
+    // One job at a time. Two stages of a pipeline can each ask from a thread of their own (chunks of a few
+    // tokens following one another through the stages), and the threads know one job: without this both
+    // computed wrong numbers or the process fell (gpue-compare, chunks of one token, experts in RAM in both
+    // stages; found with experiment 148). A generated token passes the stages one after the other.
+    std::lock_guard<std::mutex> one(run_m_);
     const affinity old = pin_caller(first_cpu_);
     job_ = &job;
     left_.store(n_ - 1);
@@ -331,7 +336,26 @@ struct counter {
     std::atomic<int64_t> next{0};
     char pad[56];
 };
-const int64_t ROWS = 16;
+
+// How many rows a thread takes at a time. An operation ends when its last thread ends, and the rows
+// taken last end up to one portion after the others; too small a portion costs every thread more trips
+// to the counter. Measured on the development PC (two processors of 8 cores, Qwen3.8-Flash-Next, 43 layers
+// of experts in RAM, experiment 147): 16 rows at a time 10.8-10.9 tokens/s, 4 rows 11.2, 2 rows 10.8-10.9,
+// 1 row 10.5; the operation's last thread ended 415, 394, 411 and 442 microseconds after the call. So: a
+// sixteenth of what one thread of the group gets when all get the same, between 1 and 16 rows (11.2
+// there, as with 4). Qwen4-35B-A3B (13 layers in RAM, experiment 148): 38.1-38.2 with 16 rows, 38.2-38.6
+// so, 38.7 with 8.
+//   GPUE_SPLIT_ROWS=N: N rows at a time instead (0: as above).
+//   GPUE_SPLIT_TUNE=FILE (for measurements): the number is read from FILE again every 256 operations, so
+//   that one loaded model can be measured with several values.
+std::atomic<int> rows_asked{getenv("GPUE_SPLIT_ROWS") ? std::max(0, atoi(getenv("GPUE_SPLIT_ROWS"))) : 0};
+
+// rows a thread takes at a time of a group's `n` rows shared by `per` threads
+int64_t portion(int64_t n, int per) {
+    const int asked = rows_asked.load(std::memory_order_relaxed);
+    if (asked > 0) return asked;
+    return std::min<int64_t>(16, std::max<int64_t>(1, n / ((int64_t) per * 16)));
+}
 }
 
 static std::atomic<int64_t> split_spent_ns{0};
@@ -376,7 +400,7 @@ static void count_picks(const ggml_tensor * as, const ggml_tensor * ids) {
 // lasts are limited by the arithmetic or the memory; threads that start late or end early are not.
 namespace {
 struct split_stats {
-    std::atomic<int64_t> calls{0}, wall_ns{0}, convert_ns{0}, start_ns{0}, busy_ns{0}, late_ns{0}, threads{0};
+    std::atomic<int64_t> calls{0}, wall_ns{0}, convert_ns{0}, start_ns{0}, busy_ns{0}, late_ns{0}, threads{0}, last_ns{0};
 };
 split_stats stats;
 const bool stats_on = getenv("GPUE_SPLIT_STATS") != nullptr && atoi(getenv("GPUE_SPLIT_STATS")) > 0;
@@ -384,11 +408,34 @@ int64_t since_ns(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count();
 }
 void print_stats() {
-    const double n = (double) stats.calls.load(), th = (double) std::max<int64_t>(1, stats.threads.load());
+    const double n = (double) std::max<int64_t>(1, stats.calls.load()), th = (double) std::max<int64_t>(1, stats.threads.load());
     fprintf(stderr, "gpue split stats: %lld operations; each %.0f us (input %.0f us); a thread starts after %.0f us "
-                    "(the slowest after %.0f us) and works %.0f us\n", (long long) stats.calls.load(),
+                    "(the slowest after %.0f us) and works %.0f us (the one that ends last, %.0f us after the call); "
+                    "rows at a time: %d (0: by the size of the operation)\n", (long long) stats.calls.load(),
             stats.wall_ns.load() / n / 1000.0, stats.convert_ns.load() / n / 1000.0, stats.start_ns.load() / th / 1000.0,
-            stats.late_ns.load() / n / 1000.0, stats.busy_ns.load() / th / 1000.0);
+            stats.late_ns.load() / n / 1000.0, stats.busy_ns.load() / th / 1000.0, stats.last_ns.load() / n / 1000.0,
+            rows_asked.load());
+}
+
+// GPUE_SPLIT_TUNE: the rows at a time are read again from the file now and then; a change starts the
+// statistics anew
+void tune() {
+    static const char * const path = getenv("GPUE_SPLIT_TUNE");
+    static std::atomic<int64_t> calls{0};
+    if (path == nullptr || calls.fetch_add(1, std::memory_order_relaxed) % 256 != 0) return;
+    int rows = 0;
+    FILE * f = fopen(path, "r");
+    if (f == nullptr) return;
+    const int got = fscanf(f, "%d", &rows);
+    fclose(f);
+    if (got != 1 || rows < 0 || rows == rows_asked.load()) return;
+    if (stats_on && stats.calls.load() > 0) print_stats();
+    rows_asked.store(rows);
+    fprintf(stderr, "gpue: the experts in RAM are now taken %d rows at a time (GPUE_SPLIT_TUNE)\n", rows);
+    for (std::atomic<int64_t> * v : { &stats.calls, &stats.wall_ns, &stats.convert_ns, &stats.start_ns, &stats.busy_ns,
+                                      &stats.late_ns, &stats.threads, &stats.last_ns }) {
+        v->store(0);
+    }
 }
 }
 
@@ -415,6 +462,7 @@ int64_t split_tail_skipped() {
 
 static void split_mul_mat_id_op(ggml_tensor * dst, int ith, int, void * userdata) {
     if (ith != 0) return;
+    tune();
     const auto started = std::chrono::steady_clock::now();
     const ggml_tensor * as = dst->src[0], * b = dst->src[1], * ids = dst->src[2];
     count_picks(as, ids);
@@ -451,13 +499,14 @@ static void split_mul_mat_id_op(ggml_tensor * dst, int ith, int, void * userdata
     const uint8_t * in = inputs.data();
     const int64_t converted_ns = stats_on ? since_ns(started) : 0;
     const auto called = std::chrono::steady_clock::now();
-    std::atomic<int64_t> latest{0};
+    std::atomic<int64_t> latest{0}, last{0};
+    const int64_t at_a_time = portion(rows / ng, pool.per());
     const std::function<void(int, int)> job = [&, counters, in](int g, int) {
         const int64_t began_ns = stats_on ? since_ns(called) : 0;
         struct note {
             int64_t began;
             std::chrono::steady_clock::time_point from, called;
-            std::atomic<int64_t> & latest;
+            std::atomic<int64_t> & latest, & last;
             ~note() {
                 if (!stats_on) return;
                 stats.start_ns.fetch_add(began);
@@ -466,11 +515,15 @@ static void split_mul_mat_id_op(ggml_tensor * dst, int ith, int, void * userdata
                 int64_t seen = latest.load();
                 while (began > seen && !latest.compare_exchange_weak(seen, began)) {
                 }
+                const int64_t ended = since_ns(called);
+                seen = last.load();
+                while (ended > seen && !last.compare_exchange_weak(seen, ended)) {
+                }
             }
-        } noted{began_ns, std::chrono::steady_clock::now(), called, latest};
+        } noted{began_ns, std::chrono::steady_clock::now(), called, latest, last};
         const int64_t first = rows * g / ng, n = rows * (g + 1) / ng - first;
         for (;;) {
-            const int64_t r0 = counters[g].next.fetch_add(ROWS), r1 = std::min(r0 + ROWS, n);
+            const int64_t r0 = counters[g].next.fetch_add(at_a_time), r1 = std::min(r0 + at_a_time, n);
             if (r0 >= n) break;
             for (int64_t t = 0; t < n_tok; t++) {
                 const int32_t * picked = (const int32_t *) ((const char *) ids->data + t * ids->nb[1]);  // (a view: rows apart)
@@ -496,6 +549,7 @@ static void split_mul_mat_id_op(ggml_tensor * dst, int ith, int, void * userdata
         stats.wall_ns.fetch_add(since_ns(started));
         stats.convert_ns.fetch_add(converted_ns);
         stats.late_ns.fetch_add(latest.load());
+        stats.last_ns.fetch_add(last.load());
         if (stats.calls.fetch_add(1) % 3000 == 2999) print_stats();
     }
 }
@@ -582,6 +636,7 @@ static void expert_misses_op(ggml_tensor * dst, int ith, int, void * userdata) {
     hot_misses.fetch_add(n_miss, std::memory_order_relaxed);
     if (n_miss == 0) return;
 
+    tune();
     teams & pool = split_teams();
     const int ng = pool.groups();
     static thread_local std::vector<counter> at;
@@ -601,10 +656,11 @@ static void expert_misses_op(ggml_tensor * dst, int ith, int, void * userdata) {
         const uint8_t * in_up = x_up.data(), * in_gate = x_gate.data();
         float * h = hidden.data();
         for (int g = 0; g < ng; g++) counters[g].next.store(0);
+        const int64_t at_a_time = portion(n_ff / ng, pool.per());
         const std::function<void(int, int)> job = [&, counters, which, in_up, in_gate, h](int g, int) {
             const int64_t first = n_ff * g / ng, n = n_ff * (g + 1) / ng - first;
             for (;;) {
-                const int64_t r0 = counters[g].next.fetch_add(ROWS), r1 = std::min(r0 + ROWS, n);
+                const int64_t r0 = counters[g].next.fetch_add(at_a_time), r1 = std::min(r0 + at_a_time, n);
                 if (r0 >= n) break;
                 for (int64_t k = 0; k < n_miss; k++) {
                     const uint8_t * wu = (const uint8_t *) up->data + ((size_t) which[k] * n_ff + first) * up_row;
@@ -636,10 +692,11 @@ static void expert_misses_op(ggml_tensor * dst, int ith, int, void * userdata) {
         const uint8_t * in = inputs.data();
         const float * w = scale.data();
         for (int g = 0; g < ng; g++) counters[g].next.store(0);
+        const int64_t at_a_time = portion(n_embd / ng, pool.per());
         const std::function<void(int, int)> job = [&, counters, which, in, w, out](int g, int) {
             const int64_t first = n_embd * g / ng, n = n_embd * (g + 1) / ng - first;
             for (;;) {
-                const int64_t r0 = counters[g].next.fetch_add(ROWS), r1 = std::min(r0 + ROWS, n);
+                const int64_t r0 = counters[g].next.fetch_add(at_a_time), r1 = std::min(r0 + at_a_time, n);
                 if (r0 >= n) break;
                 for (int64_t k = 0; k < n_miss; k++) {
                     const uint8_t * wd = (const uint8_t *) down->data + ((size_t) which[k] * n_embd + first) * down_row;

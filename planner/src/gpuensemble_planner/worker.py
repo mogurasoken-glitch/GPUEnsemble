@@ -551,10 +551,13 @@ def start(host: str, port: int, wanted: list[str] | None, cache: bool,
     devices = pick_devices(detect(), wanted)
     if not devices:
         raise ValueError("no GPU found on this PC: a PC without one can be the main PC, and use other PCs' cards")
+    llama_tag = ""  # (not known for a program given with --exe)
     if exe is None:
-        exe = find_rpc_server(install())
+        inst = install()
+        exe = find_rpc_server(inst)
         if exe is None:
             raise OSError("this llama.cpp has no RPC server (ggml-rpc-server); run setup with a newer --tag")
+        llama_tag = str(getattr(inst, "tag", "") or "")
 
     # Its share of the weights goes into the cache, and is worth downloading only where hashing it is fast.
     fetch = cache and (fnv.fast() if fetch is None else fetch)
@@ -742,7 +745,8 @@ def start(host: str, port: int, wanted: list[str] | None, cache: bool,
             # A main PC's monitor also asks how the lent cards are doing (temperature, clocks, load).
             cards = LiveCards(devices, read_cards)
             closers.append(Responder((host, discovery_port(port)), socket.gethostname(), port, live,
-                                     nets is not None, allowed, on_request, log, cards=cards).start())
+                                     nets is not None, allowed, on_request, log, cards=cards,
+                                     llama=llama_tag).start())
         except OSError as e:
             log(f"note: main PCs cannot find this worker by themselves ({e}); give them --remote instead")
         others = {}

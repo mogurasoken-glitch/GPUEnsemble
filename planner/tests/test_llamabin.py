@@ -14,7 +14,7 @@ from gpuensemble_planner import llamabin
 from gpuensemble_planner.llamabin import (Asset, add_local_runtime, choose_backend, installed, pick_assets,
                                           setup)
 
-TAG = "b12375"
+TAG = "b13263"
 LIST_DEVICES = """Available devices:
   CUDA0: NVIDIA GeForce RTX 2080 Ti (11263 MiB, 10215 MiB free)
   CUDA1: NVIDIA GeForce RTX 2080 SUPER (8191 MiB, 7987 MiB free)
@@ -57,7 +57,7 @@ class FakeGitHub:
         if "/releases/" in url and "api.github.com" in url:
             assets = [{"name": n, "size": len(d), "browser_download_url": f"https://github.com/dl/{n}",
                        "digest": "sha256:" + hashlib.sha256(d).hexdigest()} for n, d in self.archives.items()]
-            assets.append({"name": "llama-b12375-xcframework.zip", "size": 1, "browser_download_url": "x"})
+            assets.append({"name": f"llama-{TAG}-xcframework.zip", "size": 1, "browser_download_url": "x"})
             return FakeResponse(json.dumps({"tag_name": self.tag, "assets": assets}).encode())
         return FakeResponse(self.archives[url.rsplit("/", 1)[1]])
 

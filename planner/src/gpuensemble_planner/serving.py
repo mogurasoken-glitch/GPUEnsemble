@@ -28,7 +28,12 @@ A request may instead add ``"kind": "image"`` or ``"kind": "video"`` with a mode
 picture or video list (``imagegen``): the worker then runs that model's server (sd-server, or
 ComfyUI for MiniMax H3) on its largest card, behind the same gate, so a conductor-mode team
 on the main PC can have its picture or video member here (``launch_media``). An older worker
-does not know the key and answers that the id is not in its catalog. The connection
+does not know the key and answers that the id is not in its catalog. A request for a language model
+may add ``"source": {"hf_repo": "maker/repo-GGUF", "hf_quant": "Q4_K_M", "name": "..."}``: where the
+model came from on the main PC's list (``source_of``). A worker whose own list does not have the id
+(a model the user added on the main PC only, or a newer checked list there) then downloads it from that
+Hugging Face repository like a model of its own list, instead of refusing; it never uses the source for
+an id its own list has. An older worker ignores the key. The connection
 stays open while the model runs: when the main PC closes it (``up`` stopped)
 or goes away, the worker stops llama-server and frees the cards.
 
@@ -59,10 +64,11 @@ from . import hub
 from .devices import Device, available_ram_bytes, detect_host, ram_for_weights_now
 from .gate import Gate, keep_alive, parse_allowed, reached_itself
 from .gguf import read_model
-from .llamabin import installed, setup
+from .llamabin import current
 from .llamacpp import LineLog, llama_command, reader_args, run
 from .model import profile_from_gguf
 from .plan import make_plan
+from .catalogs import mine_path
 from .recommend import load_catalog
 
 MAGIC = "gpuensemble"
@@ -71,6 +77,9 @@ API_PORT_OFFSET = 2
 MIN_CTX, MAX_CTX = 256, 1 << 20
 STALL = 300.0  # seconds without a word from the other PC before the main PC stops waiting for it to start
 _ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+_QUANT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+SOURCE_NAME_MAX = 120
 
 
 def api_port(rpc_port: int) -> int:
@@ -93,6 +102,33 @@ def request_kind(request: dict) -> str | None:
     raise ValueError("the request names a kind of model this PC does not run")
 
 
+def source_of(entry: dict | None) -> dict | None:
+    """What a main PC tells a worker about where a catalog model comes from (the request's ``"source"``):
+    its Hugging Face repository and quantization, and its name. None for a model without one (added
+    from this PC's disk: the other PC cannot reach that file)."""
+    if not entry or entry.get("path"):
+        return None
+    repo, quant = entry.get("hf_repo"), entry.get("hf_quant")
+    if not isinstance(repo, str) or not isinstance(quant, str) or not _REPO.match(repo) or not _QUANT.match(quant):
+        return None
+    name = entry.get("name")
+    return {"hf_repo": repo, "hf_quant": quant, **({"name": name} if isinstance(name, str) and name else {})}
+
+
+def request_source(request: dict) -> dict | None:
+    """The request's ``"source"`` when it is well formed (a Hugging Face repository and quantization, and
+    a plain name), else None: a worker then only uses its own list, as before."""
+    source = request.get("source")
+    if not isinstance(source, dict):
+        return None
+    repo, quant = source.get("hf_repo"), source.get("hf_quant")
+    if not isinstance(repo, str) or not isinstance(quant, str) or not _REPO.match(repo) or not _QUANT.match(quant):
+        return None
+    name = source.get("name")
+    name = "".join(c for c in name if c.isprintable())[:SOURCE_NAME_MAX].strip() if isinstance(name, str) else ""
+    return {"hf_repo": repo, "hf_quant": quant, "name": name or f"{repo.rsplit('/', 1)[-1]} {quant}"}
+
+
 def parse_request(request: dict) -> tuple[str, int]:
     """The model id and context a request asks for; ValueError says what is wrong with it."""
     if request.get(MAGIC) != "serve" or request.get("v") != VERSION:
@@ -110,11 +146,12 @@ def parse_request(request: dict) -> tuple[str, int]:
 def launch(model_id: str, ctx: int, port: int, log: LineLog, stop: threading.Event,
            on_ready: Callable[[str, int], None], devices: Callable[[], list[Device]],
            catalog: str | None = None, base: str | None = None,
-           host_of: Callable = detect_host, install: Callable = lambda log: installed() or setup(log=log),
+           host_of: Callable = detect_host, install: Callable = lambda log: current(log),
            find: Callable = hub.find_local, pull: Callable = hub.pull,
            load: Callable = lambda path: profile_from_gguf(read_model(path)), start: Callable = run,
            see: bool = False, projector: Callable = hub.pull_mmproj, kind: str | None = None,
-           media: Callable | None = None) -> int:
+           media: Callable | None = None, engine: str = "llama.cpp",
+           own: Callable | None = None, source: dict | None = None) -> int:
     """Download, plan and run ``model_id`` on this PC's ``devices()`` with llama-server on 127.0.0.1:``port``.
 
     Returns llama-server's exit code (130 once ``stop`` is set). Raises
@@ -128,12 +165,28 @@ def launch(model_id: str, ctx: int, port: int, log: LineLog, stop: threading.Eve
 
     With ``kind`` ("image" or "video") ``model_id`` is a picture or video model, run by ``media``
     (``launch_media`` by default) instead.
+
+    With ``source`` (``request_source``: where the model comes from on the main PC's list) a model
+    this PC's catalog does not have is downloaded from that repository instead of refused.
+
+    With ``engine`` "auto" or "own" (a main PC that runs its team with ``--engine auto``) GPUEnsemble's own
+    engine runs the model when it takes it on these cards (``own_member``, or ``own``: ``own(model, cards,
+    ctx, host, log)`` returns ``(exe, command)`` or None); llama.cpp otherwise, and always for a model
+    that reads pictures.
     """
     if kind is not None:
         return (media or launch_media)(model_id, kind, port, log, stop, on_ready, devices, base=base)
     entry = next((e for e in load_catalog(catalog) if e.get("id") == model_id), None)
+    if entry is None and source is not None:
+        entry = {"id": model_id, **source}
+        log.say(f"{model_id} is not in this PC's catalog; taking it from {source['hf_repo']} "
+                f"({source['hf_quant']}), as the PC that asked names it")
     if entry is None:
-        raise LookupError(f"{model_id} is not in this PC's catalog (its GPUEnsemble may be an older version)")
+        # where it looked: on 2026-12-21 the entry had been written into another program's private copy of
+        # the folder (a Windows app package redirects what its processes write under AppData)
+        where = catalog or mine_path()
+        raise LookupError(f"{model_id} is not in this PC's catalog (its GPUEnsemble may be an older version, "
+                          f"or the model was added somewhere else than {where})")
 
     def say(text: str) -> None:
         if stop.is_set():
@@ -183,8 +236,36 @@ def launch(model_id: str, ctx: int, port: int, log: LineLog, stop: threading.Eve
 
         def ready(host, port):
             on_ready(host, port, see=True)
-    say("starting: " + command.shell(inst.server, model=path, extra=extra))
-    return start(inst.server, command, path, extra, warmup=True, on_ready=ready, log=log, stop=stop)
+    exe = inst.server
+    if engine in ("own", "auto") and not mmproj:
+        mine = (own or own_member)(model, cards, ctx, host, log.say, lambda: inst)
+        if mine is not None:
+            exe, command = mine
+            extra = [a for a in extra if a != "--jinja"]  # gpue-server always uses the model's template (and refuses the flag)
+    say("starting: " + command.shell(exe, model=path, extra=extra))
+    return start(exe, command, path, extra, warmup=True, on_ready=ready, log=log, stop=stop)
+
+
+def own_member(model, cards: list[Device], ctx: int, host, say: Callable[[str], None], llama_cpp,
+               home: str | None = None):
+    """``(gpue-server, its command)`` for a member on this PC's ``cards``, or None (said why) when llama.cpp
+    is to run it: no gpue-server on this PC, or one that does not take this model here."""
+    from . import ownengine
+    exe = os.environ.get("GPUENSEMBLE_ENGINE_EXE") or ownengine.find_engine(home or hub.home_dir())
+    if not exe:
+        say("note: no own engine (gpue-server) on this PC: llama.cpp runs the model")
+        return None
+    try:
+        runtime = ownengine.engine_runtime_folders(exe, llama_cpp)
+        features = ownengine.engine_features(exe, path_first=runtime)
+        command = ownengine.member_command(model, cards, ctx, exe, runtime, features, threads=host.threads,
+                                           gen_threads=getattr(host, "package_cores", None),
+                                           ram_bytes=host.ram_bytes or None)
+    except ownengine.PlanError as e:
+        say(f"note: llama.cpp runs the model, not GPUEnsemble's own engine: {e}")
+        return None
+    say("note: beta: GPUEnsemble's own engine runs the model instead of llama.cpp")
+    return exe, command
 
 
 def _answers(url: str) -> bool:
@@ -289,6 +370,8 @@ class Serving:
             say({"error": str(e)})
             return
         see = request.get("see") is True and kind is None
+        engine = request.get("engine") if request.get("engine") in ("own", "auto") and kind is None else None
+        source = request_source(request) if kind is None else None
         # A run that was just closed takes a moment to take its gate away; a request in that moment
         # waits for it rather than being refused (seen when one main PC restarts the same member).
         if not self.busy.acquire(timeout=self.wait_busy):
@@ -296,13 +379,14 @@ class Serving:
             return
         try:
             self.running = f"{model_id} for the PC at {peer}"
-            self._run_for(model_id, ctx, client, peer, say, see, kind)
+            self._run_for(model_id, ctx, client, peer, say, see, kind, engine, source)
         finally:
             self.running = ""
             self.busy.release()
 
     def _run_for(self, model_id: str, ctx: int, client: socket.socket, peer: str,
-                 say: Callable[[dict], None], see: bool = False, kind: str | None = None) -> None:
+                 say: Callable[[dict], None], see: bool = False, kind: str | None = None,
+                 engine: str | None = None, source: dict | None = None) -> None:
         stop = threading.Event()
         telling = threading.Lock()  # llama-server's output and this thread both write to the main PC
 
@@ -353,7 +437,8 @@ class Serving:
             def ready(host, port, see=False):
                 tell({"ready": True, "port": self.listen[1], "model": model_id, **({"see": True} if see else {})})
             code = self.launch(model_id, ctx, inner, _Forward(tell, self.out), stop, ready,
-                               **({"see": True} if see else {}), **({"kind": kind} if kind else {}))
+                               **({"see": True} if see else {}), **({"kind": kind} if kind else {}),
+                               **({"engine": engine} if engine else {}), **({"source": source} if source else {}))
             last = {"stopped": code}
         except Stopped:
             last = {"stopped": 130}
@@ -449,15 +534,17 @@ class Session:
 
 def ask(address: str, port: int, model_id: str, ctx: int, on_log: Callable[[str], None],
         stall: float = STALL, connect: Callable = socket.create_connection, see: bool = False,
-        kind: str | None = None) -> Session:
+        kind: str | None = None, engine: str | None = None, source: dict | None = None) -> Session:
     """Ask the worker at ``address`` (its request port) to run the model, and wait until it answers requests.
 
     OSError says why it will not or cannot; the caller then starts the model
     itself. A worker that says nothing for ``stall`` seconds is given up.
     Ctrl+C while waiting closes the connection, which stops the worker's work.
+    ``source`` (``source_of`` the catalog entry) lets a worker whose list lacks the model download it.
     """
     request = {MAGIC: "serve", "v": VERSION, "model": model_id, "ctx": ctx, **({"see": True} if see else {}),
-               **({"kind": kind} if kind else {})}
+               **({"kind": kind} if kind else {}), **({"engine": engine} if engine in ("own", "auto") else {}),
+               **({"source": source} if source and not kind else {})}
     sock = connect((address, port), timeout=10)
     session = Session(sock, address, 0)
     try:

@@ -64,10 +64,13 @@ MAGIC = "gpuensemble"
 VERSION = 1
 MAX_PACKET = 8192
 CARDS = "cards"  # the question about the lent cards' readings
-# PCs asked through a VPN get this long to answer, and a second question on the way: the first
-# packet to a PC the VPN has no path to yet waits for one (Tailscale starts through a relay).
-VPN_TIMEOUT = 3.0
-VPN_ASK_AGAIN = 0.7
+# PCs asked through a VPN get this long to answer, and more questions on the way: the first
+# packet to a PC the VPN has no path to yet waits for one (Tailscale starts through a relay, and
+# a PC it has not talked to for a while is set up again on the first packet). With one more
+# question at 0.7 s and 3 s in all, a PC over Tailscale was found on some readings and not on
+# others (a viewer's report, 2026-12-17).
+VPN_TIMEOUT = 4.0
+VPN_ASK_AGAIN = (0.7, 2.0)
 
 
 def discovery_port(rpc_port: int) -> int:
@@ -147,8 +150,9 @@ class Responder:
                  gpus: list[dict] | Callable[[], list[dict]], gate: bool,
                  is_allowed: Callable[[str], bool], on_request: Callable[[str, str], None] | None = None,
                  log: Callable[[str], None] = lambda s: None,
-                 cards: Callable[[], list[dict]] | None = None) -> None:
+                 cards: Callable[[], list[dict]] | None = None, llama: str = "") -> None:
         self.cards = cards
+        self.llama = llama  # the llama.cpp release whose RPC server lends the cards ("" when not known)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             exclusive(self.sock)
@@ -207,9 +211,13 @@ class Responder:
         reply = {MAGIC: "worker", "v": VERSION, "name": self.name, "port": self.rpc_port, "allowed": allowed}
         if allowed:
             # "app": this GPUEnsemble's version, so the main PC can tell a PC that runs an older one (since
-            # 0.1.6; older workers do not send it). Like the cards, only for a PC that is let in.
+            # 0.1.6; older workers do not send it). "llama": the llama.cpp release of the RPC server here, so
+            # the main PC can tell before it starts whether its own can talk to it (since 0.1.7). Like the
+            # cards, only for a PC that is let in.
             reply.update(gate=self.gate, gpus=[{k: v for k, v in g.items() if k != "rpc"} for g in self.gpus()],
                          app=__version__)
+            if self.llama:
+                reply["llama"] = self.llama
         else:
             reply["asking"] = asking
         return json.dumps(reply).encode("utf-8")
@@ -318,6 +326,7 @@ class Found:
     asking: bool = False  # its user was just asked to let this PC in
     rtt: float | None = None  # seconds for a question and its answer, when measured
     app: str = ""  # the GPUEnsemble version it runs ("" from a version before 0.1.6, which did not say)
+    llama: str = ""  # the llama.cpp release of its RPC server ("" from a version before 0.1.7, or not known)
 
     @property
     def endpoint(self) -> str:
@@ -400,7 +409,8 @@ def parse_reply(data: bytes, peer: str) -> Found | None:
     if not isinstance(gpus, list) or not all(isinstance(g, dict) for g in gpus):
         return None
     return Found(peer, port, str(reply.get("name", peer))[:64], bool(reply.get("allowed")),
-                 bool(reply.get("gate")), gpus, bool(reply.get("asking")), app=str(reply.get("app") or "")[:32])
+                 bool(reply.get("gate")), gpus, bool(reply.get("asking")), app=str(reply.get("app") or "")[:32],
+                 llama=str(reply.get("llama") or "")[:32])
 
 
 def measure_rtt(worker: Found, tries: int = 5, timeout: float = 1.0, name: str | None = None) -> float | None:
@@ -457,11 +467,12 @@ def find_workers(at: list[str] | None = None, port: int = 50053, timeout: float 
         ask(s, targets + extra)
         start = time.monotonic()
         deadline = start + timeout
-        again = start + VPN_ASK_AGAIN if extra else None
+        asks = [start + t for t in VPN_ASK_AGAIN] if extra else []
         while (now := time.monotonic()) < deadline:
-            if again is not None and now >= again:
+            if asks and now >= asks[0]:
                 ask(s, [a for a in extra if not any(w.address == a for w in found.values())])
-                again = None
+                asks.pop(0)
+            again = asks[0] if asks else None
             s.settimeout(max(0.001, min(deadline, again if again is not None else deadline) - now))
             try:
                 data, peer = s.recvfrom(MAX_PACKET)
@@ -533,6 +544,45 @@ def ask_cards(endpoints: list[str], timeout: float = 1.0) -> dict[str, tuple[str
             endpoint = waiting.pop(key)
             out[endpoint] = (str(reply.get("name", ""))[:64], [c for c in cards if isinstance(c, dict)])
     return out
+
+
+def worker_llama(w: Found) -> str:
+    """The llama.cpp release of that PC's RPC server: what it says, or the one every GPUEnsemble before 0.1.7
+    installed when it runs such a version (those do not say); "" when not known."""
+    from .llamabin import TAG_BEFORE_0_1_7
+    from .updates import version_tuple
+
+    if w.llama:
+        return w.llama
+    return TAG_BEFORE_0_1_7 if not w.app or version_tuple(w.app) < (0, 1, 7) else ""
+
+
+def cannot_link(w: Found, mine: str) -> str | None:
+    """Why this PC, running llama.cpp ``mine``, cannot use that PC's cards, or None when it can (or it is not
+    known). llama.cpp's RPC changed its version between b12375 and b13259; a main PC whose llama.cpp speaks
+    another version than the worker's stops at start with "RPC server version mismatch" and its usage text."""
+    from .llamabin import links_with
+
+    theirs = worker_llama(w)
+    if not mine or not theirs or links_with(mine, theirs) is not False:
+        return None
+    runs = f"GPUEnsemble {w.app}" if w.app else "a GPUEnsemble older than 0.1.6"
+    if w.app == __version__:
+        # (the same GPUEnsemble: one of the two still runs the llama.cpp from before its update, which a
+        # worker that was lending during the update does until it is started again)
+        fix = "Close GPUEnsemble on " + ("this PC" if _older_tag(mine, theirs) else "that PC") + " and start it again"
+    else:
+        fix = ("Update GPUEnsemble on " + ("this PC" if _older_tag(mine, theirs) else "that PC")
+               + " to the same version")
+    return (f"PC '{w.name}' runs {runs} with llama.cpp {theirs}, this PC {__version__} with {mine}: the two "
+            f"cannot link. {fix}; its cards are left out until then")
+
+
+def _older_tag(a: str, b: str) -> bool:
+    from .llamabin import tag_number
+
+    x, y = tag_number(a), tag_number(b)
+    return x is not None and y is not None and x < y
 
 
 def older_version_note(workers: list[Found], mine: str = __version__) -> list[str]:

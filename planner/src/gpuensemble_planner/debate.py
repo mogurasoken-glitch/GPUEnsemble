@@ -58,6 +58,52 @@ def cut_loop(text: str) -> tuple[str, bool]:
         return text, False
     return text[:m.start() + len(m.group(1))].rstrip(), True
 
+OWN_LINES = 3  # a speaker's own last lines shown to it so as not to say them again
+SENTENCE_SPLIT = re.compile(r"(?<=[。！？!?\n])")
+REPEAT_SHARE = 0.5  # share of a sentence's character pairs already in one of the speaker's own sentences
+NOTE_LINE = re.compile(r"(?:^|\n)\s*[(（]?\s*(?:Note|NOTE|注|メモ)\s*[:：]")  # 「(Note: No greeting repetition…)」 (gpt-oss, 2026-12-17)
+
+
+def _pairs(text: str) -> set[str]:
+    t = re.sub(r"[\s、。！？!?,.「」（）()…ー〜~]", "", text)
+    return {t[i:i + 2] for i in range(len(t) - 1)}
+
+
+def repeats(sentence: str, own: list[str]) -> bool:
+    """Whether a sentence mostly says again one of the speaker's own earlier sentences (the 9B said the same three
+    sentences in every line of a 雑談, the laptop, 2026-12-17)."""
+    new = _pairs(sentence)
+    if len(new) < 6:
+        return False
+    for line in own:
+        for old in SENTENCE_SPLIT.split(line):
+            got = _pairs(old)
+            if got and len(new & got) / len(new) >= REPEAT_SHARE:
+                return True
+    return False
+
+
+# gpt-oss's reasoning leaking into a Japanese line (「We are ChatGPT, etc.. The conversation: …」, 「Need reply to user
+# asking if … Provide opinion.」, the laptop, 2026-12-18): a run of English words that talks about the chat itself
+META_LINE = re.compile(r"(?:^|(?<=[\n。！？!?」）)]))\s*(?:We (?:are|need|should|must)|We'll|Need (?:to )?(?:reply|answer|respond)|"
+                       r"The (?:user|conversation|chat|last|previous)\b|User (?:asks|is|said|wants)|Let's|I (?:need|should) "
+                       r"(?:to )?(?:reply|answer|respond)|Provide |Respond |Reply |Answer (?:the|in)|So (?:we|I) (?:need|should)|"
+                       r"Okay, (?:so|we|I)\b|analysis\b|assistantfinal)")
+
+
+def drop_notes(text: str, ja: bool = False) -> str:
+    """The text without a leaked note to itself and anything after it (in a Japanese chat also leaked English
+    reasoning)."""
+    m = NOTE_LINE.search(text)
+    if m:
+        text = text[:m.start()].rstrip()
+    if ja:
+        m = META_LINE.search(text)
+        if m:
+            text = text[:m.start()].rstrip()
+    return text
+
+
 # stance key: (Japanese name, English name, what the panelist is told to do)
 STANCES: dict[str, tuple[str, str, str]] = {
     "pro": ("賛成役", "For", "Argue FOR the claim: give the strongest case and the best answer that supports it."),
@@ -92,17 +138,67 @@ def model_name(model: str) -> str:
     return base[:-5] if base.lower().endswith(".gguf") else base
 
 
-def run(orchestra: "Orchestra", request: dict, on_text: Callable[[str], None] | None = None) -> dict:
-    """The gateway's entry: a debate or a chat, as the request's switch says."""
+# Nicknames in the live chat (2026-12-21: 「毎回モデル名を読み上げるのが気になるのであだ名を勝手につける」):
+# the models call each other by these, so the page does not read 「qwen3.5-9b」 aloud. By the model's family,
+# first come first served; a second model of a family, or an unknown one, takes one from NICK_POOL.
+NICK_FAMILIES = (  # (pattern in the model's name, Japanese, English)
+    ("muse", "ミュー", "Mew"),
+    ("gpt-oss", "ジピ", "Gippy"),
+    ("qwen4", "クーヨン", "Kuyon"),
+    ("qwen", "クー", "Kuu"),
+    ("deepseek", "シーク", "Seek"),
+    ("llama", "ラマ", "Lama"),
+    ("gemma", "ジェム", "Gem"),
+    ("mistral", "ミスト", "Misty"),
+    ("phi", "ファイ", "Phi"),
+    ("glm", "ジーエル", "Jiel"),
+)
+NICK_POOL = (("ココ", "Coco"), ("モモ", "Momo"), ("ソラ", "Sora"), ("リン", "Rin"), ("ハル", "Haru"),
+             ("ナギ", "Nagi"), ("トト", "Toto"), ("ミナ", "Mina"), ("ルル", "Lulu"), ("タマ", "Tama"))
+
+
+def nicknames(names: list[str], ja: bool = True) -> dict[str, str]:
+    """A short nickname for each speaker of a live chat, the same for the same team every time."""
+    out: dict[str, str] = {}
+    taken: set[str] = set()
+    for n in names:
+        low = n.lower()
+        for pattern, nick_ja, nick_en in NICK_FAMILIES:
+            nick = nick_ja if ja else nick_en
+            if pattern in low and nick not in taken:
+                out[n] = nick
+                break
+        else:
+            pool = [p[0] if ja else p[1] for p in NICK_POOL]
+            start = sum(map(ord, n)) % len(pool)
+            out[n] = next((c for c in pool[start:] + pool[:start] if c not in taken), n)
+        taken.add(out[n])
+    return out
+
+
+def run(orchestra: "Orchestra", request: dict, on_text: Callable[[str], None] | None = None,
+        keepalive: Callable[[], None] | None = None) -> dict:
+    """The gateway's entry: a debate or a chat, as the request's switch says. keepalive writes nothing the page
+    shows; a live chat calls it while it waits, to notice soon when the page has gone."""
     style = style_of(request)
-    request = without_field(request)
     if style == "chat":
-        return Live(orchestra).run(request, on_text)
+        d = request.get(FIELD) or {}
+        return Live(orchestra, endless=d.get("endless") is True, pace=d.get("pace") is True,
+                    cps=_speed_or_none(d.get("cps")), keepalive=keepalive,
+                    voices=voices_of(d.get("voices"))).run(without_field(request), on_text)
+    request = without_field(request)
     if style == "turns":
         return Chatter(orchestra).run(request, on_text)
     if style == "plan":
         return Planning(orchestra).run(request, on_text)
     return Debate(orchestra).run(request, on_text)
+
+
+def _speed_or_none(value) -> float | None:
+    try:
+        return None if value is None else speed_of(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def without_field(request: dict) -> dict:
@@ -470,6 +566,43 @@ class Chatter(Debate):
         }
 
 
+USER = "user"  # the user's lines in the live chat's log
+ENDLESS_MAX_LINES = 400  # an endless chat still ends somewhere (about an hour at reading pace)
+ENDLESS_QUIET_LINES = 60  # lines without the user before an endless chat closes by itself
+FRESH_LINES = 12  # lines on one thing before an endless chat is nudged somewhere new
+READ_CHARS_PER_SECOND = 8.0  # Japanese read at a relaxed pace, so the user can follow and join in
+PACE_GAP = 1.0  # seconds after each line on top of its reading time
+USER_TURN_EVERY = 8  # lines without the user before a model turns to the user (asked: 「番が回ってくる形」)
+PROBE_EVERY = 1.0  # seconds between checks, while the chat waits, that the page is still there
+USER_TURN_WAIT = 30.0  # seconds the chat waits for the user's answer before it goes on
+NAME_PASS_SHARE = 0.3  # share of lines that end by asking another model by name (asked: 「○○さんはどう？」)
+# how a model turns to the user: one at random, never the same twice in a row (asked: always the same ask before)
+USER_ASKS = (
+    "ask the user what they think about what was just said",
+    "ask the user about their own experience with it",
+    "ask the user to pick between two things that came up",
+    "ask the user a light, playful question about it",
+    "ask the user which side they are on",
+    "ask the user what they would do in that case",
+)
+# the note shown while the chat waits for the user (asked: 「黙っていると続けます」 always the same)
+USER_TURN_NOTES = (
+    "（あなたの番です。だまっていると続きます）",
+    "（{who}があなたに聞いています。なければ、このまま続けるね）",
+    "（ひと言どうぞ。パスでも OK、勝手に続けます）",
+    "（あなたにふられました。考えてる間も話は進みます）",
+    "（どう思います？ 少し待って、なければ次いきます）",
+    "（マイクか入力でどうぞ。ひと言でもうれしいです）",
+    "（聞いてるだけでも大丈夫。少ししたら続けます）",
+)
+USER_TURN_SPREAD = 2  # the lines between turns to the user vary by up to this much either way
+USER_TURN_NOTES_EN = (
+    "(Your turn; the chat goes on if you stay quiet)",
+    "(Say a word if you like; otherwise the chat goes on)",
+    "(That one was for you; the chat goes on in a moment)",
+    "({who} is asking you; no answer is fine, the chat goes on)",
+    "(Just listening is fine too; the chat goes on shortly)",
+)
 LIVE_LINES = 12  # lines in one live chat
 MAX_LIVE_LINES = 24
 LINE_TOKENS = 120  # one line: one or two sentences
@@ -492,6 +625,131 @@ SENTENCE_END = re.compile(r"[。！？!?\n]|[.](?:\s|$)")
 YIELDS_JA = ["あっ、どうぞ", "あ、ごめん", "どうぞ", "あ、先いいよ"]
 YIELDS_EN = ["oh, go ahead", "sorry, you first", "oops, go on"]
 # short, and not an answer to an order (the 8B said わかった, the 9B a whole phrase, the E5, 2026-12-10)
+# how each VOICEVOX character calls itself (2026-12-18: 「ボイスロイドの音声に合わせた一人称」): from the
+# 「me」 lists of VOICEVOX's own character pages (github.com/VOICEVOX/voicevox_blog, callNameInfo.ts, 2026-12)
+FIRST_PERSON = {
+    "四国めたん": "わたくし", "ずんだもん": "ボク", "春日部つむぎ": "あーし", "雨晴はう": "僕", "波音リツ": "あたし",
+    "玄野武宏": "俺", "白上虎太郎": "おれ", "青山龍星": "オレ", "冥鳴ひまり": "私", "九州そら": "まーくつー",
+    "もち子さん": "もち子", "剣崎雌雄": "僕", "WhiteCUL": "わたし", "後鬼": "ワテ", "No.7": "私", "ちび式じい": "わし",
+    "櫻歌ミコ": "ミコ", "小夜/SAYO": "小夜", "ナースロボ＿タイプＴ": "わたし", "†聖騎士 紅桜†": "我", "雀松朱司": "僕",
+    "麒ヶ島宗麟": "私", "春歌ナナ": "ナナ", "猫使アル": "アル", "猫使ビィ": "ビィ", "中国うさぎ": "わたし",
+    "栗田まろん": "僕", "あいえるたん": "あいえるたん", "満別花丸": "ぼく", "琴詠ニア": "私", "Voidoll": "ワタシ",
+    "ぞん子": "ぞん子", "中部つるぎ": "自分", "離途": "ボク", "黒沢冴白": "オレ", "ユーレイちゃん": "私",
+    "東北ずん子": "私", "東北きりたん": "わたし", "東北イタコ": "あたし", "あんこもん": "あんこもん", "夜語トバリ": "私",
+    "暁記ミタマ": "私", "里石ユカ": "ユカ", "ブイブイ・コバコ": "自分",
+}
+# a way of talking that goes with the character, where it is famous
+MANNER = {"ずんだもん": "end some sentences with 〜のだ (after a noun 〜なのだ), never 「こんばんはのだ」 or 「よのだ」"}
+
+
+def character_of(voice: str) -> str:
+    """「ずんだもん（ノーマル）」 -> 「ずんだもん」 (a VOICEVOX style as the page names it)."""
+    return re.sub(r"[（(].*$", "", str(voice or "")).strip()
+
+
+def voices_of(value) -> dict[str, str]:
+    """The page's {model name: VOICEVOX style name} for the models of a talk; anything else -> {}."""
+    if not isinstance(value, dict):
+        return {}
+    return {str(k)[:80]: str(v)[:80] for k, v in list(value.items())[:16] if isinstance(v, str) and v}
+
+
+SAY_PATH = "/gpuensemble/chat/say"  # the page posts {"text": ...} here to join a live chat that is running
+USER_EXTRA_LINES = 4  # lines added to a live chat each time the user joins in
+LOCAL = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+
+
+class Inbox:
+    """What the user says while a live chat runs (2026-12-15: 「雑談の機能って人間も参加できるんだよね？」
+    「作って」). One chat at a time: ``open`` when it starts, ``close`` when it ends; ``put`` from the page."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: list[str] = []
+        self._open = False
+        self.arrived = threading.Event()
+        self.cps: float | None = None  # reading speed the user chose while the chat runs (characters a second)
+        self.voices: dict[str, str] | None = None  # voices chosen or given out while the chat runs
+
+    def open(self) -> None:
+        with self._lock:
+            self._items, self._open = [], True
+            self.cps = self.voices = None
+            self.arrived.clear()
+
+    def close(self) -> None:
+        with self._lock:
+            self._items, self._open = [], False
+            self.arrived.clear()
+
+    def set_speed(self, cps: float) -> bool:
+        with self._lock:
+            if not self._open:
+                return False
+            self.cps = cps
+            return True
+
+    def set_voices(self, voices: dict[str, str]) -> bool:
+        with self._lock:
+            if not self._open:
+                return False
+            self.voices = voices
+            return True
+
+    def put(self, text: str) -> bool:
+        with self._lock:
+            if not self._open:
+                return False
+            self._items.append(text)
+            self.arrived.set()
+            return True
+
+    def take(self) -> list[str]:
+        with self._lock:
+            items, self._items = self._items, []
+            self.arrived.clear()
+            return items
+
+
+INBOX = Inbox()
+
+
+def handle_say(body: bytes | None, client: str, inbox: Inbox = INBOX) -> tuple[int, dict]:
+    """POST ``SAY_PATH``: the user's words for the live chat that is running (from this PC only)."""
+    if client not in LOCAL:
+        return 403, {"error": {"message": "only a page on this PC can join the chat"}}
+    try:
+        data = json.loads((body or b"{}").decode("utf-8"))
+        text = str(data.get("text") or "").strip()
+        cps = speed_of(data["cps"]) if "cps" in data else None
+        voices = voices_of(data["voices"]) if "voices" in data else None
+    except (ValueError, UnicodeDecodeError, AttributeError, TypeError):
+        return 400, {"error": {"message": "send JSON like {\"text\": \"...\"} or {\"cps\": 8}"}}
+    if voices is not None and not text and cps is None:  # the voices heard in the chat (their characters' 一人称)
+        if not inbox.set_voices(voices):
+            return 409, {"error": {"message": "no chat is running"}}
+        return 200, {"ok": True}
+    if cps is not None and not text:  # only the speed (2026-12-15: 「会話の速さは調整できるようにしよう」)
+        if not inbox.set_speed(cps):
+            return 409, {"error": {"message": "no chat is running"}}
+        return 200, {"ok": True}
+    if not text:
+        return 400, {"error": {"message": "nothing to say"}}
+    if cps is not None:
+        inbox.set_speed(cps)
+    if not inbox.put(text[:CONTEXT_CHARS]):
+        return 409, {"error": {"message": "no chat is running"}}
+    return 200, {"ok": True}
+
+
+def speed_of(value) -> float:
+    """A reading speed in characters a second: 0 = no pause between lines; else 2 to 40."""
+    v = float(value)
+    if v != v or v < 0:
+        raise ValueError("speed")
+    return 0.0 if v == 0 else min(40.0, max(2.0, v))
+
+
 BACKCHANNEL = re.compile(r"^(?!わかった|了解|承知|OK|ok)[^\s]{1,7}$")
 BACKCHANNELS_JA = ["へー", "なるほど", "えっ", "わかる", "たしかに", "マジで", "うんうん", "ほう", "それな", "いやいや", "あー"]
 BACKCHANNELS_EN = ["wow", "right", "huh", "true", "oh?", "no way", "yeah", "hmm"]
@@ -509,11 +767,28 @@ class Live(Debate):
     arrives, or cut in: then the line stops and the one who cut in talks next."""
 
     def __init__(self, orchestra: "Orchestra", rng: "random.Random | None" = None, clock=time.monotonic,
-                 sleep=time.sleep) -> None:
+                 sleep=time.sleep, inbox: Inbox | None = None, endless: bool = False, pace: bool = False,
+                 cps: float | None = None, keepalive: Callable[[], None] | None = None,
+                 voices: dict[str, str] | None = None) -> None:
         import random
         super().__init__(orchestra)
         self.rng = rng or random.Random()
         self.clock, self.sleep = clock, sleep
+        self.inbox = inbox or INBOX
+        # 2026-12-15 (card): 「終わりのない雑談」: no line count, it goes on until the page stops it (or the user
+        # says nothing for ENDLESS_QUIET_LINES lines); 「会話スピードも合わせよう」: each line is followed by time to
+        # read it, so a person can follow and join in
+        self.endless, self.pace = endless, pace
+        self.cps = cps  # reading speed (characters a second; 0 = no pause); None = READ_CHARS_PER_SECOND
+        self.keepalive = keepalive  # writes nothing visible: lets a wait notice that the page has gone
+        self.voices = voices or {}  # model name -> the VOICEVOX voice the page reads it in
+
+    def run(self, request: dict, on_text: Callable[[str], None] | None = None) -> dict:
+        self.inbox.open()
+        try:
+            return self._run(request, on_text)
+        finally:
+            self.inbox.close()
 
     def _body(self, system: str, task: str, sampling: dict, member: "Member", tokens: int) -> dict:
         return {"messages": [{"role": "system", "content": system}, {"role": "user", "content": task}],
@@ -539,11 +814,35 @@ class Live(Debate):
             if text:
                 yield text
 
-    def run(self, request: dict, on_text: Callable[[str], None] | None = None) -> dict:
+    def _run(self, request: dict, on_text: Callable[[str], None] | None = None) -> dict:
         from .conductor import _last_user_text, _where, language_of, strip_thinking
         started = time.time()
         out: list[str] = []
         lock = threading.RLock()
+        gone = threading.Event()  # the page stopped or closed: the chat ends
+        page = on_text
+
+        def on_text(t: str) -> None:  # noqa: F811 - the page's writer, which may fail once the page has gone
+            if page is None or gone.is_set():
+                return
+            try:
+                page(t)
+            except OSError:
+                gone.set()
+        if page is None:
+            on_text = None  # noqa: F811
+        probed = [self.clock()]
+
+        def wait_a_little() -> None:
+            """One short step of a wait; now and then checks that the page is still there (2026-12-15 check on a real PC:
+            a closed page was noticed only at the next line, up to 30 s later)."""
+            self.sleep(0.1)
+            if self.keepalive is not None and page is not None and self.clock() - probed[0] >= PROBE_EVERY:
+                probed[0] = self.clock()
+                try:
+                    self.keepalive()
+                except OSError:
+                    gone.set()
 
         def say(t: str) -> None:
             with lock:
@@ -557,10 +856,14 @@ class Live(Debate):
         lang = language_of(messages)
         ja = lang == "Japanese"
         speak_in = f" Write in {lang} only." if lang else " Write in the language of the user's message."
+        if ja:  # Qwen4 slipped into Chinese (「途中啊，突然断了？」, the laptop, 2026-12-18)
+            speak_in += " Japanese only: no Chinese words or simplified characters (not 啊, 这, 那是)."
         try:
             lines = max(2, min(MAX_LIVE_LINES, int(request.get("lines") or LIVE_LINES)))
         except (TypeError, ValueError):
             lines = LIVE_LINES
+        if self.endless:
+            lines = ENDLESS_MAX_LINES
         context = earlier(messages)
         team = self.o.team
         talkers = [team.conductor] + [m for m in team.agents if not m.is_media][:MAX_PANEL]
@@ -572,7 +875,9 @@ class Live(Debate):
             n = model_name(m.model)
             seen[n] = seen.get(n, 0) + 1
             voices.append((m, n if seen[n] == 1 else f"{n} ({seen[n]})"))
-        everyone = ", ".join(f"{n} ({_where(m)})" for m, n in voices)
+        nick = nicknames([n for _, n in voices], ja)
+        nick[USER] = "the user"
+        everyone = ", ".join(f"{nick[n]} ({_where(m)})" for m, n in voices)
         log: list[tuple[str, str]] = []
         trace: list[dict] = []
         said = {n: 0 for _, n in voices}
@@ -585,40 +890,87 @@ class Live(Debate):
         conductor_name = next(n for m, n in voices if m is team.conductor)
 
         def system_for(name: str, m: "Member") -> str:
-            return (f"You are {name}, an AI language model {_where(m)}, in a lively group chat between the AI models "
-                    f"of one GPUEnsemble setup (concerto mode): {everyone}. The user gave the topic and is listening. "
+            return (f"You are {nick[name]} (the model {name}), an AI language model {_where(m)}, in a lively group chat "
+                    f"between the AI models of one GPUEnsemble setup (concerto mode): {everyone}. In this chat everyone "
+                    "goes by these nicknames: call the others only by them, never by model names. You are "
+                    f"{nick[name]} and no other of them (the 9B once said it was qwen3.8-27b). The user gave the topic, is listening and "
+                    "may join in (shown as \"the user\"): when the user has just spoken, answer the user first. "
                     "Talk like friends in a room: one or two short sentences, answer what was just said or add your "
                     "own take (an opinion, a question, an example, a joke). Be yourself and do not just agree. You "
                     "are an AI model, not a person, unless the topic asks you to imagine. No lists, no headings, no "
                     "greetings, do not repeat what was said (yours too), and write only your own words, without your "
-                    "name in front. Call yourself " + ("俺 or 私" if ja else "I") + ", never by your model name, and do not "
+                    "name in front. Call yourself " + me(name) + ", never by your model name, and do not "
+                    "talk about voices or voice characters (the page reads the lines aloud; that is not your topic), and do not "
                     "introduce yourself or say which model or card you are unless someone asks. Call the others by "
-                    "their names without さん or 様." + (" Casual Japanese is fine; no honorifics." if ja else "")
+                    "their names without さん or 様." + (" Casual Japanese is fine; no honorifics. Call the user あなた, never \"user\" or "
+                    "ユーザー." if ja else "")
                     + speak_in)
 
         def so_far() -> str:
-            return "\n".join(f"{n}: {t}" for n, t in log[-16:]) or "(nobody has spoken yet)"
+            return "\n".join(f"{nick.get(n, n)}: {t}" for n, t in log[-16:]) or "(nobody has spoken yet)"
 
         def task_for(name: str, last: bool) -> str:
             note = ""
-            if name in cut_off:
+            if turn_to_user[0]:
+                note = ("Bring the user into the chat: react to what was just said, then end your line with one "
+                        "short question to the user: " + user_ask[0] + (" (call them あなた)" if ja else "") + ". ")
+            elif called[0] == name and log:
+                asker = nick.get(log[-1][0], log[-1][0])
+                note = f"{asker} just asked you by name: answer {asker} first, in your own way. "
+            elif name in pass_to:
+                other = nick[pass_to[name]]
+                note = (f"React to what was just said, then end your line with one short question to {other}, by "
+                        f"name, e.g. \"{other}" + ("はどう？" if ja else ", what about you?") + "\" in your own words "
+                        "(vary it: ask their opinion, their experience, or tease them a little). ")
+            elif log and log[-1][0] == USER:
+                note = f"The user just joined in and said: \"{log[-1][1]}\". Answer the user. "
+            elif self.endless and len(log) - last_fresh[0] >= FRESH_LINES:
+                note = "This has gone on for a while: take the chat somewhere new but related. "
+                last_fresh[0] = len(log)
+            elif name in cut_off:
                 note = "You started to talk at the same time as someone else and let them go first; say your point now. "
+            mine = own(name)
+            if mine:
+                note += ("Your own earlier lines, do not say them or their phrases again, say something new: "
+                         + " / ".join(f"\"{t}\"" for t in mine) + ". ")
+            if log:
+                note += "The chat is already going: no greeting. "
             return ((f"Earlier in this chat with the user:\n{context}\n\n" if context else "")
                     + f"Topic from the user:\n{topic}\n\nThe chat so far:\n{so_far()}\n\n" + note
                     + ("This is the last line of the chat: answer what was just said and close it in a few words."
                        if last else "Your next line:"))
 
+        def me(name: str) -> str:
+            """How a model calls itself: as the character whose voice reads it, else 俺 or 私."""
+            if not ja:
+                return "I"
+            voices = self.inbox.voices if self.inbox.voices is not None else self.voices
+            who = character_of(voices.get(name, ""))
+            word = FIRST_PERSON.get(who)
+            if not word:
+                return "俺 or 私"
+            manner = MANNER.get(who)
+            # the character is not named: models said 「四国めたん声で答えます」 and called each other by the
+            # characters' names (the laptop, 2026-12-18); only the word and the way of talking go in
+            others = "、".join(w for w in ("俺", "私", "僕") if w != word)
+            return (f"「{word}」 every time (not {others} or any other word for yourself; for a group say 「{word}たち」)"
+                    + (f" and {manner}" if manner else ""))
+
+        def own(name: str) -> list[str]:
+            return [t for n, t in log if n == name][-OWN_LINES:]
+
         def clean(t: str) -> str:
-            t = strip_thinking(t).strip()
+            t = drop_notes(strip_thinking(t).strip(), ja)
             for _, n in voices:  # "qwen3-8b: ..." copied from the chat log
-                if t.startswith(n + ":") or t.startswith(n + "："):
-                    t = t[len(n) + 1:].strip()
+                for label in (n, nick[n]):
+                    if t.startswith(label + ":") or t.startswith(label + "："):
+                        t = t[len(label) + 1:].strip()
             return cut_loop(t)[0]
 
         def other_voice(name: str, t: str) -> int:
             """Where a line starts to speak as another model (「gpt-oss-20b: 俺は…」 from the conductor, the E5,
             2026-12-10), or -1."""
-            names = "|".join(re.escape(n) for _, n in voices if n != name)
+            names = "|".join(re.escape(x) for _, n in voices if n != name for x in (n, nick[n]))
             found = re.search(r"(?:^|\n)[ \t*]*(?:" + names + r")\**\s*[:：]", t) if names else None
             return found.start() if found else -1
 
@@ -657,17 +1009,25 @@ class Live(Debate):
                                 break  # someone else has the floor
                             st["text"] += piece
                             if not won.is_set() and SENTENCE_END.search(clean(st["text"])[1:] or " "):
+                                if repeats(clean(st["text"]), own(name)):
+                                    st["repeat"] = True  # says again what it said before: let another one go first
+                                    break
                                 winner.append(name)
                                 won.set()
                             if winner and winner[0] == name and st.get("live"):
                                 if st.get("stopped"):
                                     break
-                                if other_voice(name, st["text"]) >= 0:
-                                    st["stopped"] = True  # it started to write another model's line
+                                if (other_voice(name, st["text"]) >= 0 or NOTE_LINE.search(st["text"])
+                                        or (ja and META_LINE.search(st["text"]))):
+                                    st["stopped"] = True  # it started to write another model's line or a note
+                                    break
+                                done = SENTENCE_SPLIT.split(clean(st["text"]))[:-1]
+                                if len(done) > 1 and repeats(done[-1], own(name)):
+                                    st["stopped"] = True  # the rest would be said again
                                     break
                                 st["emit"](piece)
                     with lock:
-                        if not won.is_set() and clean(st["text"]):
+                        if not won.is_set() and clean(st["text"]) and not st.get("repeat"):
                             winner.append(name)
                             won.set()
                 except (OSError, ValueError) as e:
@@ -683,19 +1043,88 @@ class Live(Debate):
                 th.start()
             while not won.is_set() and not all(state[n]["done"].is_set() for _, n in candidates):
                 won.wait(0.05)
+            with lock:
+                again = [n for _, n in candidates if state[n].get("repeat") and clean(state[n]["text"])]
+                if not winner and again:  # everyone only said something again: better that than silence
+                    winner.append(again[0])
+                    won.set()
             if not winner:
                 return None, state, threads
             return winner[0], state, threads
 
+        USER_SHOWN = "あなた" if ja else "You"
+        joined = 0
+        last_fresh = [0]  # where the chat last took a new turn (the log's length)
+        user_at = [0]  # line number when the user last spoke
+        asked_at = [0]  # line number when a model last turned to the user
+        turn_to_user = [False]  # this line ends with a question to the user
+        user_ask = [""]  # how this line asks the user
+        pass_to: dict[str, str] = {}  # this line ends with a question to another model: speaker -> the one asked
+        called = [None]  # the model just asked by name: it answers next
+        last_note = [None]
+        gap = [USER_TURN_EVERY]  # lines before the next turn to the user
+        turns = [0]
+
+        def read_pause(text: str, shown_at: float) -> None:
+            """Time to read the line (and to join in) before the next one starts, less the time it took to show.
+            A speed chosen meanwhile counts at once, also for the line being read."""
+            def end_now() -> float | None:
+                cps = self.inbox.cps if self.inbox.cps is not None else self.cps
+                if cps is None:
+                    cps = READ_CHARS_PER_SECOND
+                if not self.pace or not text or cps == 0:
+                    return None
+                return shown_at + PACE_GAP * (READ_CHARS_PER_SECOND / cps) + len(text) / cps
+            while not gone.is_set() and not self.inbox.arrived.is_set():
+                end = end_now()
+                if end is None or self.clock() >= end:
+                    return
+                wait_a_little()
+
+        def user_joins() -> bool:
+            """Shows what the user said meanwhile, puts it in the chat log and makes the chat longer: True if so."""
+            nonlocal lines, joined
+            words = self.inbox.take()
+            for w in words:
+                say(f"\n**🙋 {USER_SHOWN}**\n{w}\n")
+                log.append((USER, w))
+                trace.append({"agent": "user", "task": f"chat: joined in, line {line_no + 1}"})
+                joined += 1
+                user_at[0] = line_no
+                last_fresh[0] = len(log)
+                if not self.endless:
+                    lines = min(max(lines, line_no) + USER_EXTRA_LINES, MAX_LIVE_LINES * 2)
+            return bool(words)
+
         line_no = 0
-        while line_no < lines:
+        while True:
+            user_joins()
+            if gone.is_set():
+                break
+            if self.endless and line_no - user_at[0] >= ENDLESS_QUIET_LINES and lines > line_no + 1:
+                lines = line_no + 1  # nobody is joining in: the conductor closes the chat
+            if line_no >= lines:
+                break
             last = line_no == lines - 1
+            turn_to_user[0] = (self.endless and not last and line_no - user_at[0] >= gap[0]
+                               and line_no - asked_at[0] >= gap[0])
+            if turn_to_user[0]:
+                user_ask[0] = self.rng.choice([a for a in USER_ASKS if a != user_ask[0]])
+            pass_to.clear()
+            if (not turn_to_user[0] and not last and line_no < lines - 2 and called[0] is None and len(voices) > 1
+                    and not (log and log[-1][0] == USER) and self.rng.random() < NAME_PASS_SHARE):
+                for _, n in voices:  # each one asks the quietest of the others (not the last speaker if it can)
+                    others = [o for _, o in voices if o != n]
+                    fresh = [o for o in others if not log or o != log[-1][0]] or others
+                    pass_to[n] = min(fresh, key=lambda o: (said[o], self.rng.random()))
             # the conductor closes the chat (ends were abrupt when anyone could take the last line), and does not
             # take the line before it too (it spoke twice in a row at the end, the E5, 2026-12-10)
             if last:
                 candidates = [v for v in voices if v[0] is team.conductor][:1]
             elif line_no == lines - 2:
                 candidates = [v for v in voices if v[1] != conductor_name] or voices
+            elif called[0] is not None and not (log and log[-1][0] == USER):
+                candidates = [v for v in voices if v[1] == called[0]] or voices
             else:
                 candidates = voices
             first, state, threads = race(candidates, last)
@@ -720,6 +1149,7 @@ class Live(Debate):
                 else:
                     say("\n" + said_bit + "）\n")  # it just stops
             trace.append({"agent": m.name, "task": f"chat: line {line_no + 1}"})
+            shown_at = self.clock()
             say(head(first, m))
             st = state[first]
             buf: list[str] = []
@@ -806,7 +1236,20 @@ class Live(Debate):
                     th.start()
             else:
                 reactors = []
-            st["done"].wait(AGENT_WAIT)
+            # the user may speak meanwhile: the line stops there, like a cut-in
+            user_cut = False
+            end = time.monotonic() + AGENT_WAIT
+            while not st["done"].is_set() and time.monotonic() < end:
+                if gone.is_set():
+                    with lock:
+                        st["stopped"] = True
+                    break
+                if self.inbox.arrived.wait(0.05) and not st["done"].is_set():
+                    with lock:
+                        st["stopped"] = user_cut = True
+                    cut_in.clear()
+                    break
+                st["done"].wait(0.05)
             for th in reactors:
                 th.join(REACT_WAIT)
             for th in threads:
@@ -818,7 +1261,7 @@ class Live(Debate):
                 counts["backchannels"] -= len(pending) if st.get("stopped") else 0
                 pending.clear()
                 text = clean("".join(buf))
-                if cut_in and st.get("stopped"):
+                if (cut_in or user_cut) and st.get("stopped"):
                     text = text.rstrip() + "—"
                     emit_live("—")
                 out.append("".join(buf))
@@ -830,15 +1273,35 @@ class Live(Debate):
                 log.append((first, re.sub(r"（[^（）]{1,40}: [^（）]{1,16}）", "", text)[:STATEMENT_CHARS]))
             say("\n")
             line_no += 1
-            if cut_in and line_no < lines:
+            if line_no < lines:  # no pause after the last line
+                read_pause(text, shown_at)
+            asked = pass_to.get(first)
+            called[0] = (asked if asked and (asked.lower() in text.lower() or nick[asked] in text)
+                         and not turn_to_user[0] else None)
+            if turn_to_user[0]:
+                # the user's turn: the chat waits a while for an answer, then goes on
+                asked_at[0] = line_no
+                turns[0] += 1
+                cut_in.clear()
+                notes = USER_TURN_NOTES if ja else USER_TURN_NOTES_EN
+                last_note[0] = self.rng.choice([t for t in notes if t != last_note[0]])
+                say("\n*" + last_note[0].replace("{who}", nick.get(first, first)) + "*\n")
+                gap[0] = max(2, USER_TURN_EVERY + self.rng.choice(range(-USER_TURN_SPREAD, USER_TURN_SPREAD + 1)))
+                end = self.clock() + USER_TURN_WAIT
+                while self.clock() < end and not gone.is_set() and not self.inbox.arrived.is_set():
+                    wait_a_little()
+                turn_to_user[0] = False
+            if cut_in and line_no < lines and not self.inbox.arrived.is_set() and not gone.is_set():
                 mm, name, line = cut_in[0]
                 counts["cut_ins"] += 1
                 trace.append({"agent": mm.name, "task": f"chat: cut in, line {line_no + 1}"})
+                shown_at = self.clock()
                 say(head(name, mm, "⚡") + line + "\n")
                 last_line[name] = len(log)
                 log.append((name, line))
                 said[name] += 1
                 line_no += 1
+                read_pause(line, shown_at)
         return {
             "id": f"chatcmpl-chat-{int(started * 1000)}",
             "object": "chat.completion",
@@ -848,7 +1311,8 @@ class Live(Debate):
                          "finish_reason": "stop"}],
             "usage": {},
             "x_conductor": {"asked": trace, "handed_to": None, "seconds": round(time.time() - started, 2),
-                            "chat": {"style": "live", "lines": line_no, **counts,
+                            "chat": {"style": "live", "lines": line_no, "user_joined": joined, "endless": self.endless,
+                                     "stopped_by_page": gone.is_set(), "turns_to_user": turns[0], **counts,
                                      "panel": [{"name": m.name, "model": n} for m, n in voices]}},
         }
 

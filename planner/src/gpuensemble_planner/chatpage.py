@@ -40,7 +40,7 @@ keeps the frames and the note, not the video itself: the video plays in the
 page while it stays open, and after that the frames are shown.
 """
 
-from . import cadenza, chatstore, web
+from . import cadenza, chatstore, voice, web
 
 MAX_SIDE = 1280  # pixels: llama.cpp's projectors read about this much, and the request stays small
 # A video's frames: a conductor may run with 8192 tokens of context, and a 640-pixel frame costs a Qwen-VL
@@ -237,6 +237,7 @@ button { background: var(--button); color: var(--button-ink); border: 0; border-
 button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--line); }
 button:disabled { opacity: .5; cursor: default; }
 button#debate.on { color: var(--ink); border-color: var(--gold); background: var(--soft); }
+select#speed { font: inherit; border-radius: 8px; padding: 0 6px; background: transparent; color: inherit; border: 1px solid var(--line, #8884); }
 .hint { max-width: 860px; margin: 6px auto 0; font-size: 12px; color: var(--muted); }
 @media (max-width: 600px) { .msg.user { margin-left: 0; } .msg.bot { margin-right: 0; } }
 </style>
@@ -256,6 +257,7 @@ button#debate.on { color: var(--ink); border-color: var(--gold); background: var
   <form id="form">
     <button type="button" id="attach" class="ghost"></button>
     <button type="button" id="debate" class="ghost"></button>
+    <select id="speed" class="ghost" hidden></select>
     <input type="file" id="file" accept="image/*,video/*" multiple hidden>
     <textarea id="input" rows="1"></textarea>
     <button type="submit" id="send"></button>
@@ -282,7 +284,9 @@ const L = JA ? {
   debated: "が討論しました", chatted: "が雑談しました", planned: "が企画会議をしました",
   planHint: "企画会議モード: 書いたお題 (誰に向けた何の企画か) について、各モデルが案を出し合い、指揮者が企画書にまとめます（時間がかかります）。",
   debateHint: "討論モード: 次の質問は各モデルが討論して答えます（時間がかかります）。",
-  chatHint: "雑談モード: 書いた話題について、各モデルが一斉に話し始めます。先に言い終えたモデルが話し、ときどき話が被ったり、相づちや割り込みが入ったりします（時間がかかります）。",
+  chatHint: "雑談モード: 書いた話題について、各モデルが一斉に話し始めます。先に言い終えたモデルが話し、ときどき話が被ったり、相づちや割り込みが入ったりします。読める速さで止めるまで続き、いつでも書き込んで割り込めます。ときどきモデルがあなたに話を振ります。止めるボタンで終わります。",
+  joinIn: "割り込む", joinPlaceholder: "雑談に割り込んで話す", joinFailed: "割り込めませんでした",
+  speed: "会話の速さ (雑談中も変えられます)", speeds: {4: "ゆっくり (×0.5)", 8: "人に合わせる", 12: "×1.5", 16: "×2", 24: "×3", 0: "フルスピード"},
 } : {
   mode: "Concerto mode", send: "Send", stop: "Stop", clear: "New chat",
   hint: "Enter sends, Shift+Enter adds a line. The conductor hands work to the agents; drawings show as SVG. "
@@ -301,7 +305,9 @@ const L = JA ? {
   debated: "debated it", chatted: "chatted about it", planned: "held a planning meeting",
   planHint: "Planning: the models pitch ideas for your brief and the conductor writes up the chosen one (this takes longer).",
   debateHint: "Debate: the next questions are debated by the models (this takes longer).",
-  chatHint: "Chat: the models all start talking about what you write; the first to finish a sentence goes on, the others give way, with backchannels and cut-ins (this takes longer).",
+  chatHint: "Chat: the models all start talking about what you write; the first to finish a sentence goes on, the others give way, with backchannels and cut-ins. It goes on at a readable pace until you press Stop; write in any time, and now and then a model turns to you.",
+  joinIn: "Join in", joinPlaceholder: "Say something to the chat", joinFailed: "Could not join in",
+  speed: "Chat speed (can be changed while it runs)", speeds: {4: "Slow (×0.5)", 8: "Reading pace", 12: "×1.5", 16: "×2", 24: "×3", 0: "Full speed"},
 };
 const $ = id => document.getElementById(id);
 $("mode").textContent = L.mode;
@@ -313,8 +319,30 @@ $("clear").textContent = L.clear;
 // 討論 (debate): the conductor chairs, each model answers from a stance, one round of rebuttal, a summary.
 // 雑談 (chat): every model, the conductor too, talks about the topic in turns. The button goes off -> 討論 -> 雑談.
 let talk = "off";
+let joining = false;  // a live chat is running and the user can join in
+const JOIN_PATH = "/gpuensemble/chat/say";
 try { talk = {on: "debate", debate: "debate", chat: "chat", plan: "plan"}[localStorage.getItem("gpue.debate")] || "off"; } catch (e) {}
+// 雑談's speed: characters a second the reader is given (2026-12-15: 「会話の速さは調整できるようにしよう」)
+let speed = 8;
+try { const v = Number(localStorage.getItem("gpue.chatSpeed")); if ([4, 8, 12, 16, 24, 0].includes(v) && localStorage.getItem("gpue.chatSpeed") !== null) speed = v; } catch (e) {}
+for (const v of [4, 8, 12, 16, 24, 0]) {
+  const o = document.createElement("option");
+  o.value = String(v);
+  o.textContent = L.speeds[v];
+  $("speed").appendChild(o);
+}
+$("speed").value = String(speed);
+$("speed").title = L.speed;
+$("speed").addEventListener("change", () => {
+  speed = Number($("speed").value);
+  try { localStorage.setItem("gpue.chatSpeed", String(speed)); } catch (e) {}
+  if (controller && joining) {  // a chat is running: it takes the new speed from its next line
+    fetch(JOIN_PATH, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({cps: speed})})
+      .catch(() => {});
+  }
+});
 function showDebate() {
+  $("speed").hidden = talk !== "chat";
   $("debate").textContent = talk === "off" ? L.talkOff : "✓ " + L[talk];
   $("debate").title = L.debateTitle;
   $("debate").classList.toggle("on", talk !== "off");
@@ -491,7 +519,7 @@ function outgoing() {
   history.forEach((m, i) => { if ((m.pictures || []).length) last = i; });
   return history.map((m, i) => {
     const pics = m.pictures || [];
-    const text = m.content || "";
+    const text = Voice.said(m);
     const video = m.video ? {x_video: m.video} : {};
     if (!pics.length) return Object.assign({role: m.role, content: text}, video);
     if (i === last) return Object.assign({role: m.role, content: [{type: "text", text}, ...pics.map(url => ({type: "image_url", image_url: {url}}))]}, video);
@@ -587,7 +615,7 @@ async function status() {
 
 async function ask(text, pics, video) {
   pics = pics || [];
-  const asked = Object.assign({role: "user", content: text}, pics.length ? {pictures: pics} : {});
+  const asked = Object.assign({role: "user", content: text}, pics.length ? {pictures: pics} : {}, Voice.heard());
   if (video) {
     // what is saved of the video: what it is and how many of the pictures are its frames (the last ones)
     asked.video = {name: video.name, seconds: video.seconds, width: video.width, height: video.height,
@@ -604,10 +632,14 @@ async function ask(text, pics, video) {
   bot.append(body, working);
   let answer = "", info = null;
   Web.begin();
-  const debateOn = talk !== "off" ? {on: true, style: talk} : null;
+  // 雑談 goes on until Stop, at a pace a person can read, and turns to the user now and then (2026-12-15)
+  const debateOn = talk === "off" ? null : Object.assign({on: true, style: talk}, talk === "chat" ? {endless: true, pace: true, cps: speed, voices: Voice.named()} : {});
   const webOn = debateOn ? null : Web.field();
   controller = new AbortController();
-  $("send").disabled = true;
+  // in a live chat the user can join in while the models talk (the send button posts to the chat instead)
+  joining = talk === "chat";
+  $("send").disabled = !joining;
+  if (joining) { $("send").textContent = L.joinIn; $("input").placeholder = L.joinPlaceholder; }
   $("stop").hidden = false;
   const poll = setInterval(async () => {
     const s = await status();
@@ -659,7 +691,10 @@ async function ask(text, pics, video) {
     clearInterval(poll);
     working.textContent = "";
     controller = null;
+    joining = false;
     $("send").disabled = false;
+    $("send").textContent = L.send;
+    $("input").placeholder = L.placeholder;
     $("stop").hidden = true;
     status();
   }
@@ -749,6 +784,16 @@ $("form").addEventListener("submit", e => {
   if (reading) return;  // a video's frames are still being taken out
   const video = pendingVideo;
   const pics = video ? pending.concat(video.frames) : pending;  // the frames last: the final frame is the latest picture
+  if (controller && joining) {
+    const said = $("input").value.trim();
+    if (!said) return;
+    $("input").value = "";
+    $("input").style.height = "";
+    fetch(JOIN_PATH, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({text: said})})
+      .then(r => { if (!r.ok) throw new Error(r.status); })
+      .catch(() => { $("input").value = said; $("hint").textContent = L.joinFailed; });
+    return;
+  }
   const text = $("input").value.trim() || (video ? L.aboutVideo : pics.length ? L.aboutPicture : "");
   if (!text || controller) return;
   $("input").value = "";
@@ -793,6 +838,7 @@ Chats.init({
   },
 });
 Web.init();
+Voice.init({state: () => ({chat: Chats.id(), busy: controller !== null})});
 Cadenza.init({
   state: () => ({chat: Chats.id(), messages: history, busy: controller !== null}),
   receive: m => {
@@ -812,4 +858,4 @@ $("input").focus();
     .replace("__FRAME_EVERY__", str(FRAME_EVERY))
 
 _PAGE = _PAGE.replace("__PROSE__", PROSE)
-PAGE = cadenza.into(web.into(chatstore.into(_PAGE)))
+PAGE = voice.into(cadenza.into(web.into(chatstore.into(_PAGE))))

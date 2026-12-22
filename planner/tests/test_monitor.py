@@ -514,7 +514,7 @@ class OwnEngineTest(unittest.TestCase):
 
     def test_the_text(self) -> None:
         text = monitor.format_text(self.snap())
-        self.assertIn("(GPUEnsemble's own engine, no estimate)", text)
+        self.assertIn("(Legato engine, no estimate)", text)
         self.assertIn("  RTX 2080 SUPER 8GB: layers 0-34 in turn (18), experts of 16 of them in RAM\n", text)
         self.assertIn("  RTX 2080 Ti 11GB: layers 1-35 in turn (18), experts of 15 of them in RAM\n", text)
         self.assertNotIn("ms per token", text)
@@ -533,7 +533,7 @@ class OwnEngineTest(unittest.TestCase):
         self.assertEqual([s["share"] for s in snap["stages"]], [None, None])
         self.assertIn("generating at 15 tokens/s, below the estimate of 36.4", snap["notes"])
         self.assertEqual([r["kind"] for r in snap["slow_reasons"]], ["ram_short"])
-        self.assertIn("(GPUEnsemble's own engine, estimate 36.4)", monitor.format_text(snap))
+        self.assertIn("(Legato engine, estimate 36.4)", monitor.format_text(snap))
 
     def test_p3_is_how_the_engine_generates(self) -> None:
         snap = self.snap(ti="P3", sup="P8")

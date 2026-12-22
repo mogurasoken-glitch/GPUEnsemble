@@ -101,6 +101,7 @@ def worker_entry(w, this_pc: bool) -> dict:
         "allowed": bool(w.allowed),
         "this_pc": this_pc,
         "version": getattr(w, "app", "") or "",  # "" from a version before 0.1.6
+        "llama": getattr(w, "llama", "") or "",  # its llama.cpp release ("" from a version before 0.1.7)
         "gpus": [{"name": g.get("name", "?"), "vram_gib": g.get("vram_gib")} for g in w.gpus],
     }
 

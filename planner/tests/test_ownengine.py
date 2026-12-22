@@ -232,6 +232,47 @@ class EngineCommandTest(unittest.TestCase):
         self.assertEqual(cmd.cpu_expert_layers, [])
         self.assertNotIn("GPUE_SPLIT", cmd.env)
 
+    def test_cards_that_hold_every_expert_take_a_run_of_layers_each(self) -> None:
+        # gpt-oss-20b on two 8 GB cards (the development PC, experiments 125-128): in turn, with a slot for
+        # streamed experts and one layer's experts in RAM, 67-71 tokens/s where llama.cpp, with a run on
+        # each card, gave 83-86. With nothing to stream the cards take a run each and keep no slot.
+        devs, host = load_rig(os.path.join(EXAMPLES, "rig-e5-supers.json"))
+        small = ModelProfile.from_json_file(os.path.join(EXAMPLES, "gpt-oss-20b.json"))
+        p = engine_placement(small, devs, 8192, ram_bytes=host.ram_bytes, copies=True)
+        self.assertEqual((p.host_expert_layers, p.alternate, p.ring_slots, p.gather), ([], False, 0, None))
+        self.assertEqual([c.layers for c in p.cards], [list(range(13)), list(range(13, 24))])
+        for c in p.cards:
+            self.assertEqual(c.layers, c.expert_layers)
+            self.assertLessEqual(c.used_bytes, c.capacity_bytes)
+        self.assertTrue(p.copies)
+        cmd = engine_command(small, devs, 8192, threads=16, placement=p)
+        self.assertEqual((arg(cmd, "--devices"), arg(cmd, "--layers"), arg(cmd, "--ring")), ("CUDA0,CUDA1", "13,12", "0"))
+        for flag in ("--alternate", "--host-experts", "--gen-device"):
+            self.assertNotIn(flag, cmd.args)
+        # nothing keeps the cards awake either: they work all through a token, and the kernel that does it
+        # elsewhere cost a fifth of the speed in half of the starts (experiment 134)
+        for name in ("GPUE_PARK", "GPUE_SPLIT", "GPUE_KICK_EVERY_MS", "GPUE_AWAKE"):
+            self.assertNotIn(name, cmd.env)
+        self.assertFalse(p.awake)
+        # the same run at twice the context; at four times it the cards no longer hold every expert, and
+        # the layers go to the cards in turn as before
+        self.assertEqual(auto_context(small, devs, ram_bytes=host.ram_bytes).context, 16384)
+        long = engine_placement(small, devs, 32768, ram_bytes=host.ram_bytes)
+        self.assertTrue(long.alternate and long.host_expert_layers)
+        self.assertIn("GPUE_AWAKE", engine_command(small, devs, 32768, threads=16, placement=long).env)
+        # a larger model is placed as it was
+        big = engine_placement(GPT_OSS, devs, 8192, ram_bytes=host.ram_bytes)
+        self.assertTrue(big.alternate and len(big.host_expert_layers) == 31)
+        # one card that holds all of it takes all of it
+        roomy = [dataclasses.replace(devs[0], vram_bytes=8 * GIB), dataclasses.replace(devs[1], vram_bytes=24 * GIB)]
+        one = engine_placement(small, roomy, 8192)
+        self.assertEqual([(c.llama_device, len(c.layers)) for c in one.cards], [("CUDA1", 24)])
+        self.assertEqual(engine_command(small, roomy, 8192, placement=one).env["GPUE_AWAKE"], "0,512,0")
+        # with a card of another PC (not measured) and with one card, as before
+        far = dataclasses.replace(devs[1], name="far", rpc="10.0.0.2:50052", rpc_slot=0, llama_device="RPC0")
+        self.assertTrue(engine_placement(small, [devs[0], far], 8192).n_remote)
+        self.assertTrue(engine_placement(small, devs[:1], 8192).alternate)
+
     def test_other_models_and_other_cards_are_refused(self) -> None:
         devs, _ = load_rig(RIG)
         llama = ModelProfile("l", "llama", [LayerProfile(GIB // 4, 0, 4096)] * 4, GIB // 4, GIB // 8)
@@ -289,6 +330,8 @@ class EngineCommandTest(unittest.TestCase):
             cmd = engine_command(moe, cards, 4096, placement=engine_placement(moe, cards, 4096, ram_bytes=64 * GIB))
             self.assertEqual("--gen-device" in cmd.args, gathered, arch)
             self.assertIn("--host-experts", cmd.args)
+            # (in short chunks, where the kernel that keeps a card awake costs more than the clocks give)
+            self.assertEqual("GPUE_AWAKE" in cmd.env, gathered, arch)
 
     def test_qwen4exp_is_placed_like_the_other_models_with_states_and_is_not_taken_by_itself(self) -> None:
         # (Qwen3.8-Flash-Next on two 8 GB cards: 48 layers, three in four keep a state, experts of 0.6-1.1 GiB a layer)
@@ -331,12 +374,55 @@ class EngineCommandTest(unittest.TestCase):
         with_ring = engine_placement(moe, cards, 8192, ram_bytes=48 * GIB, ring_slots=1)
         self.assertEqual(with_ring.chunk, ownengine.CHUNK)
         self.assertGreater(len(with_ring.host_expert_layers), len(p.host_expert_layers))
-        # the same layers as qwen35moe (Qwen3.6-35B-A3B read a long prompt twice as fast with the ring), and a
-        # qwen4exp model with far more experts in RAM (Qwen3.8-Flash-Next: three times as fast), keep the ring
-        for other in (dataclasses.replace(moe, architecture="qwen35moe"),
-                      dataclasses.replace(moe, layers=[dataclasses.replace(lp, expert_bytes=GIB) for lp in layers])):
+        # the same layers as qwen35moe take the same placement (Qwen3.6-35B-A3B: 42.4 tokens/s where the ring
+        # gave 32.8 and llama.cpp 37.2, experiment 138)
+        same = dataclasses.replace(moe, architecture="qwen35moe")
+        q = engine_placement(same, cards, 8192, ram_bytes=48 * GIB)
+        self.assertEqual((q.ring_slots, q.chunk, q.host_expert_layers), (0, ownengine.STATE_CHUNK, p.host_expert_layers))
+        self.assertEqual({k for k in engine_command(same, cards, 8192, placement=q).env if k.startswith("GPUE_")},
+                         {"GPUE_SPLIT"})
+        # a model with far more experts in RAM (Qwen3.8-Flash-Next: it read a long prompt three times as fast
+        # with the ring) keeps the ring, of either type, but not the kernel that keeps a card awake (11.1
+        # tokens/s without it where it gave 10.2, experiment 141), and its context stays at 8192 tokens by
+        # itself (at 32768 a 4251-token prompt found no room for its graph)
+        far = Device("RTX 4090 24GB", 24 * GIB, 820e9, reserve_bytes=2 * GIB, rpc="192.0.2.7:50052")
+        for other in (dataclasses.replace(moe, layers=[dataclasses.replace(lp, expert_bytes=GIB) for lp in layers]),
+                      dataclasses.replace(same, layers=[dataclasses.replace(lp, expert_bytes=GIB) for lp in layers])):
             kept = engine_placement(other, cards, 8192, ram_bytes=56 * GIB)
             self.assertEqual((kept.ring_slots, kept.chunk), (ownengine.RING_SLOTS, ownengine.CHUNK), other.architecture)
+            self.assertIsNone(kept.gather)
+            self.assertEqual({k: v for k, v in engine_command(other, cards, 8192, placement=kept).env.items()
+                              if k.startswith("GPUE_")}, {"GPUE_PARK": "1", "GPUE_SPLIT": "auto"})
+        # Layers whose experts differ in size (Qwen3.8-Flash-Next: 0.62 to 1.11 GiB, the later the larger): a
+        # card keeps the smallest of its run, not the last, so more layers fit (41 in RAM where the last first
+        # left 43, 11.7 tokens/s against 11.2, experiment 149)
+        grows = dataclasses.replace(moe, layers=[dataclasses.replace(lp, expert_bytes=int((0.62 + 0.5 * i / len(layers)) * GIB))
+                                                 for i, lp in enumerate(layers)])
+        mixed = engine_placement(grows, cards, 8192, ram_bytes=56 * GIB)
+        self.assertEqual(mixed.ring_slots, ownengine.RING_SLOTS)
+        for card in mixed.cards:
+            self.assertTrue(card.expert_layers)
+            self.assertEqual(card.expert_layers, card.layers[:len(card.expert_layers)])
+        last_first = 0  # how many layers the cards held when each kept the last of its run
+        for card in mixed.cards:
+            room = sum(grows.layers[il].expert_bytes for il in card.expert_layers)
+            room += min(grows.layers[il].expert_bytes for il in card.layers if il not in card.expert_layers) - 1
+            for il in reversed(card.layers):
+                if grows.layers[il].expert_bytes > room:
+                    break
+                room -= grows.layers[il].expert_bytes
+                last_first += 1
+        self.assertLess(last_first, sum(len(card.expert_layers) for card in mixed.cards))
+        # ... and of layers of one size the last, as before
+        for card in kept.cards:
+            self.assertEqual(card.expert_layers, card.layers[-len(card.expert_layers):])
+            long = dataclasses.replace(other, max_context=262144)
+            self.assertEqual(engine_placement(long, cards, 32768, ram_bytes=56 * GIB).host_expert_layers, kept.host_expert_layers)
+            self.assertEqual(ownengine.auto_context(long, cards, ram_bytes=56 * GIB).context, 8192)
+            # (with a card of another PC: not measured without the kernel)
+            three = engine_placement(other, cards + [far], 8192, ram_bytes=56 * GIB, ring_slots=ownengine.RING_SLOTS)
+            self.assertTrue(three.n_remote and three.host_expert_layers)
+            self.assertIn("GPUE_AWAKE", engine_command(other, cards + [far], 8192, placement=three).env)
         # gpt-oss keeps the ring and the long chunks
         plain = ModelProfile("g", "gpt-oss", [LayerProfile(GIB // 64, GIB, 1024)] * 24, GIB // 4, GIB // 8,
                              n_expert=128, n_expert_used=4)
@@ -371,6 +457,73 @@ class EngineCommandTest(unittest.TestCase):
         self.assertFalse(ownengine.can_draft(moe, None))
         self.assertFalse(ownengine.can_draft(dataclasses.replace(moe, draft_bytes=0), {"mtp"}))
         self.assertFalse(ownengine.can_draft(dataclasses.replace(moe, architecture="qwen35moe"), {"mtp"}))
+
+    def test_guesses_copied_from_the_text_where_the_build_can_and_the_block_is_not_used(self) -> None:
+        from gpuensemble_planner import ownengine
+        cards = [Device("a", 8 * GIB, 300e9, llama_device="CUDA0"), Device("b", 8 * GIB, 300e9, llama_device="CUDA1")]
+        layers = [LayerProfile(int(0.06 * GIB), int(0.422 * GIB), 0 if (i + 1) % 4 else 2048,
+                               2191524 if (i + 1) % 4 else 0) for i in range(40)]
+        moe = ModelProfile("q", "qwen4exp", layers, GIB // 4, int(0.511 * GIB), n_expert=256, n_expert_used=8)
+        said = {"qwen4exp", "copy-draft", "two-guesses"}
+        # only a build that says both words, and only the types it is measured with
+        self.assertTrue(ownengine.can_copy(moe, said))
+        self.assertFalse(ownengine.can_copy(moe, {"qwen4exp", "copy-draft"}))
+        self.assertFalse(ownengine.can_copy(moe, None))
+        for measured in ("qwen35moe", "qwen35", "gpt-oss"):  # (experiment 125)
+            self.assertTrue(ownengine.can_copy(dataclasses.replace(moe, architecture=measured), said))
+        self.assertTrue(ownengine.can_copy(GPT_OSS, said))
+        for not_measured in ("qwen3", "qwen3moe"):
+            self.assertFalse(ownengine.can_copy(dataclasses.replace(moe, architecture=not_measured), said))
+        plain = engine_placement(moe, cards, 8192, ram_bytes=48 * GIB)
+        p = engine_placement(moe, cards, 8192, ram_bytes=48 * GIB, copies=True)
+        self.assertEqual((p.copies, plain.copies), (True, False))
+        # the engine is told, with the numbers that were measured
+        args = engine_command(moe, cards, 8192, placement=p).args
+        self.assertEqual(args[args.index("--copy-draft") + 1], "3")
+        self.assertEqual(args[args.index("--two-guesses") + 1], "0.9")
+        for word in ("--copy-draft", "--two-guesses"):
+            self.assertNotIn(word, engine_command(moe, cards, 8192, placement=plain).args)
+        self.assertIn("guessed and checked together", " ".join(p.notes))
+        # every recurrent state keeps one more copy on its card, and the cards still hold it all
+        for with_copies, without in zip(p.cards, plain.cards):
+            self.assertEqual(with_copies.layers, without.layers)
+            self.assertEqual(with_copies.kv_bytes - without.kv_bytes,
+                             sum(layers[il].state_bytes for il in without.layers))
+            self.assertLessEqual(with_copies.used_bytes, with_copies.capacity_bytes)
+        self.assertLessEqual(len(p.host_expert_layers), len(plain.host_expert_layers) + 1)
+        self.assertTrue(ownengine.auto_context(moe, cards, ram_bytes=48 * GIB, copies=True).copies)
+        # a model without recurrent layers has no state to copy: the same cards, and the engine is told
+        flat = dataclasses.replace(moe, architecture="gpt-oss",
+                                   layers=[LayerProfile(int(0.06 * GIB), int(0.422 * GIB), 2048) for _ in range(40)])
+        oss = engine_placement(flat, cards, 8192, ram_bytes=48 * GIB, copies=True)
+        oss_plain = engine_placement(flat, cards, 8192, ram_bytes=48 * GIB)
+        self.assertTrue(oss.copies)
+        self.assertEqual([(c.layers, c.kv_bytes) for c in oss.cards], [(c.layers, c.kv_bytes) for c in oss_plain.cards])
+        self.assertIn("--copy-draft", engine_command(flat, cards, 8192, placement=oss).args)
+        # not with most of the experts in RAM (gpt-oss-120b on two 8 GB cards): a wrong guess costs more
+        # there, and that is not measured. The placement is the one without the copies.
+        big = engine_placement(GPT_OSS, cards, 8192, ram_bytes=64 * GIB, copies=True)
+        self.assertGreater(len(big.host_expert_layers), ownengine.COPY_MAX_HOST_SHARE * GPT_OSS.n_layers)
+        self.assertFalse(big.copies)
+        self.assertEqual(big, engine_placement(GPT_OSS, cards, 8192, ram_bytes=64 * GIB))
+        self.assertNotIn("--copy-draft", engine_command(GPT_OSS, cards, 8192, placement=big).args)
+        # not with a card of another PC either
+        far = Device("RTX 4090 24GB", 24 * GIB, 820e9, reserve_bytes=2 * GIB, rpc="192.0.2.7:50052")
+        three = engine_placement(flat, cards + [far], 8192, ram_bytes=48 * GIB, copies=True)
+        self.assertGreater(three.n_remote, 0)
+        self.assertFalse(three.copies)
+        self.assertNotIn("--copy-draft", engine_command(flat, cards + [far], 8192, placement=three).args)
+        # never together with the block that guesses one token ahead
+        block = dataclasses.replace(moe, layers=layers + [LayerProfile(0, 0, 0)], draft_layers=1,
+                                    draft_bytes=int(0.9 * GIB), draft_expert_bytes=int(0.83 * GIB))
+        both = engine_placement(block, cards, 8192, ram_bytes=48 * GIB, draft=True, draft_host=True, copies=True)
+        only = engine_placement(block, cards, 8192, ram_bytes=48 * GIB, draft=True, draft_host=True)
+        self.assertEqual((both.draft, both.copies), (True, False))
+        self.assertEqual([c.kv_bytes for c in both.cards], [c.kv_bytes for c in only.cards])
+        args = engine_command(block, cards, 8192, placement=both).args
+        self.assertIn("--mtp", args)
+        self.assertNotIn("--copy-draft", args)
+        self.assertNotIn("--two-guesses", args)
 
     def test_the_blocks_experts_stay_in_ram_when_the_cards_do_not_hold_all_of_the_models(self) -> None:
         cards = [Device("a", 8 * GIB, 300e9, llama_device="CUDA0"), Device("b", 8 * GIB, 300e9, llama_device="CUDA1")]
@@ -913,6 +1066,42 @@ class UpWithOwnEngineTest(unittest.TestCase):
             self.assertEqual("--mtp" in cli.run.call_args.args[1].args, block, (features, more))
             self.assertEqual("--mtp-host-experts" in cli.run.call_args.args[1].args, in_ram, (features, more))
 
+    def test_up_has_the_engine_copy_guesses_from_the_text_unless_the_block_guesses(self) -> None:
+        layers = [LayerProfile(GIB // 16, 3 * GIB, 0 if (i + 1) % 4 else 2048, 2191524 if (i + 1) % 4 else 0)
+                  for i in range(8)]
+        moe = ModelProfile("q", "qwen4exp", layers, GIB // 4, GIB // 8, n_expert=64, n_expert_used=8)
+        block = dataclasses.replace(moe, layers=layers + [LayerProfile(0, 0, 0)], draft_layers=1,
+                                    draft_bytes=3 * GIB + GIB // 8, draft_expert_bytes=3 * GIB)
+        words = {"park", "count", "qwen3", "qwen35", "qwen4exp", "pre-alias", "mtp", "mtp-host"}
+        copy = {"copy-draft", "two-guesses"}
+        for model, features, more, copies, mtp in ((moe, words | copy, [], True, False),
+                                                   (moe, words, [], False, False),            # an older build
+                                                   (moe, words | {"copy-draft"}, [], False, False),
+                                                   (block, words | copy, [], False, True),    # the block guesses
+                                                   (block, words | copy, ["--mtp", "off"], True, False)):
+            cli.run.reset_mock()
+            with mock.patch.object(cli, "_load_model", return_value=model), \
+                    mock.patch.object(cli, "engine_features", return_value=features):
+                got, err = self.up("--model", "qwen3-32b", "--ctx", "4096", "--engine", "own",
+                                   "--engine-exe", "/opt/gpue/gpue-server", *more)
+            self.assertEqual(got, 0, err)
+            args = cli.run.call_args.args[1].args
+            self.assertEqual("--mtp" in args, mtp, (features, more))
+            self.assertEqual("--copy-draft" in args, copies, (features, more))
+            self.assertEqual("--two-guesses" in args, copies, (features, more))
+        # the other kinds it is measured with (experiment 125) also get them; a kind not measured does not
+        for kind, copies in (("qwen35moe", True), ("qwen3moe", False)):
+            # (smaller experts, so that the cards hold most of them: see COPY_MAX_HOST_SHARE)
+            other = dataclasses.replace(moe, architecture=kind, layers=[
+                LayerProfile(GIB // 16, GIB, 0 if (i + 1) % 4 else 2048, 2191524 if (i + 1) % 4 else 0) for i in range(8)])
+            cli.run.reset_mock()
+            with mock.patch.object(cli, "_load_model", return_value=other), \
+                    mock.patch.object(cli, "engine_features", return_value=words | copy):
+                got, err = self.up("--model", "qwen3-32b", "--ctx", "4096", "--engine", "own",
+                                   "--engine-exe", "/opt/gpue/gpue-server")
+            self.assertEqual(got, 0, err)
+            self.assertEqual("--copy-draft" in cli.run.call_args.args[1].args, copies, kind)
+
     def test_auto_keeps_llama_cpp_for_a_kind_of_model_not_checked_yet(self) -> None:
         # (what the app asks for: the own engine by itself only where it was measured on real cards)
         with mock.patch.object(cli, "_load_model", return_value=self.DENSE), \
@@ -976,8 +1165,15 @@ class UpWithOwnEngineTest(unittest.TestCase):
         # a qwen4exp model that leaves far more experts in RAM (Qwen3.8-Flash-Next, slower than llama.cpp) keeps the ring
         flash = dataclasses.replace(self.QWEN4, layers=[dataclasses.replace(lp, expert_bytes=GIB) for lp in self.QWEN4.layers])
         self.assertFalse(ownengine.takes(flash, two, 8192, 56 * GIB))
-        # the same placement of another type is not taken (qwen35moe is not checked)
-        self.assertFalse(ownengine.runs("qwen35moe", p))
+        # Qwen3.6-35B-A3B's type is taken in the same shape (faster than llama.cpp there, experiment 138), and
+        # as little without the experts in RAM or with far more of them
+        same = dataclasses.replace(self.QWEN4, architecture="qwen35moe")
+        self.assertTrue(ownengine.runs("qwen35moe", p))
+        self.assertTrue(ownengine.takes(same, two, 8192, 48 * GIB))
+        self.assertFalse(ownengine.takes(same, big, 8192, 48 * GIB))
+        self.assertFalse(ownengine.takes(dataclasses.replace(flash, architecture="qwen35moe"), two, 8192, 56 * GIB))
+        # the same placement of another type is not taken (qwen3moe is not checked)
+        self.assertFalse(ownengine.runs("qwen3moe", p))
         # no placement at all
         self.assertFalse(ownengine.takes(self.QWEN4, two, 8192, 2 * GIB))
         # (the types checked whatever the placement stay as they were)
@@ -1030,6 +1226,17 @@ class UpWithOwnEngineTest(unittest.TestCase):
         self.assertEqual(auto_context(long, tight, ram_bytes=48 * GIB).context, 8192)
         # RAM that holds no further layer: the context stays too
         self.assertEqual(auto_context(long, two, ram_bytes=base.host_expert_bytes + HOST_BYTES_NO_RING).context, 8192)
+        # the layer is for the step to 16384 only. Layers like Qwen3.6-35B-A3B's (three of them larger): the same
+        # placement at 8192 and 16384, and 32768 would cost one layer (measured 5 % slower, experiment 153)
+        even = dataclasses.replace(long, architecture="qwen35moe", layers=[
+            dataclasses.replace(lp, expert_bytes=int((0.49 if il in (34, 38, 39) else 0.45) * GIB))
+            for il, lp in enumerate(long.layers)])
+        at = {c: engine_placement(even, two, c, ram_bytes=48 * GIB) for c in (8192, 16384, 32768)}
+        self.assertEqual(at[16384].host_expert_layers, at[8192].host_expert_layers)
+        self.assertEqual(len(at[32768].host_expert_layers), len(at[8192].host_expert_layers) + 1)
+        self.assertGreater(set(at[32768].host_expert_layers), set(at[8192].host_expert_layers))
+        p = auto_context(even, two, ram_bytes=48 * GIB)
+        self.assertEqual((p.context, p.host_expert_layers), (16384, at[8192].host_expert_layers))
 
     def test_up_auto_starts_the_own_engine_for_qwen4_on_cards_that_leave_experts_in_ram(self) -> None:
         words = {"park", "count", "qwen3", "qwen35", "qwen4exp", "pre-alias", "mtp", "mtp-host"}
@@ -1135,3 +1342,30 @@ class ZipEngineTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MemberCommandTest(unittest.TestCase):
+    """A Concerto member on the own engine (up --mode conductor --engine auto, 2026-12-17)."""
+
+    CARD = [Device("RTX 4090", 22 * GIB, 820e9, llama_device="CUDA0")]
+
+    def test_a_checked_type_gets_a_gpue_server_command(self) -> None:
+        from gpuensemble_planner.ownengine import member_command
+        gpt = ModelProfile.from_json_file(os.path.join(EXAMPLES, "gpt-oss-20b.json"))
+        command = member_command(gpt, self.CARD, 8192, "/e/gpue-server", ["/e"], {"rpc"}, threads=8,
+                                 ram_bytes=48 * GIB)
+        self.assertEqual(arg(command, "--devices"), "CUDA0")
+        self.assertEqual(arg(command, "-c"), "8192")
+        self.assertEqual(command.path_first, ["/e"])
+
+    def test_a_type_not_checked_is_left_to_llama_cpp(self) -> None:
+        from gpuensemble_planner.ownengine import member_command
+        with self.assertRaisesRegex(PlanError, "not checked|does not read"):
+            member_command(QWEN, self.CARD, 8192, "/e/gpue-server", [], {"qwen3"})
+
+    def test_cards_on_other_pcs_are_not_its_own(self) -> None:
+        from gpuensemble_planner.ownengine import member_command
+        gpt = ModelProfile.from_json_file(os.path.join(EXAMPLES, "gpt-oss-20b.json"))
+        far = [Device("RTX 4090", 22 * GIB, 820e9, llama_device="RPC0", rpc="100.1.1.1:50052")]
+        with self.assertRaisesRegex(PlanError, "this PC's cards only"):
+            member_command(gpt, far, 8192, "/e/gpue-server", [], set())
